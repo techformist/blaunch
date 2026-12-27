@@ -1,0 +1,361 @@
+namespace blaunch
+
+// First-party Emoji & Symbol Picker plugin (blaunch.emoji).
+// Global trigger: `:name` (leading colon, >= 1 char, no whitespace inside).
+// Keyword mode (`emoji <arg>`): empty arg returns top 20 popular items.
+
+const P1_EMOJI_MAX_RESULTS: u64 = 24u64
+
+priv fn p1_emoji_has_ws(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn p1_emoji_extract_query(arg: str, is_global: bool) -> Option<str> {
+    let trimmed = arg.trim()
+    if !is_global {
+        return .Some(trimmed)
+    }
+    if !trimmed.starts_with(":") {
+        return .None
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    if bytes.len() < 2u64 {
+        return .None
+    }
+    let rest = bytes.view_of()[1..bytes.len()]
+    if p1_emoji_has_ws(rest) {
+        return .None
+    }
+    .Some(std.text.from_utf8_lossy(rest))
+}
+
+priv fn p1_emoji_score(q_lower: str, name: str, keywords: str, popular_rank: i32) -> i32 {
+    let raw_name = p1_score_ci(q_lower, name)
+    let name_s: i32 = if raw_name == 50000 {
+        55000
+    } else if raw_name == 40000 {
+        48000
+    } else if raw_name >= 20000 {
+        raw_name + 3000
+    } else {
+        raw_name
+    }
+
+    let kw_best: i32 = 0
+    let tokens = keywords.split(" ")
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        if tok.is_empty() { continue }
+        let rs = p1_score_ci(q_lower, tok)
+        let mapped: i32 = if rs == 50000 {
+            42000
+        } else if rs == 40000 {
+            35000
+        } else if rs >= 20000 {
+            rs - 3000
+        } else if rs > 0 {
+            11000
+        } else {
+            0
+        }
+        if mapped > kw_best {
+            kw_best = mapped
+        }
+    }
+
+    if name_s == 0 && kw_best == 0 {
+        let whole_kw = p1_score_ci(q_lower, keywords)
+        if whole_kw >= 20000 {
+            kw_best = whole_kw - 5000
+        } else if whole_kw > 0 {
+            kw_best = 9000
+        }
+    }
+
+    let best = std.num.max(name_s, kw_best)
+    if best > 0 && popular_rank > 0 {
+        best + (21 - popular_rank) * 10
+    } else {
+        best
+    }
+}
+
+priv fn p1_emoji_add(
+    mut out: Vec<P1Row>,
+    q_lower: str,
+    is_empty: bool,
+    glyph: str,
+    name: str,
+    keywords: str,
+    badge: str,
+    popular_rank: i32,
+) {
+    if is_empty {
+        if popular_rank <= 0 { return }
+        let score = 60000 - popular_rank * 100
+        out.push(p1_copy_row("${glyph}  ${name}", "${keywords} · Enter to copy", badge, glyph, score, 0))
+        return
+    }
+    let score = p1_emoji_score(q_lower, name, keywords, popular_rank)
+    if score <= 0 { return }
+    out.push(p1_copy_row("${glyph}  ${name}", "${keywords} · Enter to copy", badge, glyph, score, 0))
+}
+
+priv fn p1_emoji_clone_row(r: P1Row) -> P1Row {
+    P1Row {
+        title: r.title.clone(),
+        subtitle: r.subtitle.clone(),
+        autocomplete: r.autocomplete.clone(),
+        local_action: r.local_action.clone(),
+        local_arg: r.local_arg.clone(),
+        badge: r.badge.clone(),
+        context_data: r.context_data.clone(),
+        score: r.score,
+        flags: r.flags,
+        swatch_rgb: r.swatch_rgb,
+    }
+}
+
+priv fn p1_emoji_take_top(rows: Vec<P1Row>, limit: u64) -> Vec<P1Row> {
+    let n = rows.len()
+    let used: Vec<bool> = []
+    for i in 0..n {
+        used.push(false)
+    }
+    let out: Vec<P1Row> = []
+    let k = std.num.min(n, limit)
+    for step in 0..k {
+        let best_idx: u64 = 0u64
+        let best_score: i32 = -1
+        let found = false
+        for i in 0..n {
+            if !used[i] {
+                let s = rows[i].score
+                if !found || s > best_score {
+                    found = true
+                    best_score = s
+                    best_idx = i
+                }
+            }
+        }
+        if !found { break }
+        used[best_idx] = true
+        out.push(p1_emoji_clone_row(rows[best_idx]))
+    }
+    out
+}
+
+pub fn p1_emoji_query(arg: str, is_global: bool) -> Vec<P1Row> {
+    let .Some(raw_q) = p1_emoji_extract_query(arg, is_global) else { return [] }
+    let q_lower = p1_ascii_lower_str(raw_q)
+    let is_empty = q_lower.is_empty()
+    let out: Vec<P1Row> = []
+
+    // Smileys & reactions (60)
+    p1_emoji_add(mut out, q_lower, is_empty, "😀", "Grinning Face", "smile happy grin face joy", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😃", "Smiley", "smile happy open mouth joy", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😄", "Smile", "happy laugh grin cheerful eyes", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😁", "Grin", "beaming happy teeth smile", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😅", "Sweat Smile", "nervous laugh awkward relief phew", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😂", "Laughing", "lol tears joy funny haha", "Emoji", 2)
+    p1_emoji_add(mut out, q_lower, is_empty, "🤣", "ROFL", "rolling laughing floor lmao hilarious", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😊", "Blush", "warm smile happy shy thanks", "Emoji", 12)
+    p1_emoji_add(mut out, q_lower, is_empty, "😇", "Halo", "angel innocent good blessed smile", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😉", "Wink", "playful joke flirt sly smile", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😍", "Heart Eyes", "love adore crush wow cute", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🥰", "Smiling Hearts", "love affectionate warm adored cute", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😘", "Kiss", "love heart blow kiss affection", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😋", "Yum", "delicious tasty food tongue smile", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😜", "Winking Tongue", "silly playful joke crazy fun", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🤔", "Thinking", "hmm wonder ponder question idea", "Emoji", 11)
+    p1_emoji_add(mut out, q_lower, is_empty, "🤨", "Raised Eyebrow", "skeptical doubt suspicious really", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😐", "Neutral", "meh blank poker face flat", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😑", "Expressionless", "deadpan tired blank unimpressed", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😏", "Smirk", "smug sly clever cheeky grin", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🙄", "Eye Roll", "whatever annoyed sarcastic ugh", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😌", "Relieved", "calm peaceful content exhale", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😴", "Sleeping", "zzz tired rest nap sleepy", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😎", "Sunglasses", "cool chill awesome shades swag", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🤓", "Nerd", "glasses geek smart tech study", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🥳", "Party Face", "celebrate birthday confetti woo hooray", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😕", "Confused", "unsure frown puzzled huh", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😮", "Open Mouth", "wow surprised gasp shock omg", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🤯", "Mind Blown", "exploded shock amazed brain wow", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😳", "Flushed", "embarrassed shy shocked oops", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🥺", "Pleading", "puppy eyes please cute beg", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😢", "Cry", "sad tear upset sorry", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😭", "Sobbing", "crying loud sad tears dramatic", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😤", "Triumph", "huff angry frustrated steam proud", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "😡", "Angry", "mad rage furious red upset", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "💀", "Skull", "dead skeleton lmao rip spooky", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🤡", "Clown", "silly joke fool circus funny", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "👻", "Ghost", "boo spooky halloween vanish", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🫡", "Salute", "respect yes sir aye acknowledge", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "👀", "Eyes", "look see watch review peek", "Emoji", 13)
+    p1_emoji_add(mut out, q_lower, is_empty, "👋", "Wave", "hello hi hey bye welcome", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🤚", "Raised Back Hand", "stop hold hand wait", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "✋", "Raised Hand", "stop high five volunteer halt", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "✌️", "Peace", "victory two fingers chill", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🤞", "Crossed Fingers", "luck hope wish fingers", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🙌", "Raised Hands", "hooray praise celebrate yay hands", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "👏", "Clap", "applause bravo congrats well done", "Emoji", 14)
+    p1_emoji_add(mut out, q_lower, is_empty, "👍", "Thumbs Up", "ok yes good approve like lgtm", "Emoji", 3)
+    p1_emoji_add(mut out, q_lower, is_empty, "👎", "Thumbs Down", "no bad dislike reject nope", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🤝", "Handshake", "deal agree partner welcome thanks", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🙏", "Pray", "please thanks grateful hope fold", "Emoji", 15)
+    p1_emoji_add(mut out, q_lower, is_empty, "💪", "Muscle", "strong flex power gym bicep", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🎉", "Party Popper", "tada celebrate congrats launch confetti", "Emoji", 6)
+    p1_emoji_add(mut out, q_lower, is_empty, "🔥", "Fire", "hot lit flame burn trending", "Emoji", 1)
+    p1_emoji_add(mut out, q_lower, is_empty, "⭐", "Star", "favorite rating gold best awesome", "Emoji", 10)
+    p1_emoji_add(mut out, q_lower, is_empty, "💯", "Hundred", "perfect score real keep true", "Emoji", 16)
+    p1_emoji_add(mut out, q_lower, is_empty, "✨", "Sparkles", "magic shiny new clean polish", "Emoji", 7)
+    p1_emoji_add(mut out, q_lower, is_empty, "❤️", "Red Heart", "love like favorite care heart", "Emoji", 4)
+    p1_emoji_add(mut out, q_lower, is_empty, "💔", "Broken Heart", "sad heartbreak split hurt", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "💙", "Blue Heart", "love trust calm blue heart", "Emoji", 0)
+
+    // Work, dev & status (48)
+    p1_emoji_add(mut out, q_lower, is_empty, "🚀", "Rocket", "launch ship deploy fast startup", "Emoji", 5)
+    p1_emoji_add(mut out, q_lower, is_empty, "💻", "Laptop", "code dev computer programming work", "Emoji", 17)
+    p1_emoji_add(mut out, q_lower, is_empty, "🖥️", "Desktop", "monitor screen computer pc display", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "⌨️", "Keyboard", "type input shortcut keys cli", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🐛", "Bug", "issue defect error debug fix", "Emoji", 18)
+    p1_emoji_add(mut out, q_lower, is_empty, "🧪", "Test Tube", "test experiment lab qa verify", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🔧", "Wrench", "fix tool repair config tweak", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🔨", "Hammer", "build refactor tool make construct", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🛠️", "Tools", "build maintenance setup fix dev", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "⚙️", "Gear", "settings config options cog system", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "📦", "Package", "box release bundle module zip", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "📁", "Folder", "directory files project path open", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "📄", "Document", "file page spec report text", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "📝", "Memo", "note write edit docs draft", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "📋", "Clipboard", "copy paste checklist tasks board", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "📌", "Pushpin", "pin save bookmark important sticky", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "📎", "Paperclip", "attach attachment file clip", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🔗", "Link", "url chain hyperlink ref connect", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🔒", "Lock", "secure private closed auth encrypt", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🔓", "Unlock", "open access public unsecure", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🔑", "Key", "password secret token api login", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🛡️", "Shield", "security protect safe guard defense", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "✅", "Check Mark", "done pass ok yes green verified", "Emoji", 8)
+    p1_emoji_add(mut out, q_lower, is_empty, "❌", "Cross Mark", "no fail error cancel wrong red", "Emoji", 9)
+    p1_emoji_add(mut out, q_lower, is_empty, "⚠️", "Warning", "alert caution danger attention warn", "Emoji", 19)
+    p1_emoji_add(mut out, q_lower, is_empty, "🚫", "Prohibited", "ban blocked stop forbidden no", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "ℹ️", "Information", "info details help about note", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "❓", "Question", "help ask unknown what why", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "❗", "Exclamation", "important urgent alert bang wow", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "⏳", "Hourglass", "wait loading pending timer progress", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "⏰", "Alarm Clock", "time reminder deadline schedule wake", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "⏱️", "Stopwatch", "timer speed benchmark perf fast", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "📅", "Calendar", "date schedule event meeting plan", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "📊", "Bar Chart", "stats metrics data analytics graph", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "📈", "Chart Up", "growth trend profit increase stonks", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "📉", "Chart Down", "drop decline loss decrease regression", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "📧", "Email", "mail message inbox letter send", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "💬", "Speech Bubble", "chat comment talk message reply", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "📢", "Loudspeaker", "announce news broadcast megaphone alert", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🔔", "Bell", "notify notification alert ring ping", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🔍", "Search", "find magnify inspect lookup zoom", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "💡", "Light Bulb", "idea tip insight brain bright", "Emoji", 20)
+    p1_emoji_add(mut out, q_lower, is_empty, "🎯", "Target", "goal focus bullseye aim hit", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🏆", "Trophy", "win winner award prize champion", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🏁", "Checkered Flag", "finish done race complete end", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🚩", "Red Flag", "flag issue blocker milestone warn", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "⚡", "Lightning", "fast zap bolt power electric", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "♻️", "Recycle", "reuse refactor cleanup green loop", "Emoji", 0)
+
+    // Nature, food & objects (36)
+    p1_emoji_add(mut out, q_lower, is_empty, "☀️", "Sun", "sunny weather bright light day", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🌙", "Moon", "night crescent dark sleep evening", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "☁️", "Cloud", "weather sky overcast server sync", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🌧️", "Rain", "weather storm drops shower wet", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "⛈️", "Thunderstorm", "storm lightning rain weather cloud", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🌈", "Rainbow", "colors pride sky spectrum weather", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "❄️", "Snowflake", "cold winter snow freeze ice", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "💨", "Wind", "dash fast gust breeze smoke", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🌊", "Ocean Wave", "water sea surf tide beach", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🌍", "Globe", "world earth global web planet", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🌲", "Evergreen Tree", "pine forest nature woods green", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🌿", "Herb", "leaf plant green nature fresh", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🍀", "Four Leaf Clover", "luck lucky green plant irish", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🌸", "Cherry Blossom", "flower spring pink sakura bloom", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🌵", "Cactus", "desert plant dry green spike", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🐶", "Dog", "puppy pet animal cute woof", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🐱", "Cat", "kitty pet animal cute meow", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🦊", "Fox", "animal clever orange wild cute", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "☕", "Coffee", "cafe morning drink espresso brew", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🍵", "Tea", "matcha cup hot drink calm", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🍺", "Beer", "cheers drink pub pint celebration", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🍕", "Pizza", "food slice cheese lunch dinner", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🍔", "Burger", "food hamburger lunch fast dinner", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🍎", "Apple", "fruit red healthy snack food", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🍰", "Cake", "birthday dessert sweet slice party", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🎵", "Musical Note", "music song sound audio tune", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🎶", "Musical Notes", "music melody song rhythm audio", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🎧", "Headphones", "audio listen podcast music sound", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🎤", "Microphone", "mic voice record sing podcast", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "📷", "Camera", "photo picture snapshot lens image", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🎬", "Clapper Board", "movie video film action cinema", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🎮", "Game Controller", "game play gaming fun video", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🏠", "House", "home remote building live address", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "✈️", "Airplane", "flight travel trip plane vacation", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🚗", "Car", "drive auto vehicle road travel", "Emoji", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "🚲", "Bicycle", "bike cycle ride commute sport", "Emoji", 0)
+
+    // Arrows & symbols (48)
+    p1_emoji_add(mut out, q_lower, is_empty, "→", "Right Arrow", "arrow next forward pointer right", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "←", "Left Arrow", "arrow back prev previous left", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "↑", "Up Arrow", "arrow up north top rise", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "↓", "Down Arrow", "arrow down south bottom drop", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "↔", "Left Right Arrow", "arrow both swap horizontal range", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "↕", "Up Down Arrow", "arrow vertical resize both sort", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "⇒", "Right Double Arrow", "arrow implies fat double right", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "⇐", "Left Double Arrow", "arrow implied fat double left", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "⇔", "Double Arrow", "arrow iff equivalent double both", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "↗", "Up Right Arrow", "arrow external link northeast diagonal", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "↘", "Down Right Arrow", "arrow southeast diagonal trend down", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "↙", "Down Left Arrow", "arrow southwest diagonal lower left", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "↖", "Up Left Arrow", "arrow northwest diagonal upper left", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "↩", "Return Arrow", "arrow enter newline undo return", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "↪", "Forward Arrow", "arrow hook right indent continue", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "↻", "Refresh Arrow", "arrow reload cycle clockwise repeat", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "✓", "Check", "checkmark tick done yes ok", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "✗", "Cross", "x ballot fail no wrong", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "★", "Black Star", "star filled solid rating favorite", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "☆", "White Star", "star outline hollow empty rating", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "•", "Bullet", "dot list item point separator", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "·", "Middle Dot", "middot interpunct dot separator", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "…", "Ellipsis", "dots more continuation three", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "—", "Em Dash", "dash long punctuation pause", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "–", "En Dash", "dash range punctuation short", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "§", "Section", "legal law clause paragraph sign", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "¶", "Pilcrow", "paragraph mark newline symbol", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "©", "Copyright", "legal rights c symbol license", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "®", "Registered", "trademark brand r symbol legal", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "™", "Trademark", "brand tm symbol legal name", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "°", "Degree", "temp temperature angle celsius fahrenheit", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "±", "Plus Minus", "math tolerance margin error range", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "×", "Multiply", "math times cross product x", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "÷", "Divide", "math division obelus slash quotient", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "≠", "Not Equal", "math unequal diff neq compare", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "≤", "Less Or Equal", "math lte leq compare bound", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "≥", "Greater Or Equal", "math gte geq compare bound", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "≈", "Approximately", "math approx about roughly tilde", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "∞", "Infinity", "math infinite forever loop endless", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "√", "Square Root", "math sqrt radical root", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "∑", "Summation", "math sum sigma total series", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "∏", "Product", "math pi capital multiply series", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "Δ", "Delta", "math change diff triangle greek", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "π", "Pi", "math circle ratio greek constant", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "€", "Euro", "currency money eur europe price", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "£", "Pound", "currency money gbp uk sterling", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "¥", "Yen", "currency money jpy cny japan china", "Sym", 0)
+    p1_emoji_add(mut out, q_lower, is_empty, "₹", "Rupee", "currency money inr india price", "Sym", 0)
+
+    p1_emoji_take_top(out, P1_EMOJI_MAX_RESULTS)
+}

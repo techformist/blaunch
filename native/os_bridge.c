@@ -1,0 +1,3086 @@
+// Win32 shim: Thin OS service bridge for Blood's pkg/ui app (ui.app.Runner).
+// Handles ONLY Windows APIs that pkg/ui does not provide:
+//   - System tray icon & context menu (Shell_NotifyIconW)
+//   - Global hotkeys (RegisterHotKey / UnregisterHotKey)
+//   - Single-instance mutex (Local\BLaunch.Palette)
+//   - Bridging store.c / plugins.c / editor.c helpers to UTF-8 Blood buffers
+#include "blaunch.h"
+
+#define TRAY_CLASS L"BLaunch.TrayHost"
+#define WM_TRAY_SYNC           (WM_APP + 40)
+#define WM_TRAY_STOP           (WM_APP + 41)
+#define WM_TRAY_PROBE_HOTKEY   (WM_APP + 42)
+#define WM_TRAY_EXPAND_SNIPPET (WM_APP + 43)
+#define WM_TRAY_INSERT_SNIPPET (WM_APP + 44)
+#define TRAY_INSERT_TIMER      10
+#define EXP_BUF_CAP            96
+
+#define EV_NONE           0
+#define EV_OPEN_PALETTE   1
+#define EV_OPEN_SNIPPETS  2
+#define EV_OPEN_SETTINGS  3
+#define EV_OPEN_MANAGER   4
+#define EV_RELOAD         5
+#define EV_QUIT           6
+#define EV_INDEX_READY    7
+#define EV_PLUGIN_RESULTS 8
+#define EV_OPEN_PLUGINS   9
+#define EV_CLI_COMMAND    10
+#define EV_PLUGIN_OP_DONE 11
+#define EV_ICON_READY     12
+
+#define APP_ICON_PX        48
+#define APP_ICON_BYTES     (APP_ICON_PX * APP_ICON_PX * 4)
+#define APP_ICON_CACHE_CAP 256
+#define APP_ICON_Q_CAP     256
+
+#define HIT_FIELD_TITLE        0
+#define HIT_FIELD_SUBTITLE     1
+#define HIT_FIELD_BADGE        2
+#define HIT_FIELD_INITIAL      3
+#define HIT_FIELD_AUTOCOMPLETE 4
+#define HIT_FIELD_EXPANSION    5
+#define HIT_FIELD_TARGET       6
+
+#define HIT_KIND_APP     0
+#define HIT_KIND_COMMAND 1
+#define HIT_KIND_SNIPPET 2
+#define HIT_KIND_ADHOC   3
+#define HIT_KIND_PLUGIN  4
+
+#define HIT_FLAG_SELECTED_HINT 1
+#define HIT_FLAG_NOOP          2
+#define HIT_FLAG_CALC_HERO     4
+#define HIT_FLAG_MONO          8
+#define HIT_FLAG_HAS_SWATCH    16
+#define HIT_FLAG_IS_RECENT     32
+#define HIT_FLAG_CAN_EDIT      64
+#define HIT_FLAG_CAN_ADMIN     128
+
+#define CAT_COMMANDS 0
+#define CAT_SNIPPETS 1
+#define CAT_APPS     2
+
+#define SET_I_THEME          0
+#define SET_I_START_WINDOWS  1
+#define SET_I_START_HIDDEN   2
+#define SET_I_SHOW_TRAY      3
+#define SET_I_TOP_MOST       4
+#define SET_I_HIDE_BLUR      5
+#define SET_I_CURSOR_MON     6
+#define SET_I_REMEMBER_QUERY 7
+#define SET_I_MAX_RESULTS    8
+#define SET_I_WIDTH          9
+#define SET_I_OPACITY        10
+#define SET_I_BACKDROP       11
+#define SET_I_CORNERS        12
+#define SET_I_POSITION       13
+#define SET_I_DELAY_MS       14
+#define SET_I_WRAP_SEL       15
+#define SET_I_SHOW_ICONS     16
+#define SET_I_SHOW_SUBTITLES 17
+#define SET_I_SHOW_BADGES    18
+#define SET_I_SHOW_HINTS     19
+#define SET_I_SHOW_NUMBERS   20
+#define SET_I_CALC_GLOBAL    21
+#define SET_I_USAGE_BOOST    22
+#define SET_I_SINGLE_CLICK   23
+#define SET_I_ESC_CLEARS     24
+#define SET_I_COMPACT_EMPTY  25
+#define SET_I_SEARCH_ENGINE  26
+#define SET_I_SNIPPET_GLOBAL 27
+#define SET_I_SNIPPET_TRIGGER 28
+#define SET_I_SNIPPET_PALETTE_INSERT 29
+
+#define PLG_FIELD_ID      0
+#define PLG_FIELD_NAME    1
+#define PLG_FIELD_DESC    2
+#define PLG_FIELD_AUTHOR  3
+#define PLG_FIELD_VERSION 4
+#define PLG_FIELD_KEYWORD 5
+#define PLG_FIELD_STATUS  6
+
+#define MENU_OPEN_SNIPPETS_BR 150
+#define MENU_GAME_MODE 151
+#define EV_QUEUE_CAP 64
+#define CMD_QUEUE_CAP 8
+#define CMD_MAX_BYTES 4096
+
+#define PLUGIN_OP_ZIP        0
+#define PLUGIN_OP_FOLDER     1
+#define PLUGIN_OP_GITHUB     2
+#define PLUGIN_OP_UPDATE_ALL 3
+
+typedef struct {
+    int op;
+    wchar_t arg[1024];
+} PluginOpTask;
+
+typedef struct {
+    int32_t kind;
+    int32_t arg;
+} BridgeEvent;
+
+typedef struct {
+    int kind;
+    int flags;
+    int32_t score;
+    int match_start;
+    int match_len;
+    uint32_t swatch_rgb;
+    wchar_t title[256];
+    wchar_t subtitle[512];
+    wchar_t badge[32];
+    wchar_t initial[8];
+    wchar_t autocomplete[256];
+    wchar_t target[1024];
+    wchar_t args[1024];
+    wchar_t expansion[MAX_EXPANSION];
+    PIDLIST_ABSOLUTE pidl; /* borrowed from g_apps */
+    int plugin_result_idx;
+    bool is_adhoc_shell;
+} BridgeHit;
+
+static HANDLE s_mutex = NULL;
+static HANDLE s_tray_thread = NULL;
+static HANDLE s_tray_ready = NULL;
+static HWND s_tray_hwnd = NULL;
+static bool s_tray_added = false;
+static bool s_tray_v4 = false;
+static bool s_inited = false;
+static bool s_game_mode = false;
+static bool s_hotkey_ok[2] = {false, true};
+static DWORD s_hotkey_err[2] = {0, 0};
+static DWORD s_probe_err = 0;
+static UINT s_taskbar_created = 0;
+
+// Win32 shim: global WH_KEYBOARD_LL text expander + SendInput insertion (no Blood std/pkg API).
+typedef struct {
+    wchar_t *trigger;
+    wchar_t *expansion;
+} ExpanderSnippet;
+
+typedef struct {
+    HWND target_wnd;
+    HWND target_focus;
+    DWORD target_thread;
+    int backspaces;
+    UINT trailing_vk;
+    wchar_t *expansion;
+    bool from_palette;
+    ULONGLONG deadline;
+} PendingExpReq;
+
+static HHOOK s_exp_hook = NULL;
+static CRITICAL_SECTION s_snip_lock;
+static bool s_snip_lock_init = false;
+static ExpanderSnippet *s_exp_snips = NULL;
+static size_t s_exp_snip_count = 0;
+static wchar_t s_exp_buf[EXP_BUF_CAP];
+static size_t s_exp_buf_len = 0;
+static HWND s_exp_fg = NULL;
+static HWND s_exp_focus = NULL;
+static HWND s_prev_hwnd = NULL;
+static HWND s_prev_focus = NULL;
+static DWORD s_prev_thread = 0;
+static PendingExpReq s_pending_exp = {0};
+static PendingExpReq s_pending_ins = {0};
+static bool s_pending_ins_active = false;
+
+static CRITICAL_SECTION s_ev_lock;
+static bool s_ev_lock_init = false;
+static BridgeEvent s_ev_q[EV_QUEUE_CAP];
+static int s_ev_head = 0;
+static int s_ev_tail = 0;
+
+static char s_cmd_q[CMD_QUEUE_CAP][CMD_MAX_BYTES + 1];
+static size_t s_cmd_len[CMD_QUEUE_CAP];
+static int s_cmd_head = 0;
+static int s_cmd_tail = 0;
+
+static wchar_t s_last_msg[512];
+static wchar_t s_plugin_op_msg[512];
+static volatile LONG s_plugin_op_busy = 0;
+static HANDLE s_plugin_op_thread = NULL;
+
+// Win32 shim: Named Pipe IPC for single-instance CLI commands (no std API on Windows).
+static wchar_t s_pipe_name[128];
+static volatile LONG s_pipe_stop = 0;
+static HANDLE s_pipe_thread = NULL;
+
+// Win32 shim: lazy background IShellItemImageFactory app icon extraction (no Blood std/pkg API).
+typedef struct {
+    wchar_t name[256];
+    uint8_t *rgba; /* APP_ICON_BYTES straight sRGB RGBA, top-down */
+    bool ready;
+    bool failed;
+    uint64_t last_used;
+} AppIconEntry;
+
+typedef struct {
+    wchar_t name[256];
+    PIDLIST_ABSOLUTE pidl; /* cloned on UI thread, freed by worker */
+} AppIconReq;
+
+static const GUID BLAUNCH_OS_IID_IShellItemImageFactory = {
+    0xbcc18b79, 0xba16, 0x442f, {0x80, 0xc4, 0x8a, 0x59, 0xc3, 0x0c, 0x46, 0x3b}
+};
+
+static CRITICAL_SECTION s_icon_lock;
+static bool s_icon_lock_init = false;
+static HANDLE s_icon_event = NULL;
+static HANDLE s_icon_thread = NULL;
+static volatile LONG s_icon_stop = 0;
+static volatile LONG s_icon_ready_pending = 0;
+static AppIconEntry s_icon_cache[APP_ICON_CACHE_CAP];
+static AppIconReq s_icon_q[APP_ICON_Q_CAP];
+static int s_icon_q_head = 0;
+static int s_icon_q_tail = 0;
+static int s_icon_q_count = 0;
+static uint64_t s_icon_tick = 0;
+
+static DWORD WINAPI os_icon_worker_main(LPVOID unused);
+static void os_icon_shutdown(void);
+
+static BridgeHit s_hits[MAX_TOTAL_HITS];
+static int s_hit_count = 0;
+static bool s_is_recent_section = false;
+static PluginResult s_plug_res[MAX_PLUGIN_RESULTS];
+static int s_plug_res_count = 0;
+static uint32_t s_last_query_gen = 0;
+static bool s_has_async = false;
+static wchar_t s_last_raw_query[MAX_QUERY + 1];
+static wchar_t s_last_fold_query[MAX_QUERY + 1];
+static int s_last_snippets_mode = 0;
+
+/* Cached context menu actions for the active hit */
+static int s_ctx_hit_idx = -1;
+static uint32_t s_ctx_gen = 0;
+static PluginContextAction s_ctx_actions[MAX_PLUGIN_CTX];
+static int s_ctx_count = 0;
+
+/* --- UTF-8 / UTF-16 conversion helpers --- */
+static void u8_to_wide(const uint8_t *src, size_t len, wchar_t *dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    dst[0] = L'\0';
+    if (!src || len == 0) return;
+    int need = MultiByteToWideChar(CP_UTF8, 0, (const char *)src, (int)len, dst, (int)(cap - 1));
+    if (need < 0) need = 0;
+    dst[need] = L'\0';
+}
+
+static int32_t wide_to_u8(const wchar_t *src, uint8_t *dst, size_t cap) {
+    if (!dst || cap == 0) return 0;
+    if (!src || !*src) return 0;
+    int wlen = (int)wcslen(src);
+    int n = WideCharToMultiByte(CP_UTF8, 0, src, wlen, (char *)dst, (int)cap, NULL, NULL);
+    if (n <= 0) {
+        /* Truncate safely by trimming source characters */
+        size_t out = 0;
+        for (int i = 0; i < wlen; ) {
+            int step = 1;
+            if (src[i] >= 0xD800 && src[i] <= 0xDBFF && i + 1 < wlen) step = 2;
+            char tmp[8];
+            int cb = WideCharToMultiByte(CP_UTF8, 0, src + i, step, tmp, (int)sizeof(tmp), NULL, NULL);
+            if (cb <= 0 || out + (size_t)cb > cap) break;
+            memcpy(dst + out, tmp, (size_t)cb);
+            out += (size_t)cb;
+            i += step;
+        }
+        return (int32_t)out;
+    }
+    return (int32_t)n;
+}
+
+static uint32_t colorref_to_rgb(COLORREF c) {
+    return ((uint32_t)GetRValue(c) << 16) | ((uint32_t)GetGValue(c) << 8) | (uint32_t)GetBValue(c);
+}
+
+static void push_event(int32_t kind, int32_t arg) {
+    if (!s_ev_lock_init) return;
+    EnterCriticalSection(&s_ev_lock);
+    int next = (s_ev_tail + 1) % EV_QUEUE_CAP;
+    if (next != s_ev_head) {
+        s_ev_q[s_ev_tail].kind = kind;
+        s_ev_q[s_ev_tail].arg = arg;
+        s_ev_tail = next;
+    }
+    LeaveCriticalSection(&s_ev_lock);
+}
+
+static void set_last_msg_w(const wchar_t *s) {
+    if (!s_ev_lock_init) {
+        wcsncpy(s_last_msg, s ? s : L"", ARRAYSIZE(s_last_msg) - 1);
+        s_last_msg[ARRAYSIZE(s_last_msg) - 1] = L'\0';
+        return;
+    }
+    EnterCriticalSection(&s_ev_lock);
+    wcsncpy(s_last_msg, s ? s : L"", ARRAYSIZE(s_last_msg) - 1);
+    s_last_msg[ARRAYSIZE(s_last_msg) - 1] = L'\0';
+    LeaveCriticalSection(&s_ev_lock);
+}
+
+static void set_plugin_op_msg_w(const wchar_t *s) {
+    if (s_ev_lock_init) EnterCriticalSection(&s_ev_lock);
+    wcsncpy(s_plugin_op_msg, s ? s : L"", ARRAYSIZE(s_plugin_op_msg) - 1);
+    s_plugin_op_msg[ARRAYSIZE(s_plugin_op_msg) - 1] = L'\0';
+    wcsncpy(s_last_msg, s ? s : L"", ARRAYSIZE(s_last_msg) - 1);
+    s_last_msg[ARRAYSIZE(s_last_msg) - 1] = L'\0';
+    if (s_ev_lock_init) LeaveCriticalSection(&s_ev_lock);
+}
+
+static void push_cmd_payload(const char *data, size_t len) {
+    if (!data || len == 0 || !s_ev_lock_init) return;
+    if (len > CMD_MAX_BYTES) len = CMD_MAX_BYTES;
+    EnterCriticalSection(&s_ev_lock);
+    int next = (s_cmd_tail + 1) % CMD_QUEUE_CAP;
+    if (next != s_cmd_head) {
+        memcpy(s_cmd_q[s_cmd_tail], data, len);
+        s_cmd_q[s_cmd_tail][len] = '\0';
+        s_cmd_len[s_cmd_tail] = len;
+        s_cmd_tail = next;
+    }
+    LeaveCriticalSection(&s_ev_lock);
+}
+
+static void build_pipe_name(wchar_t *out, size_t cap) {
+    wchar_t user[128] = {0};
+    DWORD ulen = ARRAYSIZE(user);
+    if (!GetUserNameW(user, &ulen) || !user[0]) {
+        wcsncpy(user, L"default", ARRAYSIZE(user) - 1);
+    }
+    wchar_t clean[96];
+    size_t o = 0;
+    for (size_t i = 0; user[i] && o + 1 < ARRAYSIZE(clean); ++i) {
+        wchar_t c = user[i];
+        if ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+            (c >= L'0' && c <= L'9') || c == L'_' || c == L'-') {
+            clean[o++] = c;
+        }
+    }
+    if (o == 0) {
+        wcsncpy(clean, L"default", ARRAYSIZE(clean) - 1);
+        clean[ARRAYSIZE(clean) - 1] = L'\0';
+    } else {
+        clean[o] = L'\0';
+    }
+    _snwprintf(out, cap - 1, L"\\\\.\\pipe\\BLaunch.Cmd.%ls", clean);
+    out[cap - 1] = L'\0';
+}
+
+static void append_quoted_arg_w(wchar_t *out, size_t cap, size_t *pos, const wchar_t *arg) {
+    if (!out || cap == 0 || !pos || !arg) return;
+    if (*pos > 0 && *pos + 1 < cap) {
+        out[(*pos)++] = L' ';
+        out[*pos] = L'\0';
+    }
+    bool need_quotes = (arg[0] == L'\0');
+    for (const wchar_t *p = arg; *p; p++) {
+        if (*p == L' ' || *p == L'\t' || *p == L'"') {
+            need_quotes = true;
+            break;
+        }
+    }
+    if (!need_quotes) {
+        while (*arg && *pos + 1 < cap) out[(*pos)++] = *arg++;
+        out[*pos] = L'\0';
+        return;
+    }
+    if (*pos + 1 < cap) out[(*pos)++] = L'"';
+    size_t backslashes = 0;
+    for (const wchar_t *p = arg; *p; p++) {
+        if (*p == L'\\') {
+            backslashes++;
+        } else if (*p == L'"') {
+            for (size_t i = 0; i < backslashes * 2 + 1 && *pos + 1 < cap; i++) {
+                out[(*pos)++] = L'\\';
+            }
+            if (*pos + 1 < cap) out[(*pos)++] = L'"';
+            backslashes = 0;
+        } else {
+            for (size_t i = 0; i < backslashes && *pos + 1 < cap; i++) {
+                out[(*pos)++] = L'\\';
+            }
+            backslashes = 0;
+            if (*pos + 1 < cap) out[(*pos)++] = *p;
+        }
+    }
+    for (size_t i = 0; i < backslashes * 2 && *pos + 1 < cap; i++) {
+        out[(*pos)++] = L'\\';
+    }
+    if (*pos + 1 < cap) out[(*pos)++] = L'"';
+    out[*pos] = L'\0';
+}
+
+static size_t collect_cli_args_u8(char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    out[0] = '\0';
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return 0;
+    wchar_t joined[2048];
+    joined[0] = L'\0';
+    size_t pos = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (!argv[i] || !argv[i][0]) continue;
+        if (_wcsicmp(argv[i], L"--headless-render") == 0) continue;
+        append_quoted_arg_w(joined, ARRAYSIZE(joined), &pos, argv[i]);
+    }
+    LocalFree(argv);
+    if (pos == 0) return 0;
+    int32_t n = wide_to_u8(joined, (uint8_t *)out, cap - 1);
+    if (n < 0) n = 0;
+    out[n] = '\0';
+    return (size_t)n;
+}
+
+static bool send_cli_via_pipe(const wchar_t *pipe_name, const char *payload, size_t len) {
+    if (!pipe_name || !pipe_name[0] || !payload || len == 0) return false;
+    if (len > CMD_MAX_BYTES) len = CMD_MAX_BYTES;
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        HANDLE hp = CreateFileW(pipe_name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        if (hp != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            BOOL ok = WriteFile(hp, payload, (DWORD)len, &written, NULL);
+            FlushFileBuffers(hp);
+            CloseHandle(hp);
+            return ok && written > 0;
+        }
+        DWORD err = GetLastError();
+        if (err == ERROR_PIPE_BUSY) {
+            WaitNamedPipeW(pipe_name, 50);
+        } else {
+            Sleep(50);
+        }
+    }
+    return false;
+}
+
+static DWORD WINAPI pipe_listener_main(LPVOID unused) {
+    (void)unused;
+    while (InterlockedCompareExchange(&s_pipe_stop, 0, 0) == 0) {
+        // Win32 shim: Named Pipe IPC for single-instance CLI commands (no std API on Windows).
+        HANDLE hp = CreateNamedPipeW(s_pipe_name,
+                                     PIPE_ACCESS_INBOUND,
+                                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                                     1,
+                                     0,
+                                     CMD_MAX_BYTES,
+                                     0,
+                                     NULL);
+        if (hp == INVALID_HANDLE_VALUE) {
+            Sleep(100);
+            continue;
+        }
+        BOOL connected = ConnectNamedPipe(hp, NULL) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
+        if (InterlockedCompareExchange(&s_pipe_stop, 0, 0) != 0) {
+            DisconnectNamedPipe(hp);
+            CloseHandle(hp);
+            break;
+        }
+        if (connected) {
+            char buf[CMD_MAX_BYTES + 1];
+            size_t total = 0;
+            while (total < CMD_MAX_BYTES) {
+                DWORD got = 0;
+                BOOL ok = ReadFile(hp, buf + total, (DWORD)(CMD_MAX_BYTES - total), &got, NULL);
+                if (!ok || got == 0) break;
+                total += got;
+            }
+            buf[total] = '\0';
+            if (total > 0) {
+                push_cmd_payload(buf, total);
+                push_event(EV_CLI_COMMAND, 0);
+            }
+        }
+        DisconnectNamedPipe(hp);
+        CloseHandle(hp);
+    }
+    return 0;
+}
+
+static void extract_initial(const wchar_t *name, wchar_t out[8]) {
+    if (!name || !blaunch_extract_initial(name, wcslen(name), out, 8)) {
+        out[0] = L'?';
+        out[1] = L'\0';
+    }
+}
+
+static void first_line_preview(const wchar_t *src, wchar_t *dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    if (!src) { dst[0] = L'\0'; return; }
+    (void)blaunch_first_line_preview(src, wcslen(src), dst, cap);
+}
+
+static bool get_game_mode(void) {
+    bool v;
+    if (s_ev_lock_init) EnterCriticalSection(&s_ev_lock);
+    v = s_game_mode;
+    if (s_ev_lock_init) LeaveCriticalSection(&s_ev_lock);
+    return v;
+}
+
+static void set_game_mode(bool enabled) {
+    if (s_ev_lock_init) EnterCriticalSection(&s_ev_lock);
+    s_game_mode = enabled;
+    if (s_ev_lock_init) LeaveCriticalSection(&s_ev_lock);
+}
+
+static HWND focused_child_os(DWORD thread) {
+    GUITHREADINFO info = { .cbSize = sizeof(info) };
+    return thread && GetGUIThreadInfo(thread, &info) ? info.hwndFocus : NULL;
+}
+
+static void capture_prev_foreground(void) {
+    HWND fg = GetForegroundWindow();
+    if (!fg || !IsWindow(fg)) return;
+    DWORD pid = 0;
+    DWORD tid = GetWindowThreadProcessId(fg, &pid);
+    if (pid == GetCurrentProcessId()) return;
+    if (s_ev_lock_init) EnterCriticalSection(&s_ev_lock);
+    s_prev_hwnd = fg;
+    s_prev_thread = tid;
+    s_prev_focus = focused_child_os(tid);
+    if (s_ev_lock_init) LeaveCriticalSection(&s_ev_lock);
+}
+
+static void expander_free_snapshot(void) {
+    if (!s_snip_lock_init) return;
+    EnterCriticalSection(&s_snip_lock);
+    for (size_t i = 0; i < s_exp_snip_count; ++i) {
+        free(s_exp_snips[i].trigger);
+        free(s_exp_snips[i].expansion);
+    }
+    free(s_exp_snips);
+    s_exp_snips = NULL;
+    s_exp_snip_count = 0;
+    LeaveCriticalSection(&s_snip_lock);
+}
+
+static void expander_sync_snippets(void) {
+    if (!s_snip_lock_init) return;
+    size_t n = g_snippets.count;
+    ExpanderSnippet *next = n ? calloc(n, sizeof(*next)) : NULL;
+    size_t out = 0;
+    if (next) {
+        for (size_t i = 0; i < n; ++i) {
+            const Item *it = &g_snippets.items[i];
+            if (!it->name || !it->name[0]) continue;
+            next[out].trigger = _wcsdup(it->name);
+            next[out].expansion = _wcsdup(it->expansion ? it->expansion : L"");
+            if (next[out].trigger && next[out].expansion) {
+                ++out;
+            } else {
+                free(next[out].trigger);
+                free(next[out].expansion);
+            }
+        }
+    }
+    EnterCriticalSection(&s_snip_lock);
+    for (size_t i = 0; i < s_exp_snip_count; ++i) {
+        free(s_exp_snips[i].trigger);
+        free(s_exp_snips[i].expansion);
+    }
+    free(s_exp_snips);
+    s_exp_snips = next;
+    s_exp_snip_count = out;
+    LeaveCriticalSection(&s_snip_lock);
+}
+
+static void expander_clear_buf(void) {
+    s_exp_buf[0] = L'\0';
+    s_exp_buf_len = 0;
+}
+
+static void expander_push_char(wchar_t c) {
+    if (s_exp_buf_len + 1 >= EXP_BUF_CAP) {
+        memmove(s_exp_buf, s_exp_buf + 1, (EXP_BUF_CAP - 2) * sizeof(wchar_t));
+        s_exp_buf_len = EXP_BUF_CAP - 2;
+    }
+    s_exp_buf[s_exp_buf_len++] = c;
+    s_exp_buf[s_exp_buf_len] = L'\0';
+}
+
+static bool expander_is_fg_excluded(HWND fg) {
+    if (!g_settings.snippet_excluded_apps[0]) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (!pid) return false;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return false;
+    wchar_t path[MAX_PATH] = {0};
+    DWORD len = ARRAYSIZE(path);
+    bool ok = QueryFullProcessImageNameW(proc, 0, path, &len) != FALSE;
+    CloseHandle(proc);
+    if (!ok || !path[0]) return false;
+    const wchar_t *base = wcsrchr(path, L'\\');
+    base = base ? base + 1 : path;
+    return blaunch_expander_app_excluded(base, wcslen(base),
+                                         g_settings.snippet_excluded_apps,
+                                         wcslen(g_settings.snippet_excluded_apps)) != 0;
+}
+
+static bool expander_match_snapshot(const wchar_t *buf, size_t buf_len,
+                                    wchar_t *out_exp, size_t exp_cap,
+                                    size_t *out_trig_len) {
+    bool found = false;
+    size_t best_len = 0;
+    if (!s_snip_lock_init || buf_len == 0) return false;
+    EnterCriticalSection(&s_snip_lock);
+    for (size_t i = 0; i < s_exp_snip_count; ++i) {
+        const wchar_t *trig = s_exp_snips[i].trigger;
+        if (!trig) continue;
+        size_t tlen = wcslen(trig);
+        if (tlen <= best_len) continue;
+        if (blaunch_match_expander_buffer(buf, buf_len, trig, tlen, 1) != 0) {
+            best_len = tlen;
+            wcsncpy(out_exp, s_exp_snips[i].expansion, exp_cap - 1);
+            out_exp[exp_cap - 1] = L'\0';
+            found = true;
+        }
+    }
+    LeaveCriticalSection(&s_snip_lock);
+    if (found && out_trig_len) *out_trig_len = best_len;
+    return found;
+}
+
+static void expand_snippet_with_cursor(const wchar_t *tmpl, wchar_t *out, size_t cap,
+                                       int32_t *out_cursor_back) {
+    if (out_cursor_back) *out_cursor_back = 0;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t date_s[32], time_s[32];
+    _snwprintf(date_s, ARRAYSIZE(date_s) - 1, L"%04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
+    date_s[ARRAYSIZE(date_s) - 1] = L'\0';
+    _snwprintf(time_s, ARRAYSIZE(time_s) - 1, L"%02d:%02d", st.wHour, st.wMinute);
+    time_s[ARRAYSIZE(time_s) - 1] = L'\0';
+    wchar_t *clip = NULL;
+    if (tmpl && wcsstr(tmpl, L"{clipboard}")) {
+        clip = read_text_from_clipboard();
+    }
+    int32_t cursor_end = -1;
+    int32_t n = blaunch_expand_template(tmpl ? tmpl : L"", tmpl ? wcslen(tmpl) : 0,
+                                        date_s, wcslen(date_s),
+                                        time_s, wcslen(time_s),
+                                        clip ? clip : L"", clip ? wcslen(clip) : 0,
+                                        out, cap > 0 ? cap - 1 : 0, &cursor_end, 1);
+    free(clip);
+    if (n < 0) n = 0;
+    if (cap > 0) {
+        if ((size_t)n >= cap) n = (int32_t)(cap - 1);
+        out[n] = L'\0';
+    }
+    if (out_cursor_back && cursor_end > 0 && cursor_end <= n) {
+        *out_cursor_back = cursor_end;
+    }
+}
+
+// Win32 shim: synthetic Unicode keystroke insertion via SendInput (no Blood std/pkg API).
+static bool send_unicode_insertion(HWND target_wnd, HWND target_focus, DWORD target_thread,
+                                   int backspaces, const wchar_t *text,
+                                   int32_t cursor_back, UINT trailing_vk,
+                                   bool check_focus) {
+    if (check_focus) {
+        if (!IsWindow(target_wnd) || GetForegroundWindow() != target_wnd) return false;
+        if (target_focus && (!IsWindow(target_focus) || focused_child_os(target_thread) != target_focus)) {
+            return false;
+        }
+    }
+    size_t raw_len = text ? wcslen(text) : 0;
+    size_t char_events = 0;
+    for (size_t i = 0; i < raw_len; ++i) {
+        if (text[i] == L'\n' && i > 0 && text[i - 1] == L'\r') continue;
+        ++char_events;
+    }
+    size_t bs = backspaces > 0 ? (size_t)backspaces : 0;
+    size_t cb = cursor_back > 0 ? (size_t)cursor_back : 0;
+    size_t tr = trailing_vk ? 1u : 0u;
+    size_t total_keys = bs + char_events + cb + tr;
+    if (total_keys == 0) return true;
+    INPUT *events = calloc(total_keys * 2, sizeof(*events));
+    if (!events) return false;
+
+    size_t idx = 0;
+    for (size_t b = 0; b < bs; ++b) {
+        events[idx] = (INPUT){ .type = INPUT_KEYBOARD, .ki = {VK_BACK, 0, 0, 0, 0} };
+        events[idx + 1] = events[idx];
+        events[idx + 1].ki.dwFlags |= KEYEVENTF_KEYUP;
+        idx += 2;
+    }
+    for (size_t i = 0; i < raw_len; ++i) {
+        if (text[i] == L'\n' && i > 0 && text[i - 1] == L'\r') continue;
+        if (text[i] == L'\r' || text[i] == L'\n') {
+            events[idx] = (INPUT){ .type = INPUT_KEYBOARD, .ki = {VK_RETURN, 0, 0, 0, 0} };
+        } else {
+            events[idx] = (INPUT){ .type = INPUT_KEYBOARD, .ki = {0, text[i], KEYEVENTF_UNICODE, 0, 0} };
+        }
+        events[idx + 1] = events[idx];
+        events[idx + 1].ki.dwFlags |= KEYEVENTF_KEYUP;
+        idx += 2;
+    }
+    for (size_t c = 0; c < cb; ++c) {
+        events[idx] = (INPUT){ .type = INPUT_KEYBOARD, .ki = {VK_LEFT, 0, 0, 0, 0} };
+        events[idx + 1] = events[idx];
+        events[idx + 1].ki.dwFlags |= KEYEVENTF_KEYUP;
+        idx += 2;
+    }
+    if (trailing_vk) {
+        events[idx] = (INPUT){ .type = INPUT_KEYBOARD, .ki = {(WORD)trailing_vk, 0, 0, 0, 0} };
+        events[idx + 1] = events[idx];
+        events[idx + 1].ki.dwFlags |= KEYEVENTF_KEYUP;
+        idx += 2;
+    }
+    UINT count = (UINT)idx;
+    bool ok = SendInput(count, events, sizeof(*events)) == count;
+    free(events);
+    return ok;
+}
+
+static LRESULT CALLBACK expander_ll_hook(int code, WPARAM wp, LPARAM lp) {
+    if (code != HC_ACTION || !g_settings.snippet_global_expand || get_game_mode()) {
+        return CallNextHookEx(s_exp_hook, code, wp, lp);
+    }
+    if (wp != WM_KEYDOWN && wp != WM_SYSKEYDOWN) {
+        return CallNextHookEx(s_exp_hook, code, wp, lp);
+    }
+    const KBDLLHOOKSTRUCT *kb = (const KBDLLHOOKSTRUCT *)lp;
+    if (!kb || (kb->flags & LLKHF_INJECTED)) {
+        return CallNextHookEx(s_exp_hook, code, wp, lp);
+    }
+    UINT vk = kb->vkCode;
+    // Ignore pure modifier presses without destroying the rolling buffer unless Ctrl/Alt/Win held.
+    if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_CAPITAL) {
+        return CallNextHookEx(s_exp_hook, code, wp, lp);
+    }
+    bool mod_held = ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) ||
+                    ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) ||
+                    ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
+                    ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+    if (mod_held || vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+        vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU || vk == VK_LWIN || vk == VK_RWIN) {
+        expander_clear_buf();
+        return CallNextHookEx(s_exp_hook, code, wp, lp);
+    }
+    HWND fg = GetForegroundWindow();
+    if (!fg) {
+        expander_clear_buf();
+        return CallNextHookEx(s_exp_hook, code, wp, lp);
+    }
+    DWORD pid = 0;
+    DWORD tid = GetWindowThreadProcessId(fg, &pid);
+    if (pid == GetCurrentProcessId()) {
+        expander_clear_buf();
+        return CallNextHookEx(s_exp_hook, code, wp, lp);
+    }
+    HWND focus = focused_child_os(tid);
+    if (fg != s_exp_fg || focus != s_exp_focus) {
+        s_exp_fg = fg;
+        s_exp_focus = focus;
+        expander_clear_buf();
+    }
+    if (vk == VK_BACK) {
+        if (s_exp_buf_len > 0) s_exp_buf[--s_exp_buf_len] = L'\0';
+        return CallNextHookEx(s_exp_hook, code, wp, lp);
+    }
+    if (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN ||
+        vk == VK_HOME || vk == VK_END || vk == VK_PRIOR || vk == VK_NEXT ||
+        vk == VK_ESCAPE || vk == VK_DELETE || vk == VK_INSERT) {
+        expander_clear_buf();
+        return CallNextHookEx(s_exp_hook, code, wp, lp);
+    }
+    SnippetTriggerMode mode = g_settings.snippet_trigger_mode;
+    bool is_delim = false;
+    UINT trailing_vk = 0;
+    if (vk == VK_TAB && (mode == SNIP_TRIG_TAB || mode == SNIP_TRIG_SPACE_TAB)) {
+        is_delim = true;
+        trailing_vk = 0;
+    } else if (vk == VK_SPACE && (mode == SNIP_TRIG_SPACE || mode == SNIP_TRIG_SPACE_TAB)) {
+        is_delim = true;
+        trailing_vk = VK_SPACE;
+    } else if (vk == VK_RETURN && mode == SNIP_TRIG_ENTER) {
+        is_delim = true;
+        trailing_vk = VK_RETURN;
+    }
+    if (is_delim && s_exp_buf_len >= 2 && !expander_is_fg_excluded(fg)) {
+        wchar_t exp_tmpl[MAX_EXPANSION];
+        size_t trig_len = 0;
+        if (expander_match_snapshot(s_exp_buf, s_exp_buf_len, exp_tmpl, ARRAYSIZE(exp_tmpl), &trig_len)) {
+            if (s_ev_lock_init) EnterCriticalSection(&s_ev_lock);
+            free(s_pending_exp.expansion);
+            s_pending_exp.target_wnd = fg;
+            s_pending_exp.target_focus = focus;
+            s_pending_exp.target_thread = tid;
+            s_pending_exp.backspaces = (int)trig_len;
+            s_pending_exp.trailing_vk = trailing_vk;
+            s_pending_exp.expansion = _wcsdup(exp_tmpl);
+            s_pending_exp.from_palette = false;
+            if (s_ev_lock_init) LeaveCriticalSection(&s_ev_lock);
+            expander_clear_buf();
+            if (s_tray_hwnd) PostMessageW(s_tray_hwnd, WM_TRAY_EXPAND_SNIPPET, 0, 0);
+            return 1;
+        }
+    }
+    if (vk == VK_SPACE) {
+        expander_push_char(L' ');
+        return CallNextHookEx(s_exp_hook, code, wp, lp);
+    }
+    if (vk == VK_TAB) {
+        expander_push_char(L'\t');
+        return CallNextHookEx(s_exp_hook, code, wp, lp);
+    }
+    if (vk == VK_RETURN) {
+        expander_push_char(L'\n');
+        return CallNextHookEx(s_exp_hook, code, wp, lp);
+    }
+    BYTE kstate[256] = {0};
+    if (GetAsyncKeyState(VK_SHIFT) & 0x8000) kstate[VK_SHIFT] = 0x80;
+    if (GetKeyState(VK_CAPITAL) & 1) kstate[VK_CAPITAL] = 0x01;
+    HKL hkl = GetKeyboardLayout(tid);
+    wchar_t chs[4] = {0};
+    // Flag 0x4 prevents ToUnicodeEx from mutating active dead-key state on Windows 10+.
+    int rc = ToUnicodeEx(vk, kb->scanCode, kstate, chs, ARRAYSIZE(chs), 0x4, hkl);
+    if (rc > 0) {
+        for (int i = 0; i < rc; ++i) {
+            if (chs[i] >= 32) expander_push_char(chs[i]);
+        }
+        if (mode == SNIP_TRIG_IMMEDIATE && s_exp_buf_len >= 2 && !expander_is_fg_excluded(fg)) {
+            wchar_t exp_tmpl[MAX_EXPANSION];
+            size_t trig_len = 0;
+            if (expander_match_snapshot(s_exp_buf, s_exp_buf_len, exp_tmpl, ARRAYSIZE(exp_tmpl), &trig_len)) {
+                if (s_ev_lock_init) EnterCriticalSection(&s_ev_lock);
+                free(s_pending_exp.expansion);
+                s_pending_exp.target_wnd = fg;
+                s_pending_exp.target_focus = focus;
+                s_pending_exp.target_thread = tid;
+                s_pending_exp.backspaces = trig_len > 0 ? (int)(trig_len - 1) : 0;
+                s_pending_exp.trailing_vk = 0;
+                s_pending_exp.expansion = _wcsdup(exp_tmpl);
+                s_pending_exp.from_palette = false;
+                if (s_ev_lock_init) LeaveCriticalSection(&s_ev_lock);
+                expander_clear_buf();
+                if (s_tray_hwnd) PostMessageW(s_tray_hwnd, WM_TRAY_EXPAND_SNIPPET, 0, 0);
+                return 1;
+            }
+        }
+    }
+    return CallNextHookEx(s_exp_hook, code, wp, lp);
+}
+
+static void expander_update_hook(void) {
+    bool want = g_settings.snippet_global_expand && !get_game_mode();
+    if (want && !s_exp_hook) {
+        // Win32 shim: WH_KEYBOARD_LL is required for global typing expansion (no Blood std/pkg API).
+        s_exp_hook = SetWindowsHookExW(WH_KEYBOARD_LL, expander_ll_hook, GetModuleHandleW(NULL), 0);
+    } else if (!want && s_exp_hook) {
+        UnhookWindowsHookEx(s_exp_hook);
+        s_exp_hook = NULL;
+        expander_clear_buf();
+    }
+}
+
+static void run_pending_global_expand(void) {
+    PendingExpReq req = {0};
+    if (s_ev_lock_init) EnterCriticalSection(&s_ev_lock);
+    req = s_pending_exp;
+    s_pending_exp = (PendingExpReq){0};
+    if (s_ev_lock_init) LeaveCriticalSection(&s_ev_lock);
+    if (!req.expansion) return;
+    wchar_t expanded[MAX_EXPANSION];
+    int32_t cursor_back = 0;
+    expand_snippet_with_cursor(req.expansion, expanded, ARRAYSIZE(expanded), &cursor_back);
+    free(req.expansion);
+    if (!send_unicode_insertion(req.target_wnd, req.target_focus, req.target_thread,
+                                req.backspaces, expanded, cursor_back, req.trailing_vk, true)) {
+        copy_text_to_clipboard(expanded);
+    }
+}
+
+static void run_pending_palette_insert_tick(HWND hwnd) {
+    if (!s_pending_ins_active) return;
+    if (!s_pending_ins.expansion) {
+        s_pending_ins_active = false;
+        KillTimer(hwnd, TRAY_INSERT_TIMER);
+        return;
+    }
+    bool focus_ok = IsWindow(s_pending_ins.target_wnd) &&
+                    GetForegroundWindow() == s_pending_ins.target_wnd &&
+                    (!s_pending_ins.target_focus ||
+                     focused_child_os(s_pending_ins.target_thread) == s_pending_ins.target_focus);
+    if (GetTickCount64() >= s_pending_ins.deadline) {
+        wchar_t *txt = s_pending_ins.expansion;
+        s_pending_ins.expansion = NULL;
+        s_pending_ins_active = false;
+        KillTimer(hwnd, TRAY_INSERT_TIMER);
+        copy_text_to_clipboard(txt);
+        free(txt);
+        return;
+    }
+    if (!focus_ok) return;
+    const int release[] = {VK_RETURN, VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN};
+    for (size_t i = 0; i < ARRAYSIZE(release); ++i) {
+        if (GetAsyncKeyState(release[i]) & 0x8000) return;
+    }
+    PendingExpReq req = s_pending_ins;
+    s_pending_ins = (PendingExpReq){0};
+    s_pending_ins_active = false;
+    KillTimer(hwnd, TRAY_INSERT_TIMER);
+    wchar_t expanded[MAX_EXPANSION];
+    int32_t cursor_back = 0;
+    expand_snippet_with_cursor(req.expansion, expanded, ARRAYSIZE(expanded), &cursor_back);
+    free(req.expansion);
+    if (!send_unicode_insertion(req.target_wnd, req.target_focus, req.target_thread,
+                                0, expanded, cursor_back, 0, true)) {
+        copy_text_to_clipboard(expanded);
+    }
+}
+
+/* --- Background Tray Icon & Global Hotkey Thread --- */
+static void tray_build_tip(wchar_t *buf, size_t cap) {
+    if (!buf || cap == 0) return;
+    if (get_game_mode()) {
+        wcsncpy(buf, L"BLaunch (Game Mode — paused)", cap - 1);
+        buf[cap - 1] = L'\0';
+        return;
+    }
+    wchar_t hk[64] = {0};
+    format_hotkey_display(g_keys[0], hk, ARRAYSIZE(hk));
+    if (hk[0]) _snwprintf(buf, cap - 1, L"BLaunch (%ls)", hk);
+    else wcsncpy(buf, L"BLaunch", cap - 1);
+    buf[cap - 1] = L'\0';
+}
+
+static void tray_update_tip(HWND hwnd) {
+    if (!s_tray_added) return;
+    NOTIFYICONDATAW nid = {0};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_TIP;
+    tray_build_tip(nid.szTip, ARRAYSIZE(nid.szTip));
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+static void tray_add(HWND hwnd) {
+    if (s_tray_added || !g_settings.show_tray_icon) return;
+    NOTIFYICONDATAW nid = {0};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = TRAY;
+    nid.hIcon = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_BLAUNCH),
+                                  IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                  GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+    if (!nid.hIcon) nid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+    tray_build_tip(nid.szTip, ARRAYSIZE(nid.szTip));
+    if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+        s_tray_added = true;
+        nid.uVersion = NOTIFYICON_VERSION_4;
+        s_tray_v4 = Shell_NotifyIconW(NIM_SETVERSION, &nid) != FALSE;
+    }
+}
+
+static void tray_remove(HWND hwnd) {
+    if (!s_tray_added) return;
+    NOTIFYICONDATAW nid = {0};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    s_tray_added = false;
+}
+
+static void tray_register_hotkeys(HWND hwnd) {
+    UnregisterHotKey(hwnd, HOT_LAUNCH);
+    UnregisterHotKey(hwnd, HOT_SNIPPETS);
+    // Win32 shim: pause global hotkey via UnregisterHotKey while Game Mode is active.
+    if (get_game_mode()) {
+        if (s_ev_lock_init) EnterCriticalSection(&s_ev_lock);
+        s_hotkey_ok[0] = false;
+        s_hotkey_ok[1] = true;
+        s_hotkey_err[0] = 0;
+        s_hotkey_err[1] = 0;
+        if (s_ev_lock_init) LeaveCriticalSection(&s_ev_lock);
+        g_hotkeys_ok = false;
+        return;
+    }
+    SetLastError(0);
+    bool ok0 = RegisterHotKey(hwnd, HOT_LAUNCH, g_keys[0].modifiers | MOD_NOREPEAT, g_keys[0].key) != FALSE;
+    DWORD err0 = ok0 ? 0 : GetLastError();
+    if (s_ev_lock_init) EnterCriticalSection(&s_ev_lock);
+    s_hotkey_ok[0] = ok0;
+    s_hotkey_ok[1] = true;
+    s_hotkey_err[0] = err0;
+    s_hotkey_err[1] = 0;
+    if (s_ev_lock_init) LeaveCriticalSection(&s_ev_lock);
+    g_hotkeys_ok = ok0;
+}
+
+static void tray_show_menu(HWND hwnd) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    apply_dark_menu_theme(g_theme ? g_theme->is_dark : true);
+    wchar_t hk0[64] = {0};
+    format_hotkey_display(g_keys[0], hk0, ARRAYSIZE(hk0));
+    wchar_t lbl_open[128];
+    if (hk0[0]) _snwprintf(lbl_open, ARRAYSIZE(lbl_open) - 1, L"Open BLaunch\t%ls", hk0);
+    else wcsncpy(lbl_open, L"Open BLaunch", ARRAYSIZE(lbl_open) - 1);
+    lbl_open[ARRAYSIZE(lbl_open) - 1] = L'\0';
+
+    bool game_mode = get_game_mode();
+    AppendMenuW(menu, MF_STRING, MENU_OPEN, lbl_open);
+    AppendMenuW(menu, MF_STRING | (game_mode ? MF_CHECKED : 0), MENU_GAME_MODE,
+                L"Game Mode (pause hotkeys)");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, MENU_MANAGE, L"Manage Commands & Snippets...");
+    AppendMenuW(menu, MF_STRING, MENU_SETTINGS, L"Settings...");
+    AppendMenuW(menu, MF_STRING, MENU_PLUGINS, L"Plugins...");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, MENU_RELOAD, L"Reload & Rescan");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, MENU_EXIT, L"Quit BLaunch");
+
+    POINT pt;
+    GetCursorPos(&pt);
+    SetForegroundWindow(hwnd);
+    UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, hwnd, NULL);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+
+    switch (cmd) {
+        case MENU_OPEN: push_event(EV_OPEN_PALETTE, 0); break;
+        case MENU_OPEN_SNIPPETS_BR: push_event(EV_OPEN_SNIPPETS, 0); break;
+        case MENU_GAME_MODE:
+            set_game_mode(!game_mode);
+            tray_register_hotkeys(hwnd);
+            expander_update_hook();
+            tray_update_tip(hwnd);
+            break;
+        case MENU_MANAGE: push_event(EV_OPEN_MANAGER, 0); break;
+        case MENU_SETTINGS: push_event(EV_OPEN_SETTINGS, 0); break;
+        case MENU_PLUGINS: push_event(EV_OPEN_PLUGINS, 0); break;
+        case MENU_RELOAD: push_event(EV_RELOAD, 0); break;
+        case MENU_EXIT: push_event(EV_QUIT, 0); break;
+        default: break;
+    }
+}
+
+static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (s_taskbar_created && msg == s_taskbar_created) {
+        s_tray_added = false;
+        tray_add(hwnd);
+        return 0;
+    }
+    switch (msg) {
+        case WM_CREATE:
+            tray_add(hwnd);
+            tray_register_hotkeys(hwnd);
+            expander_update_hook();
+            return 0;
+        case WM_HOTKEY:
+            capture_prev_foreground();
+            if (wp == HOT_LAUNCH) push_event(EV_OPEN_PALETTE, 0);
+            return 0;
+        case WM_TRAY_PROBE_HOTKEY: {
+            UINT mods = (UINT)wp;
+            UINT vk = (UINT)lp;
+            SetLastError(0);
+            BOOL ok = RegisterHotKey(hwnd, HOT_PROBE, mods | MOD_NOREPEAT, vk);
+            if (ok) {
+                UnregisterHotKey(hwnd, HOT_PROBE);
+                s_probe_err = 0;
+                return 1;
+            }
+            s_probe_err = GetLastError();
+            return 0;
+        }
+        case WM_TRAY_EXPAND_SNIPPET:
+            run_pending_global_expand();
+            return 0;
+        case WM_TRAY_INSERT_SNIPPET:
+            if (s_pending_ins.expansion) {
+                s_pending_ins_active = true;
+                if (IsWindow(s_pending_ins.target_wnd)) {
+                    SetForegroundWindow(s_pending_ins.target_wnd);
+                }
+                SetTimer(hwnd, TRAY_INSERT_TIMER, 25, NULL);
+            }
+            return 0;
+        case WM_TIMER:
+            if (wp == TRAY_INSERT_TIMER) {
+                run_pending_palette_insert_tick(hwnd);
+            }
+            return 0;
+        case TRAY: {
+            UINT ev = s_tray_v4 ? LOWORD(lp) : (UINT)lp;
+            if (ev == WM_LBUTTONUP || ev == NIN_SELECT || ev == NIN_KEYSELECT) {
+                capture_prev_foreground();
+                push_event(EV_OPEN_PALETTE, 0);
+            } else if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
+                tray_show_menu(hwnd);
+            }
+            return 0;
+        }
+        case OPEN_LAUNCHER:
+            capture_prev_foreground();
+            push_event(EV_OPEN_PALETTE, 0);
+            return 0;
+        case INDEX_READY:
+            push_event(EV_INDEX_READY, 0);
+            return 0;
+        case PLUGIN_RESULTS_READY:
+            push_event(EV_PLUGIN_RESULTS, (int32_t)wp);
+            return 0;
+        case WM_TRAY_SYNC:
+            if (g_settings.show_tray_icon) tray_add(hwnd);
+            else tray_remove(hwnd);
+            tray_register_hotkeys(hwnd);
+            expander_update_hook();
+            tray_update_tip(hwnd);
+            return 0;
+        case WM_TRAY_STOP:
+            KillTimer(hwnd, TRAY_INSERT_TIMER);
+            if (s_exp_hook) {
+                UnhookWindowsHookEx(s_exp_hook);
+                s_exp_hook = NULL;
+            }
+            UnregisterHotKey(hwnd, HOT_LAUNCH);
+            UnregisterHotKey(hwnd, HOT_SNIPPETS);
+            tray_remove(hwnd);
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+        default:
+            return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+static DWORD WINAPI tray_thread_main(void *unused) {
+    (void)unused;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    s_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+    WNDCLASSW wc = {0};
+    wc.lpfnWndProc = tray_wndproc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = TRAY_CLASS;
+    RegisterClassW(&wc);
+
+    s_tray_hwnd = CreateWindowExW(0, TRAY_CLASS, L"BLaunch Tray", WS_POPUP,
+                                  0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
+    if (!s_tray_hwnd) {
+        s_tray_hwnd = CreateWindowExW(0, TRAY_CLASS, L"BLaunch Tray", WS_POPUP,
+                                      0, 0, 0, 0, NULL, NULL, wc.hInstance, NULL);
+    }
+    g_window = s_tray_hwnd;
+    if (s_tray_ready) SetEvent(s_tray_ready);
+
+    MSG m;
+    while (GetMessageW(&m, NULL, 0, 0) > 0) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    if (SUCCEEDED(hr)) CoUninitialize();
+    return 0;
+}
+
+/* --- Query & ranking helpers --- */
+static void compute_match_span(const wchar_t *fold_q, const wchar_t *name,
+                               int *out_start, int *out_len) {
+    *out_start = -1;
+    *out_len = 0;
+    if (!fold_q || !*fold_q || !name || !*name) return;
+    wchar_t *fold_n = fold_text(name);
+    if (!fold_n) return;
+    size_t qlen = wcslen(fold_q);
+    size_t nlen = wcslen(fold_n);
+    if (nlen > 0 && qlen <= nlen) {
+        uint8_t mask[512] = {0};
+        size_t mlen = nlen < ARRAYSIZE(mask) ? nlen : ARRAYSIZE(mask);
+        int32_t matched = blaunch_fuzzy_match_mask(fold_q, qlen, fold_n, nlen, mask, mlen);
+        if (matched > 0) {
+            int first = -1, run = 0;
+            for (size_t i = 0; i < mlen; ++i) {
+                if (mask[i]) {
+                    if (first < 0) first = (int)i;
+                    run++;
+                } else if (first >= 0) {
+                    break;
+                }
+            }
+            *out_start = first;
+            *out_len = run;
+        }
+    }
+    free(fold_n);
+}
+
+static int cmp_bridge_hits(const void *a, const void *b) {
+    const BridgeHit *ha = (const BridgeHit *)a;
+    const BridgeHit *hb = (const BridgeHit *)b;
+    if (hb->score != ha->score) return (hb->score > ha->score) ? 1 : -1;
+    return _wcsicmp(ha->title, hb->title);
+}
+
+static void push_item_hit(const Item *it, int32_t score, const wchar_t *fold_q, bool is_recent) {
+    if (!it || !it->name || s_hit_count >= MAX_TOTAL_HITS) return;
+    BridgeHit *h = &s_hits[s_hit_count++];
+    memset(h, 0, sizeof(*h));
+    h->kind = (int)it->kind;
+    h->score = score;
+    h->plugin_result_idx = -1;
+    wcsncpy(h->title, it->name, ARRAYSIZE(h->title) - 1);
+    extract_initial(it->name, h->initial);
+    if (is_recent) h->flags |= HIT_FLAG_IS_RECENT;
+
+    if (it->kind == ITEM_APP) {
+        h->pidl = it->id;
+        h->flags |= HIT_FLAG_CAN_ADMIN;
+        /* Keep App subtitle calm & empty unless user wants source badges */
+        h->subtitle[0] = L'\0';
+        wcsncpy(h->badge, L"App", ARRAYSIZE(h->badge) - 1);
+    } else if (it->kind == ITEM_COMMAND) {
+        if (it->target) {
+            wcsncpy(h->target, it->target, ARRAYSIZE(h->target) - 1);
+            wcsncpy(h->subtitle, it->target, ARRAYSIZE(h->subtitle) - 1);
+        }
+        if (it->args) wcsncpy(h->args, it->args, ARRAYSIZE(h->args) - 1);
+        wcsncpy(h->badge, L"Command", ARRAYSIZE(h->badge) - 1);
+        h->flags |= HIT_FLAG_CAN_EDIT | HIT_FLAG_CAN_ADMIN;
+    } else if (it->kind == ITEM_SNIPPET) {
+        if (it->expansion) {
+            wcsncpy(h->expansion, it->expansion, ARRAYSIZE(h->expansion) - 1);
+            first_line_preview(it->expansion, h->subtitle, ARRAYSIZE(h->subtitle));
+        }
+        wcsncpy(h->badge, L"Snippet", ARRAYSIZE(h->badge) - 1);
+        wcsncpy(h->initial, L";", ARRAYSIZE(h->initial) - 1);
+        h->flags |= HIT_FLAG_CAN_EDIT;
+    }
+    compute_match_span(fold_q, h->title, &h->match_start, &h->match_len);
+}
+
+static void push_plugin_hit(const PluginResult *pr, int idx, const wchar_t *fold_q) {
+    if (!pr || s_hit_count >= MAX_TOTAL_HITS) return;
+    BridgeHit *h = &s_hits[s_hit_count++];
+    memset(h, 0, sizeof(*h));
+    h->kind = HIT_KIND_PLUGIN;
+    h->score = pr->score > 0 ? pr->score : 15000;
+    h->plugin_result_idx = idx;
+    wcsncpy(h->title, pr->title, ARRAYSIZE(h->title) - 1);
+    wcsncpy(h->subtitle, pr->subtitle, ARRAYSIZE(h->subtitle) - 1);
+    wcsncpy(h->badge, pr->badge, ARRAYSIZE(h->badge) - 1);
+    wcsncpy(h->autocomplete, pr->autocomplete, ARRAYSIZE(h->autocomplete) - 1);
+    wcsncpy(h->target, pr->local_arg, ARRAYSIZE(h->target) - 1);
+    if (pr->badge[0]) {
+        h->initial[0] = towupper(pr->badge[0]);
+        h->initial[1] = L'\0';
+    } else {
+        extract_initial(pr->title, h->initial);
+    }
+    if (wcscmp(pr->local_action, L"noop") == 0) h->flags |= HIT_FLAG_NOOP;
+    if (pr->is_calc_hero) h->flags |= HIT_FLAG_CALC_HERO;
+    if (pr->is_mono_preview) h->flags |= HIT_FLAG_MONO;
+    if (pr->has_swatch) {
+        h->flags |= HIT_FLAG_HAS_SWATCH;
+        h->swatch_rgb = colorref_to_rgb(pr->swatch_color);
+    }
+    compute_match_span(fold_q, h->title, &h->match_start, &h->match_len);
+}
+
+static void rebuild_bridge_hits(bool allow_async) {
+    s_hit_count = 0;
+    s_is_recent_section = false;
+    const wchar_t *raw = s_last_raw_query;
+    const wchar_t *fold = s_last_fold_query;
+    size_t flen = wcslen(fold);
+
+    if (s_last_snippets_mode) {
+        for (size_t i = 0; i < g_snippets.count; ++i) {
+            const Item *it = &g_snippets.items[i];
+            int32_t sc = flen == 0 ? 100 : blaunch_rank(fold, flen, it->fold, it->length);
+            if (sc > 0) {
+                sc += g_settings.usage_boost ? usage_get_boost(it->name) : 0;
+                push_item_hit(it, sc, fold, false);
+            }
+        }
+        qsort(s_hits, (size_t)s_hit_count, sizeof(BridgeHit), cmp_bridge_hits);
+        return;
+    }
+
+    if (flen == 0) {
+        if (g_settings.compact_empty_query) return;
+        /* Prefer Recent & Frequent items first so empty query feels intentional */
+        int recent_found = 0;
+        for (size_t i = 0; i < g_commands.count; ++i) {
+            int32_t cnt = usage_get_count(g_commands.items[i].name);
+            if (cnt > 0) {
+                recent_found++;
+                push_item_hit(&g_commands.items[i], 10000 + usage_get_boost(g_commands.items[i].name), L"", true);
+            }
+        }
+        for (size_t i = 0; i < g_apps.count; ++i) {
+            int32_t cnt = usage_get_count(g_apps.items[i].name);
+            if (cnt > 0) {
+                recent_found++;
+                push_item_hit(&g_apps.items[i], 10000 + usage_get_boost(g_apps.items[i].name), L"", true);
+            }
+        }
+        if (recent_found > 0) {
+            s_is_recent_section = true;
+            qsort(s_hits, (size_t)s_hit_count, sizeof(BridgeHit), cmp_bridge_hits);
+            return;
+        }
+        /* No usage history yet: show up to 7 curated apps/commands cleanly */
+        for (size_t i = 0; i < g_commands.count && s_hit_count < g_settings.max_results; ++i) {
+            push_item_hit(&g_commands.items[i], 500 - (int32_t)i, L"", false);
+        }
+        for (size_t i = 0; i < g_apps.count && s_hit_count < g_settings.max_results; ++i) {
+            push_item_hit(&g_apps.items[i], 400 - (int32_t)i, L"", false);
+        }
+        return;
+    }
+
+    /* Non-empty query: run 1P plugins synchronously */
+    bool exclusive = false;
+    s_plug_res_count = 0;
+    plugins_query_sync(raw, fold, s_last_query_gen, s_plug_res, MAX_PLUGIN_RESULTS,
+                       &s_plug_res_count, &exclusive);
+    for (int i = 0; i < s_plug_res_count; ++i) {
+        push_plugin_hit(&s_plug_res[i], i, fold);
+    }
+
+    if (!exclusive) {
+        for (size_t i = 0; i < g_commands.count; ++i) {
+            const Item *it = &g_commands.items[i];
+            int32_t sc = blaunch_rank(fold, flen, it->fold, it->length);
+            if (sc > 0) {
+                sc += g_settings.usage_boost ? usage_get_boost(it->name) : 0;
+                push_item_hit(it, sc + 50, fold, false);
+            }
+        }
+        for (size_t i = 0; i < g_apps.count; ++i) {
+            const Item *it = &g_apps.items[i];
+            int32_t sc = blaunch_rank(fold, flen, it->fold, it->length);
+            if (sc > 0) {
+                sc += g_settings.usage_boost ? usage_get_boost(it->name) : 0;
+                push_item_hit(it, sc, fold, false);
+            }
+        }
+        if (raw[0] == L';') {
+            for (size_t i = 0; i < g_snippets.count; ++i) {
+                const Item *it = &g_snippets.items[i];
+                int32_t sc = blaunch_rank(fold, flen, it->fold, it->length);
+                if (sc > 0) {
+                    sc += g_settings.usage_boost ? usage_get_boost(it->name) : 0;
+                    push_item_hit(it, sc, fold, false);
+                }
+            }
+        }
+        if (blaunch_is_adhoc_input(raw, wcslen(raw)) && s_hit_count < MAX_TOTAL_HITS) {
+            BridgeHit *h = &s_hits[s_hit_count++];
+            memset(h, 0, sizeof(*h));
+            h->kind = HIT_KIND_ADHOC;
+            h->score = 18000;
+            h->plugin_result_idx = -1;
+            h->is_adhoc_shell = (raw[0] == L'>');
+            const wchar_t *tgt = h->is_adhoc_shell ? raw + 1 : raw;
+            while (h->is_adhoc_shell && *tgt == L' ') tgt++;
+            wcsncpy(h->target, tgt, ARRAYSIZE(h->target) - 1);
+            wcsncpy(h->title, h->is_adhoc_shell ? tgt : raw, ARRAYSIZE(h->title) - 1);
+            wcsncpy(h->subtitle, h->is_adhoc_shell ? L"Run command in shell" : L"Open URL or path",
+                    ARRAYSIZE(h->subtitle) - 1);
+            wcsncpy(h->badge, h->is_adhoc_shell ? L"Shell" : L"Open", ARRAYSIZE(h->badge) - 1);
+            wcsncpy(h->initial, h->is_adhoc_shell ? L">" : L"/", ARRAYSIZE(h->initial) - 1);
+            h->flags |= HIT_FLAG_CAN_ADMIN;
+        }
+    }
+
+    qsort(s_hits, (size_t)s_hit_count, sizeof(BridgeHit), cmp_bridge_hits);
+
+    if (allow_async && raw[0]) {
+        s_has_async = plugins_query_async(raw, s_last_query_gen);
+    } else {
+        s_has_async = false;
+    }
+}
+
+/* --- Exported OS Bridge API (matching src/os_bridge.blood) --- */
+int32_t blaunch_os_init(void) {
+    if (s_inited) return 1;
+    build_pipe_name(s_pipe_name, ARRAYSIZE(s_pipe_name));
+    char cli_u8[CMD_MAX_BYTES + 1];
+    size_t cli_len = collect_cli_args_u8(cli_u8, sizeof(cli_u8));
+
+    // Win32 shim: single-instance mutex so second launch activates running instance.
+    s_mutex = CreateMutexW(NULL, TRUE, L"Local\\BLaunch.Palette");
+    if (s_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (cli_len == 0 || !send_cli_via_pipe(s_pipe_name, cli_u8, cli_len)) {
+            HWND existing = FindWindowW(TRAY_CLASS, NULL);
+            if (!existing) existing = FindWindowW(L"BLaunch.Palette", NULL);
+            if (existing) PostMessageW(existing, OPEN_LAUNCHER, 0, 0);
+        }
+        CloseHandle(s_mutex);
+        s_mutex = NULL;
+        return 0;
+    }
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    InitializeCriticalSection(&s_ev_lock);
+    s_ev_lock_init = true;
+    InitializeCriticalSection(&s_snip_lock);
+    s_snip_lock_init = true;
+
+    setup_config();
+    reload_themes();
+    reload_config(true);
+    expander_sync_snippets();
+    history_load();
+    usage_load();
+
+    s_tray_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    s_tray_thread = CreateThread(NULL, 0, tray_thread_main, NULL, 0, NULL);
+    if (s_tray_ready) {
+        WaitForSingleObject(s_tray_ready, 2000);
+        CloseHandle(s_tray_ready);
+        s_tray_ready = NULL;
+    }
+    plugins_init(g_config_dir, s_tray_hwnd);
+    refresh_apps();
+
+    InitializeCriticalSection(&s_icon_lock);
+    s_icon_lock_init = true;
+    InterlockedExchange(&s_icon_stop, 0);
+    InterlockedExchange(&s_icon_ready_pending, 0);
+    s_icon_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (s_icon_event) {
+        s_icon_thread = CreateThread(NULL, 0, os_icon_worker_main, NULL, 0, NULL);
+    }
+
+    InterlockedExchange(&s_pipe_stop, 0);
+    s_pipe_thread = CreateThread(NULL, 0, pipe_listener_main, NULL, 0, NULL);
+
+    if (cli_len > 0) {
+        push_cmd_payload(cli_u8, cli_len);
+        push_event(EV_CLI_COMMAND, 0);
+    }
+    if (!g_settings.start_hidden_in_tray) {
+        push_event(EV_OPEN_PALETTE, 0);
+    }
+    s_inited = true;
+    return 1;
+}
+
+void blaunch_os_shutdown(void) {
+    if (!s_inited) return;
+    s_inited = false;
+    InterlockedExchange(&s_pipe_stop, 1);
+    if (s_pipe_thread) {
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            if (s_pipe_name[0]) {
+                HANDLE wake = CreateFileW(s_pipe_name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+                if (wake != INVALID_HANDLE_VALUE) CloseHandle(wake);
+            }
+            if (WaitForSingleObject(s_pipe_thread, 25) == WAIT_OBJECT_0) break;
+        }
+        CloseHandle(s_pipe_thread);
+        s_pipe_thread = NULL;
+    }
+    if (s_plugin_op_thread) {
+        WaitForSingleObject(s_plugin_op_thread, 2000);
+        CloseHandle(s_plugin_op_thread);
+        s_plugin_op_thread = NULL;
+    }
+    os_icon_shutdown();
+    if (s_tray_hwnd) {
+        PostMessageW(s_tray_hwnd, WM_TRAY_STOP, 0, 0);
+    }
+    if (s_tray_thread) {
+        WaitForSingleObject(s_tray_thread, 2000);
+        CloseHandle(s_tray_thread);
+        s_tray_thread = NULL;
+    }
+    s_tray_hwnd = NULL;
+    g_window = NULL;
+    finish_scan(false);
+    plugins_shutdown();
+    free_catalog(&g_apps);
+    free_catalog(&g_commands);
+    free_catalog(&g_snippets);
+    expander_free_snapshot();
+    if (s_ev_lock_init) {
+        free(s_pending_exp.expansion);
+        s_pending_exp.expansion = NULL;
+        free(s_pending_ins.expansion);
+        s_pending_ins.expansion = NULL;
+        DeleteCriticalSection(&s_ev_lock);
+        s_ev_lock_init = false;
+    }
+    if (s_snip_lock_init) {
+        DeleteCriticalSection(&s_snip_lock);
+        s_snip_lock_init = false;
+    }
+    if (s_mutex) {
+        CloseHandle(s_mutex);
+        s_mutex = NULL;
+    }
+    CoUninitialize();
+}
+
+int32_t blaunch_os_last_msg(uint8_t *out, size_t out_len) {
+    wchar_t buf[512] = {0};
+    if (s_ev_lock_init) EnterCriticalSection(&s_ev_lock);
+    wcsncpy(buf, s_last_msg, ARRAYSIZE(buf) - 1);
+    buf[ARRAYSIZE(buf) - 1] = L'\0';
+    if (s_ev_lock_init) LeaveCriticalSection(&s_ev_lock);
+    return wide_to_u8(buf, out, out_len);
+}
+
+int32_t blaunch_os_take_cmd_payload(uint8_t *out, size_t out_len) {
+    if (!out || out_len == 0 || !s_ev_lock_init) return 0;
+    int32_t copied = 0;
+    EnterCriticalSection(&s_ev_lock);
+    if (s_cmd_head != s_cmd_tail) {
+        size_t n = s_cmd_len[s_cmd_head];
+        if (n > out_len) n = out_len;
+        memcpy(out, s_cmd_q[s_cmd_head], n);
+        copied = (int32_t)n;
+        s_cmd_head = (s_cmd_head + 1) % CMD_QUEUE_CAP;
+    }
+    LeaveCriticalSection(&s_ev_lock);
+    return copied;
+}
+
+int32_t blaunch_os_take_plugin_op_msg(uint8_t *out, size_t out_len) {
+    wchar_t buf[512] = {0};
+    if (s_ev_lock_init) EnterCriticalSection(&s_ev_lock);
+    wcsncpy(buf, s_plugin_op_msg, ARRAYSIZE(buf) - 1);
+    buf[ARRAYSIZE(buf) - 1] = L'\0';
+    s_plugin_op_msg[0] = L'\0';
+    if (s_ev_lock_init) LeaveCriticalSection(&s_ev_lock);
+    return wide_to_u8(buf, out, out_len);
+}
+
+int32_t blaunch_os_plugin_op_busy(void) {
+    return InterlockedCompareExchange(&s_plugin_op_busy, 0, 0) != 0 ? 1 : 0;
+}
+
+int32_t blaunch_os_exe_path(uint8_t *out, size_t out_len) {
+    wchar_t path[MAX_PATH * 2] = {0};
+    DWORD n = GetModuleFileNameW(NULL, path, ARRAYSIZE(path) - 1);
+    if (n == 0) return 0;
+    path[n] = L'\0';
+    return wide_to_u8(path, out, out_len);
+}
+
+int32_t blaunch_os_poll_event(int32_t *out_arg, size_t out_arg_len) {
+    int32_t kind = EV_NONE;
+    int32_t arg = 0;
+    if (s_ev_lock_init) {
+        EnterCriticalSection(&s_ev_lock);
+        if (s_ev_head != s_ev_tail) {
+            kind = s_ev_q[s_ev_head].kind;
+            arg = s_ev_q[s_ev_head].arg;
+            s_ev_head = (s_ev_head + 1) % EV_QUEUE_CAP;
+        }
+        LeaveCriticalSection(&s_ev_lock);
+    }
+    if (kind == EV_INDEX_READY) {
+        finish_scan(true);
+    } else if (kind == EV_ICON_READY) {
+        InterlockedExchange(&s_icon_ready_pending, 0);
+    }
+    if (out_arg && out_arg_len > 0) out_arg[0] = arg;
+    return kind;
+}
+
+void blaunch_os_reload_all(void) {
+    reload_themes();
+    reload_config(false);
+    expander_sync_snippets();
+    plugins_reload();
+    refresh_apps();
+    if (s_tray_hwnd) PostMessageW(s_tray_hwnd, WM_TRAY_SYNC, 0, 0);
+}
+
+void blaunch_os_open_config_dir(void) {
+    if (g_config_dir[0]) {
+        ShellExecuteW(NULL, L"open", g_config_dir, NULL, NULL, SW_SHOWNORMAL);
+    }
+}
+
+void blaunch_os_refresh_apps(void) {
+    refresh_apps();
+}
+
+int32_t blaunch_os_is_indexing(void) {
+    return g_index_running ? 1 : 0;
+}
+
+int32_t blaunch_os_query(const uint8_t *raw_utf8, size_t raw_len,
+                         int32_t snippets_mode, uint32_t query_gen) {
+    u8_to_wide(raw_utf8, raw_len, s_last_raw_query, ARRAYSIZE(s_last_raw_query));
+    wchar_t *f = fold_text(s_last_raw_query);
+    if (f) {
+        wcsncpy(s_last_fold_query, f, ARRAYSIZE(s_last_fold_query) - 1);
+        s_last_fold_query[ARRAYSIZE(s_last_fold_query) - 1] = L'\0';
+        free(f);
+    } else {
+        s_last_fold_query[0] = L'\0';
+    }
+    s_last_snippets_mode = snippets_mode ? 1 : 0;
+    s_last_query_gen = query_gen;
+    s_has_async = false;
+    s_ctx_hit_idx = -1;
+    s_ctx_count = 0;
+    rebuild_bridge_hits(snippets_mode == 0);
+    return (int32_t)s_hit_count;
+}
+
+int32_t blaunch_os_query_has_async(void) {
+    return s_has_async ? 1 : 0;
+}
+
+int32_t blaunch_os_take_async(uint32_t query_gen) {
+    if (query_gen != s_last_query_gen) return 0;
+    PluginResult async_res[MAX_PLUGIN_RESULTS];
+    int n = plugins_take_async_results(query_gen, async_res, MAX_PLUGIN_RESULTS);
+    s_has_async = false;
+    if (n <= 0) return 0;
+    s_ctx_hit_idx = -1;
+    s_ctx_count = 0;
+    for (int i = 0; i < n && s_plug_res_count < MAX_PLUGIN_RESULTS; ++i) {
+        int slot = s_plug_res_count++;
+        s_plug_res[slot] = async_res[i];
+        push_plugin_hit(&s_plug_res[slot], slot, s_last_fold_query);
+    }
+    qsort(s_hits, (size_t)s_hit_count, sizeof(BridgeHit), cmp_bridge_hits);
+    return n;
+}
+
+int32_t blaunch_os_hit_count(void) {
+    return (int32_t)s_hit_count;
+}
+
+int32_t blaunch_os_hit_is_recent_section(void) {
+    return s_is_recent_section ? 1 : 0;
+}
+
+int32_t blaunch_os_hit_kind(int32_t idx) {
+    if (idx < 0 || idx >= s_hit_count) return 0;
+    return s_hits[idx].kind;
+}
+
+int32_t blaunch_os_hit_flags(int32_t idx) {
+    if (idx < 0 || idx >= s_hit_count) return 0;
+    return s_hits[idx].flags;
+}
+
+uint32_t blaunch_os_hit_swatch_rgb(int32_t idx) {
+    if (idx < 0 || idx >= s_hit_count) return 0;
+    return s_hits[idx].swatch_rgb;
+}
+
+int32_t blaunch_os_hit_match_span(int32_t idx, int32_t *out_sl, size_t out_sl_len) {
+    if (idx < 0 || idx >= s_hit_count || !out_sl || out_sl_len < 2) return 0;
+    out_sl[0] = s_hits[idx].match_start;
+    out_sl[1] = s_hits[idx].match_len;
+    return s_hits[idx].match_len > 0 ? 1 : 0;
+}
+
+int32_t blaunch_os_hit_field(int32_t idx, int32_t field, uint8_t *out, size_t out_len) {
+    if (idx < 0 || idx >= s_hit_count) return 0;
+    const BridgeHit *h = &s_hits[idx];
+    const wchar_t *s = L"";
+    switch (field) {
+        case HIT_FIELD_TITLE: s = h->title; break;
+        case HIT_FIELD_SUBTITLE: s = h->subtitle; break;
+        case HIT_FIELD_BADGE: s = h->badge; break;
+        case HIT_FIELD_INITIAL: s = h->initial; break;
+        case HIT_FIELD_AUTOCOMPLETE: s = h->autocomplete; break;
+        case HIT_FIELD_EXPANSION: s = h->expansion; break;
+        case HIT_FIELD_TARGET: s = h->target; break;
+        default: break;
+    }
+    return wide_to_u8(s, out, out_len);
+}
+
+static void expand_snippet_text(const wchar_t *tmpl, wchar_t *out, size_t cap) {
+    expand_snippet_with_cursor(tmpl, out, cap, NULL);
+}
+
+static bool launch_pidl(PIDLIST_ABSOLUTE pidl, bool as_admin) {
+    if (!pidl) return false;
+    SHELLEXECUTEINFOW sei = {0};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_IDLIST;
+    sei.lpIDList = pidl;
+    sei.lpVerb = as_admin ? L"runas" : L"open";
+    sei.nShow = SW_SHOWNORMAL;
+    return ShellExecuteExW(&sei) != FALSE;
+}
+
+int32_t blaunch_os_hit_execute(int32_t idx, int32_t as_admin, uint8_t *out_msg, size_t msg_len) {
+    if (idx < 0 || idx >= s_hit_count) return 0;
+    const BridgeHit *h = &s_hits[idx];
+    if (h->flags & HIT_FLAG_NOOP) {
+        set_last_msg_w(L"");
+        return 2;
+    }
+    if (s_last_raw_query[0] && !s_last_snippets_mode) history_add(s_last_raw_query);
+
+    if (h->kind == HIT_KIND_APP) {
+        if (launch_pidl(h->pidl, as_admin != 0)) {
+            usage_record(h->title);
+            set_last_msg_w(L"");
+            return 1;
+        }
+        const wchar_t *msg = L"Could not launch that app.";
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_msg, msg_len);
+        return 0;
+    }
+    if (h->kind == HIT_KIND_COMMAND) {
+        if (as_admin) {
+            SHELLEXECUTEINFOW sei = {0};
+            sei.cbSize = sizeof(sei);
+            sei.lpVerb = L"runas";
+            sei.lpFile = h->target;
+            sei.lpParameters = h->args[0] ? h->args : NULL;
+            sei.nShow = SW_SHOWNORMAL;
+            if (!ShellExecuteExW(&sei)) {
+                const wchar_t *msg = L"Could not run as administrator.";
+                set_last_msg_w(msg);
+                wide_to_u8(msg, out_msg, msg_len);
+                return 0;
+            }
+        } else {
+            launch_command_target(h->target, h->args[0] ? h->args : NULL, false);
+        }
+        usage_record(h->title);
+        set_last_msg_w(L"");
+        return 1;
+    }
+    if (h->kind == HIT_KIND_ADHOC) {
+        if (as_admin) {
+            SHELLEXECUTEINFOW sei = {0};
+            sei.cbSize = sizeof(sei);
+            sei.lpVerb = L"runas";
+            sei.lpFile = h->is_adhoc_shell ? L"cmd.exe" : h->target;
+            wchar_t cmd_args[MAX_QUERY + 16];
+            if (h->is_adhoc_shell) {
+                _snwprintf(cmd_args, ARRAYSIZE(cmd_args) - 1, L"/k %ls", h->target);
+                cmd_args[ARRAYSIZE(cmd_args) - 1] = L'\0';
+                sei.lpParameters = cmd_args;
+            }
+            sei.nShow = SW_SHOWNORMAL;
+            ShellExecuteExW(&sei);
+        } else {
+            launch_command_target(h->target, NULL, h->is_adhoc_shell);
+        }
+        set_last_msg_w(L"");
+        return 1;
+    }
+    if (h->kind == HIT_KIND_SNIPPET) {
+        usage_record(h->title);
+        if (g_settings.snippet_palette_insert && s_tray_hwnd &&
+            s_prev_hwnd && IsWindow(s_prev_hwnd)) {
+            if (s_ev_lock_init) EnterCriticalSection(&s_ev_lock);
+            free(s_pending_ins.expansion);
+            s_pending_ins.target_wnd = s_prev_hwnd;
+            s_pending_ins.target_focus = s_prev_focus;
+            s_pending_ins.target_thread = s_prev_thread;
+            s_pending_ins.backspaces = 0;
+            s_pending_ins.trailing_vk = 0;
+            s_pending_ins.expansion = _wcsdup(h->expansion);
+            s_pending_ins.from_palette = true;
+            s_pending_ins.deadline = GetTickCount64() + 700;
+            if (s_ev_lock_init) LeaveCriticalSection(&s_ev_lock);
+            PostMessageW(s_tray_hwnd, WM_TRAY_INSERT_SNIPPET, 0, 0);
+            set_last_msg_w(L"");
+            return 1;
+        }
+        wchar_t expanded[MAX_EXPANSION];
+        expand_snippet_text(h->expansion, expanded, ARRAYSIZE(expanded));
+        if (copy_text_to_clipboard(expanded)) {
+            const wchar_t *msg = L"Snippet copied to clipboard — press Ctrl+V to paste";
+            set_last_msg_w(msg);
+            wide_to_u8(msg, out_msg, msg_len);
+            return 2;
+        }
+        const wchar_t *msg = L"Could not copy snippet to clipboard.";
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_msg, msg_len);
+        return 0;
+    }
+    if (h->kind == HIT_KIND_PLUGIN && h->plugin_result_idx >= 0 &&
+        h->plugin_result_idx < s_plug_res_count) {
+        bool dont_hide = false;
+        const PluginResult *pr = &s_plug_res[h->plugin_result_idx];
+        if (wcscmp(pr->local_action, L"change_query") == 0) {
+            set_last_msg_w(pr->local_arg);
+            wide_to_u8(pr->local_arg, out_msg, msg_len);
+            return 3;
+        }
+        bool ok = plugins_execute(pr, &dont_hide);
+        if (!ok) {
+            const wchar_t *msg = L"Action failed.";
+            set_last_msg_w(msg);
+            wide_to_u8(msg, out_msg, msg_len);
+            return 0;
+        }
+        if (pr->is_calc_hero || pr->is_mono_preview) {
+            const wchar_t *msg = L"Copied to clipboard";
+            set_last_msg_w(msg);
+            wide_to_u8(msg, out_msg, msg_len);
+            return 2;
+        }
+        set_last_msg_w(L"");
+        return dont_hide ? 2 : 1;
+    }
+    return 0;
+}
+
+int32_t blaunch_os_hit_copy(int32_t idx, int32_t target_only, uint8_t *out_msg, size_t msg_len) {
+    if (idx < 0 || idx >= s_hit_count) return 0;
+    const BridgeHit *h = &s_hits[idx];
+    const wchar_t *src = h->title;
+    if (h->kind == HIT_KIND_SNIPPET) {
+        wchar_t expanded[MAX_EXPANSION];
+        expand_snippet_text(h->expansion, expanded, ARRAYSIZE(expanded));
+        if (copy_text_to_clipboard(expanded)) {
+            const wchar_t *msg = L"Snippet copied to clipboard";
+            set_last_msg_w(msg);
+            wide_to_u8(msg, out_msg, msg_len);
+            return 1;
+        }
+        const wchar_t *msg = L"Could not copy snippet to clipboard.";
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_msg, msg_len);
+        return 0;
+    }
+    if (target_only && h->target[0]) src = h->target;
+    else if (h->kind == HIT_KIND_COMMAND && h->target[0]) src = h->target;
+    if (copy_text_to_clipboard(src)) {
+        const wchar_t *msg = L"Copied to clipboard";
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_msg, msg_len);
+        return 1;
+    }
+    const wchar_t *msg = L"Could not copy to clipboard.";
+    set_last_msg_w(msg);
+    wide_to_u8(msg, out_msg, msg_len);
+    return 0;
+}
+
+int32_t blaunch_os_hit_open_location(int32_t idx, uint8_t *out_msg, size_t msg_len) {
+    if (idx < 0 || idx >= s_hit_count) return 0;
+    const BridgeHit *h = &s_hits[idx];
+    wchar_t path[MAX_PATH * 2] = {0};
+    if (h->kind == HIT_KIND_APP && h->pidl) {
+        SHGetPathFromIDListW(h->pidl, path);
+    } else if (h->target[0]) {
+        wcsncpy(path, h->target, ARRAYSIZE(path) - 1);
+    }
+    if (!path[0]) {
+        const wchar_t *msg = L"No file location available for this item.";
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_msg, msg_len);
+        return 0;
+    }
+    wchar_t arg[MAX_PATH * 2 + 16];
+    _snwprintf(arg, ARRAYSIZE(arg) - 1, L"/select,\"%ls\"", path);
+    arg[ARRAYSIZE(arg) - 1] = L'\0';
+    ShellExecuteW(NULL, L"open", L"explorer.exe", arg, NULL, SW_SHOWNORMAL);
+    set_last_msg_w(L"");
+    return 1;
+}
+
+int32_t blaunch_os_hit_delete(int32_t idx, uint8_t *out_msg, size_t msg_len) {
+    if (idx < 0 || idx >= s_hit_count) return 0;
+    const BridgeHit *h = &s_hits[idx];
+    bool ok = false;
+    if (h->kind == HIT_KIND_COMMAND) ok = delete_command_by_name(h->title);
+    else if (h->kind == HIT_KIND_SNIPPET) ok = delete_snippet_by_trigger(h->title);
+    if (ok) {
+        const wchar_t *msg = L"Deleted";
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_msg, msg_len);
+        return 1;
+    }
+    const wchar_t *msg = L"Only custom commands and snippets can be deleted.";
+    set_last_msg_w(msg);
+    wide_to_u8(msg, out_msg, msg_len);
+    return 0;
+}
+
+static int ensure_ctx_loaded(int32_t idx) {
+    if (idx < 0 || idx >= s_hit_count) return 0;
+    if (s_ctx_hit_idx == idx && s_ctx_gen == s_last_query_gen) {
+        return s_ctx_count;
+    }
+    s_ctx_hit_idx = idx;
+    s_ctx_gen = s_last_query_gen;
+    s_ctx_count = 0;
+    const BridgeHit *h = &s_hits[idx];
+    if (h->kind == HIT_KIND_PLUGIN && h->plugin_result_idx >= 0 &&
+        h->plugin_result_idx < s_plug_res_count) {
+        s_ctx_count = plugins_context_menu(&s_plug_res[h->plugin_result_idx],
+                                           s_ctx_actions, MAX_PLUGIN_CTX);
+    }
+    return s_ctx_count;
+}
+
+int32_t blaunch_os_hit_context_count(int32_t idx) {
+    return (int32_t)ensure_ctx_loaded(idx);
+}
+
+int32_t blaunch_os_hit_context_field(int32_t idx, int32_t cidx, int32_t field,
+                                     uint8_t *out, size_t out_len) {
+    int n = ensure_ctx_loaded(idx);
+    if (cidx < 0 || cidx >= n) return 0;
+    const PluginContextAction *a = &s_ctx_actions[cidx];
+    if (field == 0) return wide_to_u8(a->title, out, out_len);
+    if (field == 1) return 0;
+    return 0;
+}
+
+int32_t blaunch_os_hit_context_exec(int32_t idx, int32_t cidx, uint8_t *out_msg, size_t msg_len) {
+    int n = ensure_ctx_loaded(idx);
+    if (cidx < 0 || cidx >= n) return 0;
+    const BridgeHit *h = &s_hits[idx];
+    if (h->kind != HIT_KIND_PLUGIN || h->plugin_result_idx < 0 ||
+        h->plugin_result_idx >= s_plug_res_count) {
+        return 0;
+    }
+    bool dont_hide = false;
+    bool ok = plugins_execute_context_action(&s_plug_res[h->plugin_result_idx],
+                                             &s_ctx_actions[cidx], &dont_hide);
+    if (!ok) {
+        const wchar_t *msg = L"Context action failed.";
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_msg, msg_len);
+        return 0;
+    }
+    set_last_msg_w(L"");
+    return dont_hide ? 2 : 1;
+}
+
+/* --- Settings bridge --- */
+int32_t blaunch_os_setting_get(int32_t key) {
+    switch (key) {
+        case SET_I_THEME:          return (int32_t)g_settings.theme;
+        case SET_I_START_WINDOWS:  return g_settings.start_with_windows ? 1 : 0;
+        case SET_I_START_HIDDEN:   return g_settings.start_hidden_in_tray ? 1 : 0;
+        case SET_I_SHOW_TRAY:      return g_settings.show_tray_icon ? 1 : 0;
+        case SET_I_TOP_MOST:       return g_settings.always_on_top ? 1 : 0;
+        case SET_I_HIDE_BLUR:      return g_settings.hide_on_blur ? 1 : 0;
+        case SET_I_CURSOR_MON:     return g_settings.open_on_cursor_monitor ? 1 : 0;
+        case SET_I_REMEMBER_QUERY: return g_settings.remember_last_query ? 1 : 0;
+        case SET_I_MAX_RESULTS:    return g_settings.max_results;
+        case SET_I_WIDTH:          return g_settings.window_width;
+        case SET_I_OPACITY:        return g_settings.opacity;
+        case SET_I_BACKDROP:       return (int32_t)g_settings.backdrop;
+        case SET_I_CORNERS:        return (int32_t)g_settings.corners;
+        case SET_I_POSITION:       return (int32_t)g_settings.position_mode;
+        case SET_I_DELAY_MS:       return g_settings.query_delay_ms;
+        case SET_I_WRAP_SEL:       return g_settings.wrap_selection ? 1 : 0;
+        case SET_I_SHOW_ICONS:     return g_settings.show_icons ? 1 : 0;
+        case SET_I_SHOW_SUBTITLES: return g_settings.show_subtitles ? 1 : 0;
+        case SET_I_SHOW_BADGES:    return g_settings.show_badges ? 1 : 0;
+        case SET_I_SHOW_HINTS:     return g_settings.show_shortcut_hints ? 1 : 0;
+        case SET_I_SHOW_NUMBERS:   return g_settings.show_result_numbers ? 1 : 0;
+        case SET_I_CALC_GLOBAL:    return g_settings.calc_global ? 1 : 0;
+        case SET_I_USAGE_BOOST:    return g_settings.usage_boost ? 1 : 0;
+        case SET_I_SINGLE_CLICK:   return g_settings.single_click_launch ? 1 : 0;
+        case SET_I_ESC_CLEARS:     return g_settings.esc_clears_first ? 1 : 0;
+        case SET_I_COMPACT_EMPTY:  return g_settings.compact_empty_query ? 1 : 0;
+        case SET_I_SEARCH_ENGINE:  return (int32_t)g_settings.search_engine;
+        case SET_I_SNIPPET_GLOBAL: return g_settings.snippet_global_expand ? 1 : 0;
+        case SET_I_SNIPPET_TRIGGER: return (int32_t)g_settings.snippet_trigger_mode;
+        case SET_I_SNIPPET_PALETTE_INSERT: return g_settings.snippet_palette_insert ? 1 : 0;
+        default: return 0;
+    }
+}
+
+void blaunch_os_setting_set(int32_t key, int32_t val) {
+    switch (key) {
+        case SET_I_THEME: {
+            ThemeId tid = (ThemeId)blaunch_clamp_int(val, 0, THEME_BUILTIN_COUNT - 1);
+            g_settings.theme = tid;
+            wcsncpy(g_settings.theme_key, get_theme(tid)->key, ARRAYSIZE(g_settings.theme_key) - 1);
+            g_theme = get_theme(tid);
+            break;
+        }
+        case SET_I_START_WINDOWS:  g_settings.start_with_windows = (val != 0); break;
+        case SET_I_START_HIDDEN:   g_settings.start_hidden_in_tray = (val != 0); break;
+        case SET_I_SHOW_TRAY:      g_settings.show_tray_icon = (val != 0); break;
+        case SET_I_TOP_MOST:       g_settings.always_on_top = (val != 0); break;
+        case SET_I_HIDE_BLUR:      g_settings.hide_on_blur = (val != 0); break;
+        case SET_I_CURSOR_MON:     g_settings.open_on_cursor_monitor = (val != 0); break;
+        case SET_I_REMEMBER_QUERY: g_settings.remember_last_query = (val != 0); break;
+        case SET_I_MAX_RESULTS:    g_settings.max_results = blaunch_clamp_int(val, MAX_ROWS_MIN, MAX_ROWS_CAP); break;
+        case SET_I_WIDTH:          g_settings.window_width = blaunch_clamp_int(val, WIDTH_MIN, WIDTH_MAX); break;
+        case SET_I_OPACITY:        g_settings.opacity = blaunch_clamp_int(val, OPACITY_MIN, OPACITY_MAX); break;
+        case SET_I_BACKDROP:       g_settings.backdrop = (BackdropMode)blaunch_clamp_int(val, 0, 3); break;
+        case SET_I_CORNERS:        g_settings.corners = (CornerMode)blaunch_clamp_int(val, 0, 2); break;
+        case SET_I_POSITION:       g_settings.position_mode = (PositionMode)blaunch_clamp_int(val, 0, 2); break;
+        case SET_I_DELAY_MS:       g_settings.query_delay_ms = blaunch_clamp_int(val, 0, QUERY_DELAY_MAX); break;
+        case SET_I_WRAP_SEL:       g_settings.wrap_selection = (val != 0); break;
+        case SET_I_SHOW_ICONS:     g_settings.show_icons = (val != 0); break;
+        case SET_I_SHOW_SUBTITLES: g_settings.show_subtitles = (val != 0); break;
+        case SET_I_SHOW_BADGES:    g_settings.show_badges = (val != 0); break;
+        case SET_I_SHOW_HINTS:     g_settings.show_shortcut_hints = (val != 0); break;
+        case SET_I_SHOW_NUMBERS:   g_settings.show_result_numbers = (val != 0); break;
+        case SET_I_CALC_GLOBAL:    g_settings.calc_global = (val != 0); break;
+        case SET_I_USAGE_BOOST:    g_settings.usage_boost = (val != 0); break;
+        case SET_I_SINGLE_CLICK:   g_settings.single_click_launch = (val != 0); break;
+        case SET_I_ESC_CLEARS:     g_settings.esc_clears_first = (val != 0); break;
+        case SET_I_COMPACT_EMPTY:  g_settings.compact_empty_query = (val != 0); break;
+        case SET_I_SEARCH_ENGINE:  g_settings.search_engine = (SearchEngine)blaunch_clamp_int(val, 0, 3); break;
+        case SET_I_SNIPPET_GLOBAL: g_settings.snippet_global_expand = (val != 0); break;
+        case SET_I_SNIPPET_TRIGGER: g_settings.snippet_trigger_mode = (SnippetTriggerMode)blaunch_clamp_int(val, 0, 4); break;
+        case SET_I_SNIPPET_PALETTE_INSERT: g_settings.snippet_palette_insert = (val != 0); break;
+        default: break;
+    }
+}
+
+int32_t blaunch_os_settings_save(uint8_t *out_err, size_t err_len) {
+    wchar_t err[256] = {0};
+    if (!save_settings(&g_settings, err, ARRAYSIZE(err))) {
+        set_last_msg_w(err);
+        wide_to_u8(err, out_err, err_len);
+        return 0;
+    }
+    platform_set_autostart(g_settings.start_with_windows, err, ARRAYSIZE(err));
+    if (s_tray_hwnd) PostMessageW(s_tray_hwnd, WM_TRAY_SYNC, 0, 0);
+    set_last_msg_w(L"Settings saved.");
+    return 1;
+}
+
+void blaunch_os_settings_reset_defaults(void) {
+    g_settings = default_settings();
+}
+
+int32_t blaunch_os_hotkey_display(int32_t slot, uint8_t *out, size_t out_len) {
+    if (slot < 0 || slot > 1 || g_keys[slot].key == 0) return 0;
+    wchar_t buf[64] = {0};
+    format_hotkey_display(g_keys[slot], buf, ARRAYSIZE(buf));
+    return wide_to_u8(buf, out, out_len);
+}
+
+int32_t blaunch_os_hotkey_ok(int32_t slot) {
+    if (slot < 0 || slot > 1) return 0;
+    if (slot == 1 && g_keys[1].key == 0) return 1;
+    if (get_game_mode()) return 0;
+    bool ok = false;
+    if (s_ev_lock_init) EnterCriticalSection(&s_ev_lock);
+    ok = s_hotkey_ok[slot];
+    if (s_ev_lock_init) LeaveCriticalSection(&s_ev_lock);
+    return ok ? 1 : 0;
+}
+
+int32_t blaunch_os_hotkey_set(int32_t slot, const uint8_t *text_u8, size_t text_len,
+                              uint8_t *out_err, size_t err_len) {
+    if (slot < 0 || slot > 1) {
+        const wchar_t *msg = L"Invalid shortcut slot.";
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_err, err_len);
+        return 0;
+    }
+    wchar_t buf[128];
+    u8_to_wide(text_u8, text_len, buf, ARRAYSIZE(buf));
+    if (slot == 1) {
+        g_keys[1].modifiers = 0;
+        g_keys[1].key = 0;
+        set_last_msg_w(L"Text Expander runs seamlessly without a separate hotkey.");
+        return 1;
+    }
+    Hotkey hk = {0};
+    if (!parse_hotkey_str(buf, &hk)) {
+        const wchar_t *msg = L"Could not parse shortcut (try e.g. Alt+Space or Ctrl+Shift+V).";
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_err, err_len);
+        return 0;
+    }
+    wchar_t err[256] = {0};
+    if (!validate_hotkey(hk, err, ARRAYSIZE(err))) {
+        set_last_msg_w(err);
+        wide_to_u8(err, out_err, err_len);
+        return 0;
+    }
+    int other = 1 - slot;
+    if (hk.modifiers == g_keys[other].modifiers && hk.key == g_keys[other].key) {
+        const wchar_t *msg = L"That shortcut is already assigned to the other action.";
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_err, err_len);
+        return 0;
+    }
+    bool game_mode = get_game_mode();
+    bool unchanged = (hk.modifiers == g_keys[slot].modifiers && hk.key == g_keys[slot].key);
+    // Win32 shim: RegisterHotKey must run on the thread that owns s_tray_hwnd.
+    if (!game_mode && !unchanged && s_tray_hwnd) {
+        LRESULT ok = SendMessageW(s_tray_hwnd, WM_TRAY_PROBE_HOTKEY, (WPARAM)hk.modifiers, (LPARAM)hk.key);
+        if (!ok) {
+            wchar_t msg[256];
+            if (s_probe_err == ERROR_HOTKEY_ALREADY_REGISTERED) {
+                wcsncpy(msg, L"That shortcut is already in use by another app or Windows.", ARRAYSIZE(msg) - 1);
+            } else {
+                _snwprintf(msg, ARRAYSIZE(msg) - 1,
+                           L"Windows refused that shortcut (error %lu).", (unsigned long)s_probe_err);
+            }
+            msg[ARRAYSIZE(msg) - 1] = L'\0';
+            set_last_msg_w(msg);
+            wide_to_u8(msg, out_err, err_len);
+            return 0;
+        }
+    }
+    Hotkey next[2] = { g_keys[0], g_keys[1] };
+    next[slot] = hk;
+    if (!save_hotkeys(next, err, ARRAYSIZE(err))) {
+        set_last_msg_w(err);
+        wide_to_u8(err, out_err, err_len);
+        return 0;
+    }
+    g_keys[slot] = hk;
+    if (s_tray_hwnd) SendMessageW(s_tray_hwnd, WM_TRAY_SYNC, 0, 0);
+    if (game_mode) {
+        set_last_msg_w(L"Shortcut saved (will activate when Game Mode is turned off).");
+        return 1;
+    }
+    bool reg_ok = true;
+    DWORD reg_err = 0;
+    if (s_ev_lock_init) EnterCriticalSection(&s_ev_lock);
+    reg_ok = s_hotkey_ok[slot];
+    reg_err = s_hotkey_err[slot];
+    if (s_ev_lock_init) LeaveCriticalSection(&s_ev_lock);
+    if (!reg_ok) {
+        wchar_t msg[256];
+        if (reg_err == ERROR_HOTKEY_ALREADY_REGISTERED) {
+            wcsncpy(msg, L"Saved, but that shortcut is already in use by another app or Windows.", ARRAYSIZE(msg) - 1);
+        } else {
+            _snwprintf(msg, ARRAYSIZE(msg) - 1,
+                       L"Saved, but Windows could not register that shortcut (error %lu).",
+                       (unsigned long)reg_err);
+        }
+        msg[ARRAYSIZE(msg) - 1] = L'\0';
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_err, err_len);
+        return 0;
+    }
+    set_last_msg_w(L"Shortcut active.");
+    return 1;
+}
+
+/* --- Catalog CRUD --- */
+int32_t blaunch_os_catalog_count(int32_t cat) {
+    if (cat == CAT_COMMANDS) return (int32_t)g_commands.count;
+    if (cat == CAT_SNIPPETS) return (int32_t)g_snippets.count;
+    if (cat == CAT_APPS) return (int32_t)g_apps.count;
+    return 0;
+}
+
+int32_t blaunch_os_catalog_field(int32_t cat, int32_t idx, int32_t field,
+                                 uint8_t *out, size_t out_len) {
+    const Catalog *c = (cat == CAT_COMMANDS) ? &g_commands :
+                       (cat == CAT_SNIPPETS) ? &g_snippets :
+                       (cat == CAT_APPS) ? &g_apps : NULL;
+    if (!c || idx < 0 || (size_t)idx >= c->count) return 0;
+    const Item *it = &c->items[idx];
+    const wchar_t *s = L"";
+    if (field == 0) s = it->name ? it->name : L"";
+    else if (field == 1) s = (cat == CAT_SNIPPETS) ? (it->expansion ? it->expansion : L"")
+                                                   : (it->target ? it->target : L"");
+    else if (field == 2) s = it->args ? it->args : L"";
+    return wide_to_u8(s, out, out_len);
+}
+
+int32_t blaunch_os_upsert_command(const uint8_t *old_u8, size_t old_len,
+                                  const uint8_t *name_u8, size_t name_len,
+                                  const uint8_t *tgt_u8, size_t tgt_len,
+                                  const uint8_t *args_u8, size_t args_len,
+                                  uint8_t *out_err, size_t err_len) {
+    wchar_t old_w[MAX_CMD_NAME + 1], name_w[MAX_CMD_NAME + 1];
+    wchar_t tgt_w[MAX_CMD_TARGET + 1], args_w[MAX_CMD_ARGS + 1], err[256] = {0};
+    u8_to_wide(old_u8, old_len, old_w, ARRAYSIZE(old_w));
+    u8_to_wide(name_u8, name_len, name_w, ARRAYSIZE(name_w));
+    u8_to_wide(tgt_u8, tgt_len, tgt_w, ARRAYSIZE(tgt_w));
+    u8_to_wide(args_u8, args_len, args_w, ARRAYSIZE(args_w));
+    if (!upsert_command(old_w[0] ? old_w : NULL, name_w, tgt_w, args_w, err, ARRAYSIZE(err))) {
+        set_last_msg_w(err);
+        wide_to_u8(err, out_err, err_len);
+        return 0;
+    }
+    set_last_msg_w(L"Command saved.");
+    return 1;
+}
+
+int32_t blaunch_os_delete_command(const uint8_t *name_u8, size_t name_len) {
+    wchar_t name_w[MAX_CMD_NAME + 1];
+    u8_to_wide(name_u8, name_len, name_w, ARRAYSIZE(name_w));
+    return delete_command_by_name(name_w) ? 1 : 0;
+}
+
+int32_t blaunch_os_upsert_snippet(const uint8_t *old_u8, size_t old_len,
+                                  const uint8_t *trig_u8, size_t trig_len,
+                                  const uint8_t *exp_u8, size_t exp_len,
+                                  uint8_t *out_err, size_t err_len) {
+    wchar_t old_w[128], trig_w[128], exp_w[MAX_EXPANSION], err[256] = {0};
+    u8_to_wide(old_u8, old_len, old_w, ARRAYSIZE(old_w));
+    u8_to_wide(trig_u8, trig_len, trig_w, ARRAYSIZE(trig_w));
+    u8_to_wide(exp_u8, exp_len, exp_w, ARRAYSIZE(exp_w));
+    if (!upsert_snippet(old_w[0] ? old_w : NULL, trig_w, exp_w, err, ARRAYSIZE(err))) {
+        set_last_msg_w(err);
+        wide_to_u8(err, out_err, err_len);
+        return 0;
+    }
+    expander_sync_snippets();
+    set_last_msg_w(L"Snippet saved.");
+    return 1;
+}
+
+int32_t blaunch_os_delete_snippet(const uint8_t *trig_u8, size_t trig_len) {
+    wchar_t trig_w[128];
+    u8_to_wide(trig_u8, trig_len, trig_w, ARRAYSIZE(trig_w));
+    bool ok = delete_snippet_by_trigger(trig_w);
+    if (ok) expander_sync_snippets();
+    return ok ? 1 : 0;
+}
+
+int32_t blaunch_os_launch_command_by_idx(int32_t idx) {
+    if (idx < 0 || (size_t)idx >= g_commands.count) return 0;
+    const Item *it = &g_commands.items[idx];
+    launch_command_target(it->target, it->args, false);
+    usage_record(it->name);
+    return 1;
+}
+
+int32_t blaunch_os_launch_app_by_idx(int32_t idx) {
+    if (idx < 0 || (size_t)idx >= g_apps.count) return 0;
+    const Item *it = &g_apps.items[idx];
+    if (launch_pidl(it->id, false)) {
+        usage_record(it->name);
+        return 1;
+    }
+    return 0;
+}
+
+/* --- Plugins bridge --- */
+int32_t blaunch_os_plugin_count(void) {
+    return (int32_t)plugins_count();
+}
+
+int32_t blaunch_os_plugin_enabled(int32_t idx) {
+    const PluginInfo *p = plugins_get(idx);
+    return (p && p->enabled) ? 1 : 0;
+}
+
+int32_t blaunch_os_plugin_is_third_party(int32_t idx) {
+    const PluginInfo *p = plugins_get(idx);
+    return (p && p->kind == PLUGIN_KIND_THIRD_PARTY) ? 1 : 0;
+}
+
+int32_t blaunch_os_plugin_field(int32_t idx, int32_t field, uint8_t *out, size_t out_len) {
+    const PluginInfo *p = plugins_get(idx);
+    if (!p) return 0;
+    const wchar_t *s = L"";
+    switch (field) {
+        case PLG_FIELD_ID:      s = p->id; break;
+        case PLG_FIELD_NAME:    s = p->name; break;
+        case PLG_FIELD_DESC:    s = p->description; break;
+        case PLG_FIELD_AUTHOR:  s = p->author; break;
+        case PLG_FIELD_VERSION: s = p->version; break;
+        case PLG_FIELD_KEYWORD: s = p->action_keyword; break;
+        case PLG_FIELD_STATUS:  s = p->status_note; break;
+        default: break;
+    }
+    return wide_to_u8(s, out, out_len);
+}
+
+int32_t blaunch_os_plugin_set_enabled(int32_t idx, int32_t enabled,
+                                      uint8_t *out_err, size_t err_len) {
+    const PluginInfo *p = plugins_get(idx);
+    if (!p) return 0;
+    wchar_t err[256] = {0};
+    if (!plugins_set_enabled(p->id, enabled != 0, err, ARRAYSIZE(err))) {
+        set_last_msg_w(err);
+        wide_to_u8(err, out_err, err_len);
+        return 0;
+    }
+    set_last_msg_w(enabled ? L"Plugin enabled." : L"Plugin disabled.");
+    return 1;
+}
+
+int32_t blaunch_os_plugin_set_keyword(int32_t idx, const uint8_t *kw_u8, size_t kw_len,
+                                      uint8_t *out_err, size_t err_len) {
+    const PluginInfo *p = plugins_get(idx);
+    if (!p) return 0;
+    wchar_t kw_w[64], err[256] = {0};
+    u8_to_wide(kw_u8, kw_len, kw_w, ARRAYSIZE(kw_w));
+    if (!plugins_set_keyword(p->id, kw_w, err, ARRAYSIZE(err))) {
+        set_last_msg_w(err);
+        wide_to_u8(err, out_err, err_len);
+        return 0;
+    }
+    set_last_msg_w(L"Plugin keyword updated.");
+    return 1;
+}
+
+int32_t blaunch_os_plugin_remove(int32_t idx, uint8_t *out_err, size_t err_len) {
+    const PluginInfo *p = plugins_get(idx);
+    if (!p) return 0;
+    wchar_t err[256] = {0};
+    if (!plugins_remove_third_party(p->id, err, ARRAYSIZE(err))) {
+        set_last_msg_w(err);
+        wide_to_u8(err, out_err, err_len);
+        return 0;
+    }
+    set_last_msg_w(L"Plugin removed.");
+    return 1;
+}
+
+static DWORD WINAPI plugin_op_worker(LPVOID lp) {
+    PluginOpTask *task = (PluginOpTask *)lp;
+    bool ok = false;
+    wchar_t msg[512] = {0};
+    wchar_t err[256] = {0};
+    wchar_t id_buf[64] = {0};
+
+    if (task->op == PLUGIN_OP_ZIP) {
+        ok = plugins_install_local_zip(task->arg, id_buf, ARRAYSIZE(id_buf), err, ARRAYSIZE(err));
+        if (ok) _snwprintf(msg, ARRAYSIZE(msg) - 1, L"Installed plugin \"%ls\".", id_buf[0] ? id_buf : L"plugin");
+        else _snwprintf(msg, ARRAYSIZE(msg) - 1, L"%ls", err[0] ? err : L"Failed to install plugin zip.");
+    } else if (task->op == PLUGIN_OP_FOLDER) {
+        ok = plugins_install_local_folder(task->arg, id_buf, ARRAYSIZE(id_buf), err, ARRAYSIZE(err));
+        if (ok) _snwprintf(msg, ARRAYSIZE(msg) - 1, L"Installed plugin \"%ls\".", id_buf[0] ? id_buf : L"plugin");
+        else _snwprintf(msg, ARRAYSIZE(msg) - 1, L"%ls", err[0] ? err : L"Failed to install plugin folder.");
+    } else if (task->op == PLUGIN_OP_GITHUB) {
+        ok = plugins_install_from_github(task->arg, id_buf, ARRAYSIZE(id_buf), err, ARRAYSIZE(err));
+        if (ok) _snwprintf(msg, ARRAYSIZE(msg) - 1, L"Installed plugin \"%ls\" from GitHub.", id_buf[0] ? id_buf : L"plugin");
+        else _snwprintf(msg, ARRAYSIZE(msg) - 1, L"%ls", err[0] ? err : L"Failed to install plugin from GitHub.");
+    } else if (task->op == PLUGIN_OP_UPDATE_ALL) {
+        wchar_t ids[MAX_PLUGINS][64];
+        int total_ids = 0;
+        int n = plugins_count();
+        for (int i = 0; i < n && total_ids < MAX_PLUGINS; ++i) {
+            const PluginInfo *p = plugins_get(i);
+            if (p && p->kind == PLUGIN_KIND_THIRD_PARTY && p->source_url[0]) {
+                wcsncpy(ids[total_ids], p->id, 63);
+                ids[total_ids][63] = L'\0';
+                total_ids++;
+            }
+        }
+        if (total_ids == 0) {
+            ok = true;
+            wcsncpy(msg, L"No GitHub-linked plugins to update.", ARRAYSIZE(msg) - 1);
+        } else {
+            int updated = 0;
+            int failed = 0;
+            wchar_t last_err[256] = {0};
+            for (int i = 0; i < total_ids; ++i) {
+                err[0] = L'\0';
+                if (plugins_update_third_party(ids[i], err, ARRAYSIZE(err))) {
+                    updated++;
+                } else {
+                    failed++;
+                    if (err[0]) wcsncpy(last_err, err, ARRAYSIZE(last_err) - 1);
+                }
+            }
+            ok = (failed == 0);
+            if (failed == 0) {
+                _snwprintf(msg, ARRAYSIZE(msg) - 1, L"Updated %d plugin%ls.", updated, updated == 1 ? L"" : L"s");
+            } else {
+                _snwprintf(msg, ARRAYSIZE(msg) - 1, L"Updated %d, %d failed%ls%ls",
+                           updated, failed, last_err[0] ? L": " : L".", last_err);
+            }
+        }
+    }
+    msg[ARRAYSIZE(msg) - 1] = L'\0';
+    free(task);
+    set_plugin_op_msg_w(msg);
+    InterlockedExchange(&s_plugin_op_busy, 0);
+    push_event(EV_PLUGIN_OP_DONE, ok ? 1 : 0);
+    return 0;
+}
+
+static int32_t start_plugin_op(int op, const wchar_t *arg, uint8_t *out_msg, size_t msg_len) {
+    if (InterlockedCompareExchange(&s_plugin_op_busy, 1, 0) != 0) {
+        const wchar_t *msg = L"Another plugin operation is already in progress.";
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_msg, msg_len);
+        return 0;
+    }
+    PluginOpTask *task = (PluginOpTask *)calloc(1, sizeof(*task));
+    if (!task) {
+        InterlockedExchange(&s_plugin_op_busy, 0);
+        const wchar_t *msg = L"Out of memory starting plugin task.";
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_msg, msg_len);
+        return 0;
+    }
+    task->op = op;
+    if (arg) {
+        wcsncpy(task->arg, arg, ARRAYSIZE(task->arg) - 1);
+        task->arg[ARRAYSIZE(task->arg) - 1] = L'\0';
+    }
+    if (s_plugin_op_thread) {
+        CloseHandle(s_plugin_op_thread);
+        s_plugin_op_thread = NULL;
+    }
+    s_plugin_op_thread = CreateThread(NULL, 0, plugin_op_worker, task, 0, NULL);
+    if (!s_plugin_op_thread) {
+        free(task);
+        InterlockedExchange(&s_plugin_op_busy, 0);
+        const wchar_t *msg = L"Failed to start plugin worker thread.";
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_msg, msg_len);
+        return 0;
+    }
+    const wchar_t *msg = (op == PLUGIN_OP_UPDATE_ALL) ? L"Updating plugins..." : L"Installing plugin...";
+    set_last_msg_w(msg);
+    wide_to_u8(msg, out_msg, msg_len);
+    return 1;
+}
+
+int32_t blaunch_os_plugin_install_zip(const uint8_t *path_u8, size_t path_len,
+                                      uint8_t *out_msg, size_t msg_len) {
+    wchar_t path_w[1024];
+    u8_to_wide(path_u8, path_len, path_w, ARRAYSIZE(path_w));
+    if (!path_w[0]) {
+        const wchar_t *msg = L"Select a plugin .zip archive first.";
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_msg, msg_len);
+        return 0;
+    }
+    return start_plugin_op(PLUGIN_OP_ZIP, path_w, out_msg, msg_len);
+}
+
+int32_t blaunch_os_plugin_install_folder(const uint8_t *path_u8, size_t path_len,
+                                         uint8_t *out_msg, size_t msg_len) {
+    wchar_t path_w[1024];
+    u8_to_wide(path_u8, path_len, path_w, ARRAYSIZE(path_w));
+    if (!path_w[0]) {
+        const wchar_t *msg = L"Select a plugin folder first.";
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_msg, msg_len);
+        return 0;
+    }
+    return start_plugin_op(PLUGIN_OP_FOLDER, path_w, out_msg, msg_len);
+}
+
+int32_t blaunch_os_plugin_install_github(const uint8_t *url_u8, size_t url_len,
+                                         uint8_t *out_msg, size_t msg_len) {
+    wchar_t url_w[1024];
+    u8_to_wide(url_u8, url_len, url_w, ARRAYSIZE(url_w));
+    if (!url_w[0]) {
+        const wchar_t *msg = L"Enter a GitHub repository (owner/repo or URL).";
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_msg, msg_len);
+        return 0;
+    }
+    return start_plugin_op(PLUGIN_OP_GITHUB, url_w, out_msg, msg_len);
+}
+
+int32_t blaunch_os_plugin_update_all(uint8_t *out_msg, size_t msg_len) {
+    return start_plugin_op(PLUGIN_OP_UPDATE_ALL, NULL, out_msg, msg_len);
+}
+
+int32_t blaunch_os_plugin_open_folder(int32_t idx) {
+    return plugins_open_folder(idx) ? 1 : 0;
+}
+
+/* --- History / Usage / Automation runners --- */
+void blaunch_os_clear_history(void) {
+    history_clear();
+    set_last_msg_w(L"Query history cleared.");
+}
+
+void blaunch_os_clear_usage(void) {
+    usage_clear();
+    set_last_msg_w(L"Usage stats cleared.");
+}
+
+int32_t blaunch_os_run_command_by_name(const uint8_t *name_u8, size_t name_len,
+                                       uint8_t *out_msg, size_t msg_len) {
+    wchar_t name_w[MAX_CMD_NAME + 1];
+    u8_to_wide(name_u8, name_len, name_w, ARRAYSIZE(name_w));
+    if (!name_w[0]) {
+        const wchar_t *msg = L"Command name is empty.";
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_msg, msg_len);
+        return 0;
+    }
+    for (size_t i = 0; i < g_commands.count; ++i) {
+        const Item *it = &g_commands.items[i];
+        if (it->name && _wcsicmp(it->name, name_w) == 0) {
+            launch_command_target(it->target, it->args && it->args[0] ? it->args : NULL, false);
+            usage_record(it->name);
+            wchar_t msg[256];
+            _snwprintf(msg, ARRAYSIZE(msg) - 1, L"Launched \"%ls\".", it->name);
+            msg[ARRAYSIZE(msg) - 1] = L'\0';
+            set_last_msg_w(msg);
+            wide_to_u8(msg, out_msg, msg_len);
+            return 1;
+        }
+    }
+    wchar_t msg[256];
+    _snwprintf(msg, ARRAYSIZE(msg) - 1, L"Command \"%ls\" not found.", name_w);
+    msg[ARRAYSIZE(msg) - 1] = L'\0';
+    set_last_msg_w(msg);
+    wide_to_u8(msg, out_msg, msg_len);
+    return 0;
+}
+
+int32_t blaunch_os_expand_snippet_by_trigger(const uint8_t *trig_u8, size_t trig_len,
+                                             uint8_t *out_msg, size_t msg_len) {
+    wchar_t trig_w[128];
+    u8_to_wide(trig_u8, trig_len, trig_w, ARRAYSIZE(trig_w));
+    if (!trig_w[0]) {
+        const wchar_t *msg = L"Snippet trigger is empty.";
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_msg, msg_len);
+        return 0;
+    }
+    const Item *found = NULL;
+    for (size_t i = 0; i < g_snippets.count; ++i) {
+        const Item *it = &g_snippets.items[i];
+        if (it->name && _wcsicmp(it->name, trig_w) == 0) {
+            found = it;
+            break;
+        }
+    }
+    if (!found && trig_w[0] != L';') {
+        wchar_t prefixed[132];
+        _snwprintf(prefixed, ARRAYSIZE(prefixed) - 1, L";%ls", trig_w);
+        prefixed[ARRAYSIZE(prefixed) - 1] = L'\0';
+        for (size_t i = 0; i < g_snippets.count; ++i) {
+            const Item *it = &g_snippets.items[i];
+            if (it->name && _wcsicmp(it->name, prefixed) == 0) {
+                found = it;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        wchar_t msg[256];
+        _snwprintf(msg, ARRAYSIZE(msg) - 1, L"Snippet \"%ls\" not found.", trig_w);
+        msg[ARRAYSIZE(msg) - 1] = L'\0';
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_msg, msg_len);
+        return 0;
+    }
+    wchar_t expanded[MAX_EXPANSION];
+    expand_snippet_text(found->expansion ? found->expansion : L"", expanded, ARRAYSIZE(expanded));
+    if (copy_text_to_clipboard(expanded)) {
+        usage_record(found->name);
+        const wchar_t *msg = L"Snippet copied to clipboard.";
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_msg, msg_len);
+        return 1;
+    }
+    const wchar_t *msg = L"Could not copy snippet to clipboard.";
+    set_last_msg_w(msg);
+    wide_to_u8(msg, out_msg, msg_len);
+    return 0;
+}
+
+/* --- Pickers & clipboard (ui.desktop blocked on Blood 0.0.25 Windows) --- */
+int32_t blaunch_os_pick_zip(uint8_t *out, size_t out_len) {
+    wchar_t path[MAX_PATH * 2] = {0};
+    OPENFILENAMEW ofn = {
+        .lStructSize = sizeof(ofn),
+        .hwndOwner = NULL,
+        .lpstrFilter = L"Plugin Archives (*.zip)\0*.zip\0All Files (*.*)\0*.*\0",
+        .lpstrFile = path,
+        .nMaxFile = ARRAYSIZE(path),
+        .lpstrTitle = L"Install Third-Party Plugin Zip",
+        .Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+    };
+    if (!GetOpenFileNameW(&ofn)) return 0;
+    return wide_to_u8(path, out, out_len);
+}
+int32_t blaunch_os_pick_file(uint8_t *out, size_t out_len) {
+    wchar_t path[MAX_PATH * 2] = {0};
+    if (!pick_file_modern(NULL, L"Select executable or file", path, ARRAYSIZE(path))) return 0;
+    return wide_to_u8(path, out, out_len);
+}
+
+int32_t blaunch_os_pick_folder(uint8_t *out, size_t out_len) {
+    wchar_t path[MAX_PATH * 2] = {0};
+    if (!pick_folder_modern(NULL, L"Select folder", path, ARRAYSIZE(path))) return 0;
+    return wide_to_u8(path, out, out_len);
+}
+
+int32_t blaunch_os_copy_text(const uint8_t *text, size_t len) {
+    wchar_t buf[MAX_EXPANSION];
+    u8_to_wide(text, len, buf, ARRAYSIZE(buf));
+    return copy_text_to_clipboard(buf) ? 1 : 0;
+}
+
+/* --- Clock & Game Mode --- */
+// Win32 shim: local wall-clock time via GetLocalTime (no Blood std datetime API on Windows).
+int32_t blaunch_os_clock_text(uint8_t *out, size_t out_len) {
+    if (!out || out_len == 0) return 0;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    return blaunch_format_clock_hm((int32_t)st.wHour, (int32_t)st.wMinute, out, out_len);
+}
+
+// Win32 shim: tray Game Mode toggle pauses RegisterHotKey/UnregisterHotKey.
+int32_t blaunch_os_game_mode_get(void) {
+    return get_game_mode() ? 1 : 0;
+}
+
+void blaunch_os_game_mode_set(int32_t enabled) {
+    set_game_mode(enabled != 0);
+    if (s_tray_hwnd) PostMessageW(s_tray_hwnd, WM_TRAY_SYNC, 0, 0);
+}
+
+// Win32 shim: native drag loop for borderless FloatingPanel palette window.
+typedef struct {
+    DWORD pid;
+    HWND found;
+} FindPaletteCtx;
+
+static BOOL CALLBACK enum_palette_cb(HWND hwnd, LPARAM lp) {
+    FindPaletteCtx *ctx = (FindPaletteCtx *)lp;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != ctx->pid || !IsWindowVisible(hwnd)) return TRUE;
+    wchar_t title[64] = {0};
+    GetWindowTextW(hwnd, title, ARRAYSIZE(title));
+    if (wcscmp(title, L"BLaunch") == 0) {
+        ctx->found = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+// Match the UI host's logical screen coordinates to the monitor's DPI.
+static float palette_monitor_scale(HMONITOR monitor) {
+    UINT x = 96, y = 96;
+    HMODULE shcore = LoadLibraryW(L"shcore.dll");
+    if (shcore) {
+        typedef HRESULT (WINAPI *GetMonitorDpi)(HMONITOR, int, UINT *, UINT *);
+        GetMonitorDpi get_dpi = (GetMonitorDpi)(void *)GetProcAddress(shcore, "GetDpiForMonitor");
+        if (get_dpi && FAILED(get_dpi(monitor, 0, &x, &y))) x = 96;
+        FreeLibrary(shcore);
+    }
+    return x >= 48 ? (float)x / 96.0f : 1.0f;
+}
+
+int32_t blaunch_os_palette_origin(float width, float height, float *out, size_t cap) {
+    if (!out || cap < 2 || width <= 0 || height <= 0) return 0;
+    POINT cursor = {0};
+    GetCursorPos(&cursor);
+    HWND foreground = GetForegroundWindow();
+    DWORD pid = 0;
+    if (foreground) GetWindowThreadProcessId(foreground, &pid);
+    if (pid == GetCurrentProcessId()) foreground = s_prev_hwnd;
+    HMONITOR mon = g_settings.open_on_cursor_monitor || !foreground
+        ? MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
+        : MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST);
+    bool remember = g_settings.position_mode == POS_REMEMBER &&
+                    !(g_settings.last_x == -1 && g_settings.last_y == -1);
+    if (remember) {
+        POINT saved = {g_settings.last_x, g_settings.last_y};
+        HMONITOR saved_mon = MonitorFromPoint(saved, MONITOR_DEFAULTTONULL);
+        if (saved_mon) mon = saved_mon;
+        else remember = false;
+    }
+    MONITORINFO info = {sizeof(info)};
+    if (!mon || !GetMonitorInfoW(mon, &info)) return 0;
+    float scale = palette_monitor_scale(mon);
+    float left = info.rcMonitor.left + (info.rcWork.left - info.rcMonitor.left) / scale;
+    float top = info.rcMonitor.top + (info.rcWork.top - info.rcMonitor.top) / scale;
+    float w = (info.rcWork.right - info.rcWork.left) / scale;
+    float h = (info.rcWork.bottom - info.rcWork.top) / scale;
+    float max_x = left + (w > width ? w - width : 0);
+    float max_y = top + (h > height ? h - height : 0);
+    float x = remember ? (float)g_settings.last_x : left + (w - width) * 0.5f;
+    float y = remember ? (float)g_settings.last_y : top + (h - height) *
+              (g_settings.position_mode == POS_CENTER ? 0.5f : 0.25f);
+    out[0] = x < left ? left : x > max_x ? max_x : x;
+    out[1] = y < top ? top : y > max_y ? max_y : y;
+    return 1;
+}
+
+void blaunch_os_begin_window_drag(void) {
+    FindPaletteCtx ctx = { GetCurrentProcessId(), NULL };
+    EnumWindows(enum_palette_cb, (LPARAM)&ctx);
+    if (!ctx.found) return;
+    RECT before = {0}, after = {0};
+    POINT cursor = {0};
+    if (!GetWindowRect(ctx.found, &before) || !GetCursorPos(&cursor)) return;
+    ReleaseCapture();
+    SendMessageW(ctx.found, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(cursor.x, cursor.y));
+    if (!GetWindowRect(ctx.found, &after) ||
+        (before.left == after.left && before.top == after.top)) return;
+    HMONITOR mon = MonitorFromRect(&after, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info = {sizeof(info)};
+    if (!GetMonitorInfoW(mon, &info)) return;
+    float scale = palette_monitor_scale(mon);
+    g_settings.last_x = (int)(info.rcMonitor.left + (after.left - info.rcMonitor.left) / scale);
+    g_settings.last_y = (int)(info.rcMonitor.top + (after.top - info.rcMonitor.top) / scale);
+    g_settings.position_mode = POS_REMEMBER;
+    wchar_t err[256] = {0};
+    if (!save_settings(&g_settings, err, ARRAYSIZE(err))) set_last_msg_w(err);
+}
+
+/* --- Lazy async Windows app icon extraction (straight top-down sRGB RGBA) --- */
+static uint8_t unpremul_chan(uint32_t c, uint32_t a) {
+    if (a == 0u) return 0u;
+    if (a >= 255u) return (uint8_t)c;
+    uint32_t v = (c * 255u + a / 2u) / a;
+    return (uint8_t)(v > 255u ? 255u : v);
+}
+
+static bool hbitmap_to_icon_rgba(HBITMAP hbm, uint8_t *out_rgba) {
+    if (!hbm || !out_rgba) return false;
+    BITMAP bm = {0};
+    if (!GetObjectW(hbm, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight == 0) return false;
+    int sw = bm.bmWidth;
+    int sh = bm.bmHeight < 0 ? -bm.bmHeight : bm.bmHeight;
+    if (sw > 1024 || sh > 1024) return false;
+
+    size_t src_bytes = (size_t)sw * (size_t)sh * 4u;
+    uint8_t *src = (uint8_t *)malloc(src_bytes);
+    if (!src) return false;
+
+    BITMAPINFO bmi = {0};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = sw;
+    bmi.bmiHeader.biHeight = -sh; /* top-down */
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    HDC hdc = GetDC(NULL);
+    int rows = hdc ? GetDIBits(hdc, hbm, 0, (UINT)sh, src, &bmi, DIB_RGB_COLORS) : 0;
+    if (hdc) ReleaseDC(NULL, hdc);
+    if (rows != sh) {
+        free(src);
+        return false;
+    }
+
+    bool any_alpha = false;
+    bool any_rgb = false;
+    size_t npx = (size_t)sw * (size_t)sh;
+    for (size_t i = 0; i < npx; ++i) {
+        uint8_t b = src[i * 4 + 0];
+        uint8_t g = src[i * 4 + 1];
+        uint8_t r = src[i * 4 + 2];
+        uint8_t a = src[i * 4 + 3];
+        if (a != 0u) any_alpha = true;
+        if (r != 0u || g != 0u || b != 0u) any_rgb = true;
+    }
+    if (!any_rgb && !any_alpha) {
+        free(src);
+        return false;
+    }
+
+    /* Convert premultiplied BGRA -> straight RGBA in source buffer space or resampled 48x48 */
+    if (sw == APP_ICON_PX && sh == APP_ICON_PX) {
+        for (size_t i = 0; i < npx; ++i) {
+            uint32_t b = src[i * 4 + 0];
+            uint32_t g = src[i * 4 + 1];
+            uint32_t r = src[i * 4 + 2];
+            uint32_t a = src[i * 4 + 3];
+            if (!any_alpha) {
+                out_rgba[i * 4 + 0] = (uint8_t)r;
+                out_rgba[i * 4 + 1] = (uint8_t)g;
+                out_rgba[i * 4 + 2] = (uint8_t)b;
+                out_rgba[i * 4 + 3] = 255u;
+            } else {
+                out_rgba[i * 4 + 0] = unpremul_chan(r, a);
+                out_rgba[i * 4 + 1] = unpremul_chan(g, a);
+                out_rgba[i * 4 + 2] = unpremul_chan(b, a);
+                out_rgba[i * 4 + 3] = (uint8_t)a;
+            }
+        }
+    } else {
+        /* Bilinear resample in premultiplied space, then un-premultiply into sRGB RGBA */
+        for (int dy = 0; dy < APP_ICON_PX; ++dy) {
+            float fy = ((float)dy + 0.5f) * (float)sh / (float)APP_ICON_PX - 0.5f;
+            if (fy < 0.0f) fy = 0.0f;
+            int y0 = (int)fy;
+            int y1 = y0 + 1 < sh ? y0 + 1 : sh - 1;
+            float wy = fy - (float)y0;
+            for (int dx = 0; dx < APP_ICON_PX; ++dx) {
+                float fx = ((float)dx + 0.5f) * (float)sw / (float)APP_ICON_PX - 0.5f;
+                if (fx < 0.0f) fx = 0.0f;
+                int x0 = (int)fx;
+                int x1 = x0 + 1 < sw ? x0 + 1 : sw - 1;
+                float wx = fx - (float)x0;
+
+                const uint8_t *p00 = src + ((size_t)y0 * (size_t)sw + (size_t)x0) * 4u;
+                const uint8_t *p10 = src + ((size_t)y0 * (size_t)sw + (size_t)x1) * 4u;
+                const uint8_t *p01 = src + ((size_t)y1 * (size_t)sw + (size_t)x0) * 4u;
+                const uint8_t *p11 = src + ((size_t)y1 * (size_t)sw + (size_t)x1) * 4u;
+
+                float w00 = (1.0f - wx) * (1.0f - wy);
+                float w10 = wx * (1.0f - wy);
+                float w01 = (1.0f - wx) * wy;
+                float w11 = wx * wy;
+
+                float fb = p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11;
+                float fg = p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11;
+                float fr = p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11;
+                float fa = any_alpha ? (p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11) : 255.0f;
+
+                uint32_t a = (uint32_t)(fa + 0.5f);
+                if (a > 255u) a = 255u;
+                uint32_t r = (uint32_t)(fr + 0.5f); if (r > 255u) r = 255u;
+                uint32_t g = (uint32_t)(fg + 0.5f); if (g > 255u) g = 255u;
+                uint32_t b = (uint32_t)(fb + 0.5f); if (b > 255u) b = 255u;
+
+                size_t oi = ((size_t)dy * (size_t)APP_ICON_PX + (size_t)dx) * 4u;
+                if (!any_alpha) {
+                    out_rgba[oi + 0] = (uint8_t)r;
+                    out_rgba[oi + 1] = (uint8_t)g;
+                    out_rgba[oi + 2] = (uint8_t)b;
+                    out_rgba[oi + 3] = 255u;
+                } else {
+                    out_rgba[oi + 0] = unpremul_chan(r, a);
+                    out_rgba[oi + 1] = unpremul_chan(g, a);
+                    out_rgba[oi + 2] = unpremul_chan(b, a);
+                    out_rgba[oi + 3] = (uint8_t)a;
+                }
+            }
+        }
+    }
+    free(src);
+    return true;
+}
+
+static uint8_t *extract_pidl_rgba(PIDLIST_ABSOLUTE pidl) {
+    if (!pidl) return NULL;
+    IShellItemImageFactory *factory = NULL;
+    HRESULT hr = SHCreateItemFromIDList(pidl, &BLAUNCH_OS_IID_IShellItemImageFactory, (void **)&factory);
+    if (FAILED(hr) || !factory) return NULL;
+    SIZE sz = {APP_ICON_PX, APP_ICON_PX};
+    HBITMAP hbm = NULL;
+    hr = factory->lpVtbl->GetImage(factory, sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hbm);
+    if (FAILED(hr) || !hbm) {
+        hr = factory->lpVtbl->GetImage(factory, sz, SIIGBF_RESIZETOFIT, &hbm);
+    }
+    factory->lpVtbl->Release(factory);
+    if (FAILED(hr) || !hbm) return NULL;
+
+    uint8_t *rgba = (uint8_t *)malloc(APP_ICON_BYTES);
+    bool ok = rgba && hbitmap_to_icon_rgba(hbm, rgba);
+    DeleteObject(hbm);
+    if (!ok) {
+        free(rgba);
+        return NULL;
+    }
+    return rgba;
+}
+
+static DWORD WINAPI os_icon_worker_main(LPVOID unused) {
+    (void)unused;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    for (;;) {
+        WaitForSingleObject(s_icon_event, INFINITE);
+        if (InterlockedCompareExchange(&s_icon_stop, 0, 0) != 0) break;
+        for (;;) {
+            if (InterlockedCompareExchange(&s_icon_stop, 0, 0) != 0) break;
+            AppIconReq req = {0};
+            EnterCriticalSection(&s_icon_lock);
+            if (s_icon_q_count > 0) {
+                req = s_icon_q[s_icon_q_head];
+                s_icon_q[s_icon_q_head] = (AppIconReq){0};
+                s_icon_q_head = (s_icon_q_head + 1) % APP_ICON_Q_CAP;
+                --s_icon_q_count;
+            }
+            LeaveCriticalSection(&s_icon_lock);
+            if (!req.pidl) break;
+
+            uint8_t *rgba = extract_pidl_rgba(req.pidl);
+            CoTaskMemFree(req.pidl);
+
+            bool updated = false;
+            EnterCriticalSection(&s_icon_lock);
+            int slot = -1;
+            for (int i = 0; i < APP_ICON_CACHE_CAP; ++i) {
+                if (s_icon_cache[i].name[0] && wcscmp(s_icon_cache[i].name, req.name) == 0) {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot >= 0) {
+                free(s_icon_cache[slot].rgba);
+                s_icon_cache[slot].rgba = rgba;
+                s_icon_cache[slot].ready = (rgba != NULL);
+                s_icon_cache[slot].failed = (rgba == NULL);
+                rgba = NULL;
+                updated = true;
+            }
+            LeaveCriticalSection(&s_icon_lock);
+            free(rgba);
+
+            if (updated && InterlockedExchange(&s_icon_ready_pending, 1) == 0) {
+                push_event(EV_ICON_READY, 0);
+            }
+        }
+    }
+    if (SUCCEEDED(hr)) CoUninitialize();
+    return 0;
+}
+
+static void os_icon_shutdown(void) {
+    if (!s_icon_lock_init) return;
+    InterlockedExchange(&s_icon_stop, 1);
+    if (s_icon_event) SetEvent(s_icon_event);
+    if (s_icon_thread) {
+        WaitForSingleObject(s_icon_thread, 2000);
+        CloseHandle(s_icon_thread);
+        s_icon_thread = NULL;
+    }
+    EnterCriticalSection(&s_icon_lock);
+    while (s_icon_q_count > 0) {
+        if (s_icon_q[s_icon_q_head].pidl) {
+            CoTaskMemFree(s_icon_q[s_icon_q_head].pidl);
+            s_icon_q[s_icon_q_head].pidl = NULL;
+        }
+        s_icon_q_head = (s_icon_q_head + 1) % APP_ICON_Q_CAP;
+        --s_icon_q_count;
+    }
+    for (int i = 0; i < APP_ICON_CACHE_CAP; ++i) {
+        free(s_icon_cache[i].rgba);
+        s_icon_cache[i] = (AppIconEntry){0};
+    }
+    LeaveCriticalSection(&s_icon_lock);
+    if (s_icon_event) {
+        CloseHandle(s_icon_event);
+        s_icon_event = NULL;
+    }
+    DeleteCriticalSection(&s_icon_lock);
+    s_icon_lock_init = false;
+}
+
+int32_t blaunch_os_app_icon_rgba(const uint8_t *app_name, size_t name_len,
+                                 uint8_t *out_rgba, size_t out_cap) {
+    if (!s_icon_lock_init || !app_name || name_len == 0 || !out_rgba || out_cap < APP_ICON_BYTES) {
+        return -1;
+    }
+    wchar_t wname[256];
+    u8_to_wide(app_name, name_len, wname, ARRAYSIZE(wname));
+    if (!wname[0]) return -1;
+
+    EnterCriticalSection(&s_icon_lock);
+    int slot = -1;
+    int empty_slot = -1;
+    int lru_slot = 0;
+    uint64_t lru_tick = UINT64_MAX;
+    for (int i = 0; i < APP_ICON_CACHE_CAP; ++i) {
+        if (!s_icon_cache[i].name[0]) {
+            if (empty_slot < 0) empty_slot = i;
+        } else if (wcscmp(s_icon_cache[i].name, wname) == 0) {
+            slot = i;
+            break;
+        } else if (s_icon_cache[i].last_used < lru_tick) {
+            lru_tick = s_icon_cache[i].last_used;
+            lru_slot = i;
+        }
+    }
+    if (slot >= 0) {
+        s_icon_cache[slot].last_used = ++s_icon_tick;
+        if (s_icon_cache[slot].ready && s_icon_cache[slot].rgba) {
+            memcpy(out_rgba, s_icon_cache[slot].rgba, APP_ICON_BYTES);
+            LeaveCriticalSection(&s_icon_lock);
+            return 1;
+        }
+        bool failed = s_icon_cache[slot].failed;
+        LeaveCriticalSection(&s_icon_lock);
+        return failed ? -1 : 0;
+    }
+    LeaveCriticalSection(&s_icon_lock);
+
+    /* Not cached yet: find app PIDL on UI thread and clone it for the worker */
+    PIDLIST_ABSOLUTE found_pidl = NULL;
+    for (size_t i = 0; i < g_apps.count; ++i) {
+        if (g_apps.items[i].name && wcscmp(g_apps.items[i].name, wname) == 0) {
+            found_pidl = g_apps.items[i].id;
+            break;
+        }
+    }
+    if (!found_pidl) return -1;
+    PIDLIST_ABSOLUTE cloned = ILClone(found_pidl);
+    if (!cloned) return -1;
+
+    EnterCriticalSection(&s_icon_lock);
+    if (s_icon_q_count >= APP_ICON_Q_CAP) {
+        LeaveCriticalSection(&s_icon_lock);
+        CoTaskMemFree(cloned);
+        return 0;
+    }
+    slot = empty_slot >= 0 ? empty_slot : lru_slot;
+    free(s_icon_cache[slot].rgba);
+    s_icon_cache[slot] = (AppIconEntry){0};
+    wcsncpy(s_icon_cache[slot].name, wname, ARRAYSIZE(s_icon_cache[slot].name) - 1);
+    s_icon_cache[slot].last_used = ++s_icon_tick;
+
+    AppIconReq *req = &s_icon_q[s_icon_q_tail];
+    wcsncpy(req->name, wname, ARRAYSIZE(req->name) - 1);
+    req->name[ARRAYSIZE(req->name) - 1] = L'\0';
+    req->pidl = cloned;
+    s_icon_q_tail = (s_icon_q_tail + 1) % APP_ICON_Q_CAP;
+    ++s_icon_q_count;
+    if (s_icon_event) SetEvent(s_icon_event);
+    LeaveCriticalSection(&s_icon_lock);
+    return 0;
+}
+
+/* --- Host callbacks used by store.c, plugins.c, and host.c --- */
+void notify(const wchar_t *message) {
+    if (!message || !message[0]) return;
+    set_last_msg_w(message);
+    // Win32 shim: Shell_NotifyIconW balloon notification (no Blood std/pkg API).
+    if (s_tray_hwnd && s_tray_added) {
+        NOTIFYICONDATAW nid = {0};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = s_tray_hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_INFO;
+        wcsncpy(nid.szInfoTitle, L"BLaunch", ARRAYSIZE(nid.szInfoTitle) - 1);
+        wcsncpy(nid.szInfo, message, ARRAYSIZE(nid.szInfo) - 1);
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+void show_toast(const wchar_t *message, bool is_error) {
+    (void)is_error;
+    if (!message || !message[0]) return;
+    set_last_msg_w(message);
+}
+
+void rebuild_hits(void) {
+    /* Active Blood pkg/ui app re-queries via blaunch_os_query on state/event changes. */
+}
+
+void set_palette_query(const wchar_t *query, bool select_all) {
+    (void)select_all;
+    wchar_t cmd_w[CMD_MAX_BYTES / 2] = {0};
+    _snwprintf(cmd_w, ARRAYSIZE(cmd_w) - 1, L"--query=\"%ls\"", query ? query : L"");
+    cmd_w[ARRAYSIZE(cmd_w) - 1] = L'\0';
+    char cmd_u8[CMD_MAX_BYTES + 1] = {0};
+    int32_t n = wide_to_u8(cmd_w, (uint8_t *)cmd_u8, CMD_MAX_BYTES);
+    if (n > 0) {
+        push_cmd_payload(cmd_u8, (size_t)n);
+        push_event(EV_CLI_COMMAND, 0);
+    }
+}
+
+void open_palette_settings(int tab) {
+    push_event(EV_OPEN_SETTINGS, (int32_t)tab);
+}
+
+void open_palette_manager(int tab) {
+    push_event(EV_OPEN_MANAGER, (int32_t)tab);
+}
+
+void apply_tray_visibility(bool visible) {
+    (void)visible;
+    if (s_tray_hwnd) PostMessageW(s_tray_hwnd, WM_TRAY_SYNC, 0, 0);
+}

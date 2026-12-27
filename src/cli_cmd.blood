@@ -1,0 +1,270 @@
+namespace blaunch.cli_cmd
+
+// Pure Blood parser & formatter for BLaunch's CLI / Named Pipe IPC command system.
+// Allows external tools (Stream Deck, AutoHotkey, Windows shortcuts, scripts) to
+// drive any BLaunch mode, query, command, snippet, or Settings/Manager tab directly.
+
+@derive(Eq)
+pub enum CliAction {
+    None
+    Open
+    Toggle
+    Snippets
+    Query { pub text: str }
+    Settings { pub tab: u64 }
+    Manager { pub tab: u64 }
+    Reload
+    RunCommand { pub name: str }
+    ExpandSnippet { pub trigger: str }
+    Quit
+    Help
+    Unknown { pub raw: str }
+}
+
+priv fn to_lower_ascii_u8(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_ws_u8(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ab.len() != bb.len() { return false }
+    for i in 0..ab.len() {
+        if to_lower_ascii_u8(ab[i]) != to_lower_ascii_u8(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn starts_with_ascii_ci(s: str, prefix: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    let pb = std.bytes.of_str(prefix)
+    if sb.len() < pb.len() { return false }
+    for i in 0..pb.len() {
+        if to_lower_ascii_u8(sb[i]) != to_lower_ascii_u8(pb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn slice_after_ascii(s: str, byte_start: u64) -> str {
+    let sb = std.bytes.of_str(s)
+    if byte_start >= sb.len() { return "" }
+    std.text.from_utf8_lossy(sb.view_of()[byte_start..sb.len()])
+}
+
+priv fn parse_settings_tab(tab_name: str) -> u64 {
+    if eq_ascii_ci(tab_name, "general") || tab_name == "0" { return 0u64 }
+    if eq_ascii_ci(tab_name, "appearance") || eq_ascii_ci(tab_name, "theme") || tab_name == "1" { return 1u64 }
+    if eq_ascii_ci(tab_name, "search") || tab_name == "2" { return 2u64 }
+    if eq_ascii_ci(tab_name, "shortcuts") || eq_ascii_ci(tab_name, "hotkeys") || tab_name == "3" { return 3u64 }
+    if eq_ascii_ci(tab_name, "plugins") || tab_name == "4" { return 4u64 }
+    if eq_ascii_ci(tab_name, "automation") || eq_ascii_ci(tab_name, "cli") || tab_name == "5" { return 5u64 }
+    0u64
+}
+
+priv fn parse_manager_tab(tab_name: str) -> u64 {
+    if eq_ascii_ci(tab_name, "commands") || tab_name == "0" { return 0u64 }
+    if eq_ascii_ci(tab_name, "snippets") || tab_name == "1" { return 1u64 }
+    if eq_ascii_ci(tab_name, "apps") || tab_name == "2" { return 2u64 }
+    0u64
+}
+
+priv fn join_rest(args: [str], start: u64) -> str {
+    if start >= args.len() { return "" }
+    if start + 1u64 == args.len() { return args[start].clone() }
+    let out = std.bytes.Bytes.new()
+    for i in start..args.len() {
+        if i > start {
+            out.push_byte(32u8)
+        }
+        out.push_str(args[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn parse_args(args: [str]) -> CliAction {
+    let idx: u64 = 0u64
+    while idx < args.len() && args[idx].is_empty() {
+        idx = idx + 1u64
+    }
+    if idx >= args.len() { return CliAction.None }
+
+    let first = args[idx]
+    if eq_ascii_ci(first, "--open") || eq_ascii_ci(first, "open") {
+        return CliAction.Open
+    }
+    if eq_ascii_ci(first, "--toggle") || eq_ascii_ci(first, "toggle") {
+        return CliAction.Toggle
+    }
+    if eq_ascii_ci(first, "--snippets") || eq_ascii_ci(first, "-e") || eq_ascii_ci(first, "snippets") {
+        return CliAction.Snippets
+    }
+    if starts_with_ascii_ci(first, "--query=") {
+        return CliAction.Query { text: slice_after_ascii(first, 8u64) }
+    }
+    if eq_ascii_ci(first, "--query") || eq_ascii_ci(first, "-q") {
+        return CliAction.Query { text: join_rest(args, idx + 1u64) }
+    }
+    if starts_with_ascii_ci(first, "--settings=") {
+        let tab = parse_settings_tab(slice_after_ascii(first, 11u64))
+        return CliAction.Settings { tab: tab }
+    }
+    if eq_ascii_ci(first, "--settings") || eq_ascii_ci(first, "settings") {
+        let tab: u64 = if idx + 1u64 < args.len() {
+            parse_settings_tab(args[idx + 1u64])
+        } else {
+            0u64
+        }
+        return CliAction.Settings { tab: tab }
+    }
+    if eq_ascii_ci(first, "--plugins") || eq_ascii_ci(first, "plugins") {
+        return CliAction.Settings { tab: 4u64 }
+    }
+    if eq_ascii_ci(first, "--automation") {
+        return CliAction.Settings { tab: 5u64 }
+    }
+    if starts_with_ascii_ci(first, "--manager=") {
+        let tab = parse_manager_tab(slice_after_ascii(first, 10u64))
+        return CliAction.Manager { tab: tab }
+    }
+    if eq_ascii_ci(first, "--manager") || eq_ascii_ci(first, "manager") {
+        let tab: u64 = if idx + 1u64 < args.len() {
+            parse_manager_tab(args[idx + 1u64])
+        } else {
+            0u64
+        }
+        return CliAction.Manager { tab: tab }
+    }
+    if eq_ascii_ci(first, "--reload") || eq_ascii_ci(first, "reload") {
+        return CliAction.Reload
+    }
+    if eq_ascii_ci(first, "--run") {
+        return CliAction.RunCommand { name: join_rest(args, idx + 1u64) }
+    }
+    if eq_ascii_ci(first, "--expand") {
+        let trig = if idx + 1u64 < args.len() { args[idx + 1u64].clone() } else { "" }
+        return CliAction.ExpandSnippet { trigger: trig }
+    }
+    if eq_ascii_ci(first, "--quit") || eq_ascii_ci(first, "quit") {
+        return CliAction.Quit
+    }
+    if eq_ascii_ci(first, "--help") || eq_ascii_ci(first, "-h") || eq_ascii_ci(first, "help") {
+        return CliAction.Help
+    }
+    CliAction.Unknown { raw: first.clone() }
+}
+
+// Splits a command line on ASCII whitespace while supporting "double quoted" segments
+// and \" / \\ escapes inside quotes. Outside quotes (and for other \x pairs inside
+// quotes), backslashes remain literal so Windows paths work cleanly.
+pub fn tokenize_cmdline(raw: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(raw)
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_token = false
+    let in_quote = false
+    let i: u64 = 0u64
+
+    while i < bytes.len() {
+        let b = bytes[i]
+        if in_quote {
+            let handled_escape = false
+            if b == 92u8 && i + 1u64 < bytes.len() {
+                let next = bytes[i + 1u64]
+                if next == 34u8 || next == 92u8 {
+                    cur.push_byte(next)
+                    i = i + 2u64
+                    handled_escape = true
+                }
+            }
+            if !handled_escape {
+                if b == 34u8 {
+                    in_quote = false
+                    i = i + 1u64
+                } else {
+                    cur.push_byte(b)
+                    i = i + 1u64
+                }
+            }
+        } else if is_ws_u8(b) {
+            if in_token {
+                out.push(std.text.from_utf8_lossy(cur.view_of()))
+                cur.clear()
+                in_token = false
+            }
+            i = i + 1u64
+        } else if b == 34u8 {
+            in_token = true
+            in_quote = true
+            i = i + 1u64
+        } else {
+            in_token = true
+            cur.push_byte(b)
+            i = i + 1u64
+        }
+    }
+
+    if in_token {
+        out.push(std.text.from_utf8_lossy(cur.view_of()))
+    }
+    out
+}
+
+pub fn parse_cmdline(raw: str) -> CliAction {
+    let toks = tokenize_cmdline(raw)
+    if toks.is_empty() { return CliAction.None }
+    parse_args(toks.view_of())
+}
+
+// Wraps `s` in double quotes if empty or containing whitespace or quotes,
+// escaping internal `"` and `\`.
+pub fn cli_quote_arg(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    if bytes.is_empty() { return "\"\"" }
+    let need_quote = for i in 0..bytes.len() {
+        let b = bytes[i]
+        if is_ws_u8(b) || b == 34u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !need_quote { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34u8)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 34u8 || b == 92u8 {
+            out.push_byte(92u8)
+        }
+        out.push_byte(b)
+    }
+    out.push_byte(34u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn format_cli_example(exe: str, flag: str, arg: str) -> str {
+    let bin = if exe.is_empty() { "BLaunch.exe" } else { exe }
+    let out = std.bytes.Bytes.new()
+    out.push_str(cli_quote_arg(bin))
+    if !flag.is_empty() {
+        out.push_byte(32u8)
+        out.push_str(flag)
+    }
+    if !arg.is_empty() {
+        out.push_byte(32u8)
+        out.push_str(cli_quote_arg(arg))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn help_summary() -> str {
+    "BLaunch CLI commands:\n  --open | open\n  --toggle | toggle\n  --snippets | -e | snippets\n  --query <text> | -q <text> | --query=<text>\n  --settings [general|appearance|search|shortcuts|plugins|automation]\n  --plugins | plugins\n  --automation\n  --manager [commands|snippets|apps]\n  --reload | reload\n  --run <name>\n  --expand <trigger>\n  --quit | quit\n  --help | -h | help"
+}

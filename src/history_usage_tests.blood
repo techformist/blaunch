@@ -1,0 +1,87 @@
+namespace blaunch
+
+test "history TSV round-trip, deduplication, and MRU ordering" {
+    let list: Vec<str> = []
+    list = add_history_entry(move list, "  Notepad  ")
+    list = add_history_entry(move list, "calc\t2+2")
+    list = add_history_entry(move list, "notepad")
+    assert list.len() == 2u64
+    assert list[0] == "notepad"
+    assert list[1] == "calc\t2+2"
+
+    let tsv = format_history_tsv(list.view_of())
+    let parsed = parse_history_tsv(tsv)
+    assert parsed.len() == 2u64
+    assert parsed[0] == "notepad"
+    assert parsed[1] == "calc\t2+2"
+}
+
+test "history caps at MAX_HISTORY_ENTRIES and ignores blank input" {
+    let list: Vec<str> = []
+    list = add_history_entry(move list, "   ")
+    assert list.is_empty()
+    for i in 0..60 {
+        list = add_history_entry(move list, "q${i}")
+    }
+    assert list.len() == MAX_HISTORY_ENTRIES
+    assert list[0] == "q59"
+}
+
+test "usage TSV round-trip, merging, and LRU eviction" {
+    let entries: Vec<UsageRecord> = []
+    entries = record_usage_entry(move entries, "Chrome", 1000)
+    entries = record_usage_entry(move entries, "chrome", 2000)
+    entries = record_usage_entry(move entries, "app\\tname", 1500)
+    assert entries.len() == 2u64
+    assert entries[0].key == "chrome"
+    assert entries[0].launches == 2
+    assert entries[0].last_ts == 2000
+
+    let tsv = format_usage_tsv(entries.view_of())
+    let parsed = parse_usage_tsv(tsv)
+    assert parsed.len() == 2u64
+    assert parsed[0].key == "chrome"
+    assert parsed[0].launches == 2
+    assert parsed[1].key == "app\\tname"
+    assert parsed[1].last_ts == 1500
+
+    // Evict oldest when exceeding MAX_USAGE_ENTRIES
+    let full: Vec<UsageRecord> = []
+    for i in 0..MAX_USAGE_ENTRIES {
+        full = record_usage_entry(move full, "item${i}", i.to_i64() + 10)
+    }
+    full = record_usage_entry(move full, "newest", 99999)
+    assert full.len() == MAX_USAGE_ENTRIES
+    assert full[0].key == "newest"
+}
+
+test "history and usage file helpers persist atomically via MemFs" {
+    provide { std.sys.MemFs } {
+        let ok = try {
+            assert history_add_file("history.tsv", "Character Map")
+            assert history_add_file("history.tsv", "Settings")
+            assert history_add_file("history.tsv", "character map")
+            let htext = std.sys.Fs.read_text("history.tsv")?
+            let h = parse_history_tsv(htext)
+            assert h.len() == 2u64
+            assert h[0] == "character map"
+            assert history_clear_file("history.tsv")
+            let hempty = std.sys.Fs.read_text("history.tsv")?
+            assert hempty.is_empty()
+
+            assert usage_record_file("usage.tsv", "Terminal", 500)
+            assert usage_record_file("usage.tsv", "terminal", 600)
+            let utext = std.sys.Fs.read_text("usage.tsv")?
+            let u = parse_usage_tsv(utext)
+            assert u.len() == 1u64
+            assert u[0].launches == 2
+            assert u[0].last_ts == 600
+            assert usage_clear_file("usage.tsv")
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+            std.Malformed { .. } => false
+        }
+        assert ok
+    }
+}

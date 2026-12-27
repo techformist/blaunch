@@ -1,0 +1,131 @@
+namespace blaunch
+
+priv fn p1_bm_sample_json() -> str {
+    "{\"roots\":{\"bookmark_bar\":{\"name\":\"Bookmarks bar\",\"type\":\"folder\",\"children\":[{\"type\":\"url\",\"name\":\"GitHub\",\"url\":\"https://github.com\"},{\"children\":[{\"type\":\"url\",\"name\":\"Rust Docs\",\"url\":\"https://doc.rust-lang.org\"},{\"type\":\"url\",\"name\":\"Bad JS\",\"url\":\"javascript:alert(1)\"},{\"type\":\"url\",\"name\":\"Settings\",\"url\":\"chrome://settings\"},{\"type\":\"url\",\"name\":\"Local File\",\"url\":\"file:///C:/secret.txt\"},{\"type\":\"url\",\"name\":\"Empty URL\",\"url\":\"https://\"},{\"type\":\"url\",\"name\":\"Insecure HTTP\",\"url\":\"http://example.org/docs\"}],\"name\":\"Dev Tools\",\"type\":\"folder\"}]},\"other\":{\"name\":\"Other bookmarks\",\"type\":\"folder\",\"children\":[{\"type\":\"url\",\"name\":\"Reading List\",\"url\":\"https://news.ycombinator.com\"},{\"type\":\"url\",\"name\":\"\",\"url\":\"HTTPS://Example.COM/upper\"}]},\"synced\":{\"name\":\"Mobile bookmarks\",\"type\":\"folder\",\"children\":[{\"type\":\"url\",\"name\":\"Maps\",\"url\":\"https://maps.example.com\"}]}},\"version\":1}"
+}
+
+test "p1_bookmarks_from_json parses nested folders across bookmark_bar, other, and synced" {
+    let rows = p1_bookmarks_from_json(p1_bm_sample_json(), "Chrome", "")
+    assert rows.len() == 6u64
+
+    assert rows[0].title == "GitHub"
+    assert rows[0].subtitle == "Bookmarks bar · https://github.com"
+    assert rows[0].badge == "Chrome"
+    assert rows[0].local_action == "open_url"
+    assert rows[0].local_arg == "https://github.com"
+
+    // Folder with "children" before "name"/"type" still builds nested path.
+    assert rows[1].title == "Rust Docs"
+    assert rows[1].subtitle == "Bookmarks bar / Dev Tools · https://doc.rust-lang.org"
+
+    assert rows[2].title == "Insecure HTTP"
+    assert rows[2].local_arg == "http://example.org/docs"
+
+    assert rows[3].title == "Reading List"
+    assert rows[3].subtitle == "Other bookmarks · https://news.ycombinator.com"
+
+    // Empty name falls back to trimmed URL; uppercase HTTPS scheme accepted.
+    assert rows[4].title == "HTTPS://Example.COM/upper"
+    assert rows[4].local_arg == "HTTPS://Example.COM/upper"
+
+    assert rows[5].title == "Maps"
+    assert rows[5].subtitle == "Mobile bookmarks · https://maps.example.com"
+}
+
+test "p1_bookmarks_from_json filters out unsafe URL schemes" {
+    let rows = p1_bookmarks_from_json(p1_bm_sample_json(), "Edge", "")
+    for i in 0..rows.len() {
+        let u = p1_ascii_lower_str(rows[i].local_arg)
+        assert u.starts_with("http://") || u.starts_with("https://")
+        assert !u.contains("javascript:")
+        assert !u.contains("chrome://")
+        assert !u.contains("file://")
+    }
+    assert p1_bookmarks_from_json(p1_bm_sample_json(), "Edge", "javascript").is_empty()
+    assert p1_bookmarks_from_json(p1_bm_sample_json(), "Edge", "Bad JS").is_empty()
+}
+
+test "p1_bookmarks_from_json matches and ranks by title, folder, and URL" {
+    // Exact title match
+    let by_title = p1_bookmarks_from_json(p1_bm_sample_json(), "Chrome", "github")
+    assert by_title.len() == 1u64
+    assert by_title[0].title == "GitHub"
+
+    // Match by nested folder name
+    let by_folder = p1_bookmarks_from_json(p1_bm_sample_json(), "Chrome", "dev tools")
+    assert by_folder.len() == 2u64
+    assert by_folder[0].subtitle.contains("Dev Tools")
+    assert by_folder[1].subtitle.contains("Dev Tools")
+
+    // Match by URL host
+    let by_url = p1_bookmarks_from_json(p1_bm_sample_json(), "Brave", "ycombinator")
+    assert by_url.len() == 1u64
+    assert by_url[0].title == "Reading List"
+    assert by_url[0].badge == "Brave"
+
+    // Ordered fuzzy subsequence match
+    let fuzzy = p1_bookmarks_from_json(p1_bm_sample_json(), "Chrome", "rstd")
+    assert !fuzzy.is_empty()
+    assert fuzzy[0].title == "Rust Docs"
+
+    // Exact title match ranks above substring/folder match
+    let doc = "{\"roots\":{\"bookmark_bar\":{\"name\":\"Bar\",\"type\":\"folder\",\"children\":[{\"type\":\"url\",\"name\":\"Docs Hub\",\"url\":\"https://hub.example.com\"},{\"type\":\"url\",\"name\":\"Docs\",\"url\":\"https://docs.example.com\"}]}}}"
+    let ranked = p1_bookmarks_from_json(doc, "Chrome", "Docs")
+    assert ranked.len() == 2u64
+    assert ranked[0].title == "Docs"
+    assert ranked[0].score > ranked[1].score
+
+    // Non-matching query returns empty
+    assert p1_bookmarks_from_json(p1_bm_sample_json(), "Chrome", "zzzznomatch").is_empty()
+}
+
+test "p1_bookmarks_from_json caps results at 24 rows" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"roots\":{\"bookmark_bar\":{\"name\":\"Bar\",\"type\":\"folder\",\"children\":[")
+    for i in 0u64..30u64 {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str("{\"type\":\"url\",\"name\":\"Item ")
+        b.push_u64(i)
+        b.push_str("\",\"url\":\"https://example.com/")
+        b.push_u64(i)
+        b.push_str("\"}")
+    }
+    b.push_str("]}}}")
+    let json = std.text.from_utf8_lossy(b.view_of())
+    let rows = p1_bookmarks_from_json(json, "Chrome", "")
+    assert rows.len() == 24u64
+}
+
+test "p1_bookmarks_from_json handles malformed JSON, empty input, BOM, and excessive nesting safely" {
+    assert p1_bookmarks_from_json("", "Chrome", "").is_empty()
+    assert p1_bookmarks_from_json("{broken", "Chrome", "").is_empty()
+    assert p1_bookmarks_from_json("[]", "Chrome", "").is_empty()
+    assert p1_bookmarks_from_json("null", "Chrome", "").is_empty()
+    assert p1_bookmarks_from_json("{\"roots\":null}", "Chrome", "").is_empty()
+    assert p1_bookmarks_from_json("{\"roots\":{\"bookmark_bar\":{\"type\":\"folder\",\"children\":[", "Chrome", "").is_empty()
+
+    // Leading UTF-8 BOM is skipped cleanly
+    let bom = std.bytes.Bytes.new()
+    bom.push_byte(239u8)
+    bom.push_byte(187u8)
+    bom.push_byte(191u8)
+    bom.push_str("{\"roots\":{\"bookmark_bar\":{\"name\":\"Bar\",\"type\":\"folder\",\"children\":[{\"type\":\"url\",\"name\":\"BOM OK\",\"url\":\"https://bom.example.com\"}]}}}")
+    let bom_str = std.text.from_utf8_lossy(bom.view_of())
+    let bom_rows = p1_bookmarks_from_json(bom_str, "Chrome", "")
+    assert bom_rows.len() == 1u64
+    assert bom_rows[0].title == "BOM OK"
+
+    // Depth beyond 16 levels stops safely without crashing
+    let deep = std.bytes.Bytes.new()
+    deep.push_str("{\"roots\":{\"bookmark_bar\":{\"name\":\"Root\",\"type\":\"folder\",\"children\":[")
+    for _d in 0u64..20u64 {
+        deep.push_str("{\"name\":\"F\",\"type\":\"folder\",\"children\":[")
+    }
+    deep.push_str("{\"type\":\"url\",\"name\":\"Too Deep\",\"url\":\"https://deep.example.com\"}")
+    for _d in 0u64..20u64 {
+        deep.push_str("]}")
+    }
+    deep.push_str("]}}}")
+    let deep_str = std.text.from_utf8_lossy(deep.view_of())
+    assert p1_bookmarks_from_json(deep_str, "Chrome", "").is_empty()
+}

@@ -1,0 +1,579 @@
+namespace blaunch
+
+// Bounded-depth recursive-descent arithmetic evaluator for Flow-Launcher-style calculator.
+
+@derive(Copy)
+priv struct MathState {
+    pos: u64,
+    has_op: bool,
+    depth: i32,
+    err: i32, // 0 = ok, 1 = invalid syntax (return 0), -1 = math error (return -1)
+}
+
+priv fn math_is_finite(x: f64) -> bool {
+    x == x && (x - x) == 0.0
+}
+
+priv fn math_abs(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn math_round_i64(x: f64) -> i64 {
+    let t = x.to_i64()
+    let tf = t.to_f64()
+    if x >= 0.0 && (x - tf) >= 0.5 {
+        t + 1
+    } else if x < 0.0 && (tf - x) >= 0.5 {
+        t - 1
+    } else {
+        t
+    }
+}
+
+priv fn math_ln(x: f64) -> f64 {
+    // Caller guarantees x > 0.0 and finite.
+    if x == 1.0 { return 0.0 }
+    let v = x
+    let k: i64 = 0
+    let steps: i32 = 0
+    while v > 1.4142135623730951 && steps < 1200 {
+        v = v * 0.5
+        k = k + 1
+        steps = steps + 1
+    }
+    while v < 0.7071067811865475 && steps < 1200 {
+        v = v * 2.0
+        k = k - 1
+        steps = steps + 1
+    }
+    let t = (v - 1.0) / (v + 1.0)
+    let t2 = t * t
+    let term = t
+    let sum = t
+    for i in 1..16 {
+        term = term * t2
+        let denom: u64 = 2 * i + 1
+        sum = sum + term / denom.to_f64()
+    }
+    2.0 * sum + k.to_f64() * 0.6931471805599453
+}
+
+priv fn math_exp(y: f64, mut st: MathState) -> f64 {
+    if !math_is_finite(y) {
+        st.err = -1
+        return 0.0
+    }
+    if y > 709.782712893384 {
+        st.err = -1
+        return 0.0
+    }
+    if y < -745.1332191019412 {
+        return 0.0
+    }
+    let ln2 = 0.6931471805599453
+    let k = math_round_i64(y / ln2)
+    let r = y - k.to_f64() * ln2
+    let term = 1.0
+    let sum = 1.0
+    for i in 1..24 {
+        term = term * r / i.to_f64()
+        sum = sum + term
+    }
+    if k > 0 {
+        let rem = k
+        while rem > 0 {
+            sum = sum * 2.0
+            if !math_is_finite(sum) {
+                st.err = -1
+                return 0.0
+            }
+            rem = rem - 1
+        }
+    } else if k < 0 {
+        let rem = -k
+        while rem > 0 {
+            sum = sum * 0.5
+            rem = rem - 1
+        }
+    }
+    if !math_is_finite(sum) {
+        st.err = -1
+        return 0.0
+    }
+    sum
+}
+
+priv fn math_pow_int(base: f64, exp: i64, mut st: MathState) -> f64 {
+    if exp == 0 { return 1.0 }
+    let neg = exp < 0
+    let e = if neg { -exp } else { exp }
+    if base == 0.0 {
+        if neg {
+            st.err = -1
+            return 0.0
+        }
+        return 0.0
+    }
+    let res = 1.0
+    let cur = base
+    let p = e
+    while p > 0 {
+        if (p % 2) == 1 {
+            res = res * cur
+            if !math_is_finite(res) {
+                if neg && base > 0.0 {
+                    return math_exp(exp.to_f64() * math_ln(base), mut st)
+                }
+                if neg { return 0.0 }
+                st.err = -1
+                return 0.0
+            }
+        }
+        p = p / 2
+        if p > 0 {
+            cur = cur * cur
+            if !math_is_finite(cur) {
+                if neg && base > 0.0 {
+                    return math_exp(exp.to_f64() * math_ln(base), mut st)
+                }
+                if neg { return 0.0 }
+                st.err = -1
+                return 0.0
+            }
+        }
+    }
+    if neg {
+        if res == 0.0 {
+            st.err = -1
+            return 0.0
+        }
+        let inv = 1.0 / res
+        if !math_is_finite(inv) {
+            st.err = -1
+            return 0.0
+        }
+        return inv
+    }
+    res
+}
+
+priv fn math_pow(base: f64, exp: f64, mut st: MathState) -> f64 {
+    if !math_is_finite(base) || !math_is_finite(exp) {
+        st.err = -1
+        return 0.0
+    }
+    if base == 1.0 || exp == 0.0 { return 1.0 }
+    if math_abs(exp) <= 1024.0 {
+        let ei = exp.to_i64()
+        if exp == ei.to_f64() {
+            return math_pow_int(base, ei, mut st)
+        }
+    }
+    if base == 0.0 {
+        if exp < 0.0 {
+            st.err = -1
+            return 0.0
+        }
+        return 0.0
+    }
+    if base == -1.0 {
+        if math_abs(exp) >= 9007199254740992.0 {
+            return 1.0
+        }
+        let ei = exp.to_i64()
+        if exp == ei.to_f64() {
+            return if (ei % 2) == 0 { 1.0 } else { -1.0 }
+        }
+        st.err = -1
+        return 0.0
+    }
+    if base < 0.0 {
+        st.err = -1
+        return 0.0
+    }
+    let prod = exp * math_ln(base)
+    if !math_is_finite(prod) {
+        st.err = -1
+        return 0.0
+    }
+    math_exp(prod, mut st)
+}
+
+priv fn math_fmod(a: f64, b: f64, mut st: MathState) -> f64 {
+    if b == 0.0 {
+        st.err = -1
+        return 0.0
+    }
+    let q = a / b
+    if !math_is_finite(q) {
+        st.err = -1
+        return 0.0
+    }
+    if math_abs(q) >= 4503599627370496.0 {
+        return 0.0
+    }
+    let q_trunc = q.to_i64().to_f64()
+    let r = a - q_trunc * b
+    let ab = math_abs(b)
+    if r >= ab {
+        r = r - ab
+    } else if r <= -ab {
+        r = r + ab
+    }
+    if !math_is_finite(r) {
+        st.err = -1
+        return 0.0
+    }
+    r
+}
+
+priv fn skip_math_ws(expr: [u16], mut st: MathState) {
+    while st.pos < expr.len() && (expr[st.pos] == 32 || expr[st.pos] == 9) {
+        st.pos = st.pos + 1
+    }
+}
+
+priv fn is_ascii_digit(c: u16) -> bool {
+    c >= 48 && c <= 57
+}
+
+priv fn parse_math_number(expr: [u16], mut st: MathState) -> f64 {
+    let val: f64 = 0.0
+    let has_digit = false
+    while st.pos < expr.len() && is_ascii_digit(expr[st.pos]) {
+        let d: u16 = expr[st.pos] - 48
+        val = val * 10.0 + d.to_f64()
+        if !math_is_finite(val) {
+            st.err = -1
+            return 0.0
+        }
+        has_digit = true
+        st.pos = st.pos + 1
+    }
+    if st.pos < expr.len() && expr[st.pos] == 46 {
+        st.pos = st.pos + 1
+        let frac: f64 = 0.0
+        let div: f64 = 1.0
+        let frac_digits: i32 = 0
+        while st.pos < expr.len() && is_ascii_digit(expr[st.pos]) {
+            if frac_digits < 18 {
+                let d: u16 = expr[st.pos] - 48
+                frac = frac * 10.0 + d.to_f64()
+                div = div * 10.0
+                frac_digits = frac_digits + 1
+            }
+            has_digit = true
+            st.pos = st.pos + 1
+        }
+        if frac_digits > 0 {
+            val = val + frac / div
+        }
+    }
+    if !has_digit {
+        st.err = 1
+        return 0.0
+    }
+    if !math_is_finite(val) {
+        st.err = -1
+        return 0.0
+    }
+    val
+}
+
+priv fn eval_math_primary(expr: [u16], mut st: MathState) -> f64 {
+    skip_math_ws(expr, mut st)
+    if st.pos >= expr.len() {
+        st.err = 1
+        return 0.0
+    }
+    let c = expr[st.pos]
+    if c == 40 {
+        if st.depth >= 32 {
+            st.err = 1
+            return 0.0
+        }
+        st.depth = st.depth + 1
+        st.pos = st.pos + 1
+        let val = eval_math_expr(expr, mut st)
+        st.depth = st.depth - 1
+        if st.err != 0 { return 0.0 }
+        skip_math_ws(expr, mut st)
+        if st.pos >= expr.len() || expr[st.pos] != 41 {
+            st.err = 1
+            return 0.0
+        }
+        st.pos = st.pos + 1
+        return val
+    }
+    if is_ascii_digit(c) || c == 46 {
+        return parse_math_number(expr, mut st)
+    }
+    st.err = 1
+    0.0
+}
+
+priv fn eval_math_power(expr: [u16], mut st: MathState) -> f64 {
+    let base = eval_math_primary(expr, mut st)
+    if st.err != 0 { return 0.0 }
+    skip_math_ws(expr, mut st)
+    if st.pos < expr.len() && expr[st.pos] == 94 {
+        if st.depth >= 32 {
+            st.err = 1
+            return 0.0
+        }
+        st.has_op = true
+        st.depth = st.depth + 1
+        st.pos = st.pos + 1
+        let exp = eval_math_unary(expr, mut st)
+        st.depth = st.depth - 1
+        if st.err != 0 { return 0.0 }
+        return math_pow(base, exp, mut st)
+    }
+    base
+}
+
+priv fn eval_math_unary(expr: [u16], mut st: MathState) -> f64 {
+    skip_math_ws(expr, mut st)
+    if st.pos >= expr.len() {
+        st.err = 1
+        return 0.0
+    }
+    let c = expr[st.pos]
+    if c == 43 || c == 45 {
+        if st.depth >= 32 {
+            st.err = 1
+            return 0.0
+        }
+        st.has_op = true
+        st.depth = st.depth + 1
+        st.pos = st.pos + 1
+        let v = eval_math_unary(expr, mut st)
+        st.depth = st.depth - 1
+        if st.err != 0 { return 0.0 }
+        return if c == 45 { -v } else { v }
+    }
+    eval_math_power(expr, mut st)
+}
+
+priv fn eval_math_term(expr: [u16], mut st: MathState) -> f64 {
+    let lhs = eval_math_unary(expr, mut st)
+    if st.err != 0 { return 0.0 }
+    while true {
+        skip_math_ws(expr, mut st)
+        if st.pos >= expr.len() { break }
+        let op = expr[st.pos]
+        if op != 42 && op != 47 && op != 37 { break }
+        st.has_op = true
+        st.pos = st.pos + 1
+        let rhs = eval_math_unary(expr, mut st)
+        if st.err != 0 { return 0.0 }
+        if op == 42 {
+            lhs = lhs * rhs
+        } else if op == 47 {
+            if rhs == 0.0 {
+                st.err = -1
+                return 0.0
+            }
+            lhs = lhs / rhs
+        } else {
+            lhs = math_fmod(lhs, rhs, mut st)
+            if st.err != 0 { return 0.0 }
+        }
+        if !math_is_finite(lhs) {
+            st.err = -1
+            return 0.0
+        }
+    }
+    lhs
+}
+
+priv fn eval_math_expr(expr: [u16], mut st: MathState) -> f64 {
+    let lhs = eval_math_term(expr, mut st)
+    if st.err != 0 { return 0.0 }
+    while true {
+        skip_math_ws(expr, mut st)
+        if st.pos >= expr.len() { break }
+        let op = expr[st.pos]
+        if op != 43 && op != 45 { break }
+        st.has_op = true
+        st.pos = st.pos + 1
+        let rhs = eval_math_term(expr, mut st)
+        if st.err != 0 { return 0.0 }
+        lhs = if op == 43 { lhs + rhs } else { lhs - rhs }
+        if !math_is_finite(lhs) {
+            st.err = -1
+            return 0.0
+        }
+    }
+    lhs
+}
+
+@export("blaunch_eval_math")
+pub fn eval_math(expr: [u16], mut out_val: [f64]) -> i32 {
+    let st = MathState { pos: 0, has_op: false, depth: 0, err: 0 }
+    skip_math_ws(expr, mut st)
+    if st.pos >= expr.len() { return 0 }
+    let val = eval_math_expr(expr, mut st)
+    if st.err < 0 { return -1 }
+    if st.err > 0 { return 0 }
+    skip_math_ws(expr, mut st)
+    if st.pos < expr.len() { return 0 }
+    if !st.has_op { return 0 }
+    if !math_is_finite(val) { return -1 }
+    if val == 0.0 { val = 0.0 }
+    if out_val.len() > 0 {
+        out_val[0] = val
+    }
+    1
+}
+
+@export("blaunch_match_keyword")
+pub fn match_keyword(query: [u16], keyword: [u16]) -> i32 {
+    if keyword.is_empty() { return -1 }
+    if keyword.len() == 1 && keyword[0] == 42 { return 0 }
+    if query.len() < keyword.len() { return -1 }
+    for i in 0..keyword.len() {
+        if to_lower_ascii(query[i]) != to_lower_ascii(keyword[i]) {
+            return -1
+        }
+    }
+    if query.len() == keyword.len() {
+        return keyword.len().to_i32()
+    }
+    if query[keyword.len()] == 32 || query[keyword.len()] == 9 {
+        let pos = keyword.len()
+        while pos < query.len() && (query[pos] == 32 || query[pos] == 9) {
+            pos = pos + 1
+        }
+        return pos.to_i32()
+    }
+    if keyword.len() == 1 && (keyword[0] == 61 || keyword[0] == 63) {
+        let pos: u64 = 1
+        while pos < query.len() && (query[pos] == 32 || query[pos] == 9) {
+            pos = pos + 1
+        }
+        return pos.to_i32()
+    }
+    -1
+}
+
+priv fn is_gh_seg_char(c: u16) -> bool {
+    is_ascii_alpha(c) || is_ascii_digit(c) || c == 46 || c == 95 || c == 45
+}
+
+priv fn is_forbidden_url_char(c: u16) -> bool {
+    c <= 32 || c == 127 || c == 34 || c == 39 || c == 96 ||
+    c == 59 || c == 124 || c == 38 || c == 36 ||
+    c == 60 || c == 62 || c == 92
+}
+
+priv fn matches_ascii_lower(s: [u16], start: u64, expected_lower: [u16]) -> bool {
+    if start + expected_lower.len() > s.len() { return false }
+    for i in 0..expected_lower.len() {
+        if to_lower_ascii(s[start + i]) != expected_lower[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn scan_gh_segment(url: [u16], start: u64) -> u64 {
+    let i = start
+    while i < url.len() && url[i] != 47 {
+        let c = url[i]
+        if !is_gh_seg_char(c) { return start }
+        if c == 46 && i > start && url[i - 1] == 46 { return start }
+        i = i + 1
+    }
+    let seg_len = i - start
+    if seg_len == 0 { return start }
+    if seg_len == 1 && url[start] == 46 { return start }
+    i
+}
+
+@export("blaunch_valid_plugin_id")
+pub fn valid_plugin_id(id: [u16]) -> i32 {
+    if id.is_empty() || id.len() > 64 { return 0 }
+    if id[0] == 46 { return 0 }
+    for i in 0..id.len() {
+        let c = id[i]
+        if !is_gh_seg_char(c) { return 0 }
+        if c == 46 && i > 0 && id[i - 1] == 46 { return 0 }
+    }
+    1
+}
+
+@export("blaunch_valid_github_url")
+pub fn valid_github_url(url: [u16]) -> i32 {
+    if url.is_empty() || url.len() > 512 { return 0 }
+    for i in 0..url.len() {
+        if is_forbidden_url_char(url[i]) { return 0 }
+    }
+    // "https://github.com/"
+    let prefix: [u16; 19] = [
+        104, 116, 116, 112, 115, 58, 47, 47,
+        103, 105, 116, 104, 117, 98, 46, 99, 111, 109, 47
+    ]
+    if matches_ascii_lower(url, 0, prefix) {
+        let owner_end = scan_gh_segment(url, 19)
+        if owner_end == 19 || owner_end >= url.len() || url[owner_end] != 47 {
+            return 0
+        }
+        let repo_start = owner_end + 1
+        let repo_end = scan_gh_segment(url, repo_start)
+        if repo_end == repo_start { return 0 }
+        if repo_end == url.len() { return 1 }
+        if url[repo_end] != 47 { return 0 }
+        if repo_end + 1 == url.len() { return 1 }
+        // Reject "/../" or trailing "/.." traversal in release/archive paths.
+        let i = repo_end
+        while i < url.len() {
+            if url[i] == 47 && i + 2 < url.len() && url[i + 1] == 46 && url[i + 2] == 46 {
+                if i + 3 == url.len() || url[i + 3] == 47 {
+                    return 0
+                }
+            }
+            i = i + 1
+        }
+        return 1
+    }
+    // Short "owner/repo" form: exactly two valid segments.
+    let owner_end = scan_gh_segment(url, 0)
+    if owner_end == 0 || owner_end >= url.len() || url[owner_end] != 47 {
+        return 0
+    }
+    let repo_start = owner_end + 1
+    let repo_end = scan_gh_segment(url, repo_start)
+    if repo_end == repo_start || repo_end != url.len() {
+        return 0
+    }
+    1
+}
+
+@export("blaunch_valid_action_keyword")
+pub fn valid_action_keyword(kw: [u16]) -> i32 {
+    if kw.is_empty() || kw.len() > 16 { return 0 }
+    for i in 0..kw.len() {
+        let c = kw[i]
+        if c < 33 || c > 126 { return 0 }
+    }
+    1
+}
+
+@export("blaunch_calc_usage_boost")
+pub fn calc_usage_boost(launches: i32, age_hours: i32) -> i32 {
+    if launches <= 0 { return 0 }
+    let freq = std.num.min(launches, 50) * 120
+    let recency: i32 = if age_hours <= 1 {
+        1500
+    } else if age_hours <= 24 {
+        1000
+    } else if age_hours <= 168 {
+        500
+    } else if age_hours <= 720 {
+        200
+    } else {
+        0
+    }
+    std.num.min(freq + recency, 7500)
+}

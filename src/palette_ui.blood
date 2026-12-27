@@ -1,0 +1,1191 @@
+namespace blaunch.palette_ui
+
+// Flow-inspired, distinctively BLaunch floating command palette built in Blood pkg/ui.
+// Design guarantees:
+//   - ZERO "Launcher" word/pill crammed inside the search input box.
+//   - ZERO meaningless naked 1 2 3 numbers on every row.
+//   - Calm obsidian zinc palette with refined crimson accent used sparingly.
+//   - Fuzzy-match highlighted rows, mono transforms, F1 preview pane, searchable Ctrl+K/Ctrl+O
+//     vertical action panel with two-step delete confirmation & 3P plugin context actions.
+
+pub struct PaletteRow {
+    pub title: str
+    pub subtitle: str
+    pub badge: str
+    pub initial: str
+    pub autocomplete: str
+    pub expansion: str
+    pub kind: i32
+    pub flags: i32
+    pub swatch_rgb: u32
+    pub match_start: i32
+    pub match_len: i32
+    pub icon_id: ui.ImageId = ui.ImageId.none()
+}
+
+pub struct PluginContextEntry {
+    pub title: str
+    pub subtitle: str
+}
+
+pub enum PaletteReq {
+    None
+    Query { q: str, snippets_mode: bool }
+    Execute { idx: i32, as_admin: bool }
+    Copy { idx: i32, target_only: bool }
+    OpenLocation { idx: i32 }
+    Delete { idx: i32 }
+    LoadContext { pub idx: i32 }
+    ExecContext { pub idx: i32, pub cidx: i32 }
+    BeginDrag
+}
+
+pub struct PaletteState {
+    pub query: str = ""
+    pub snippets_mode: bool = false
+    pub selected: i32 = 0
+    pub rows: Vec<PaletteRow> = []
+    pub is_recent_section: bool = false
+    pub plugins_loading: bool = false
+    pub actions_open: bool = false
+    pub context_actions: Vec<PluginContextEntry> = []
+    pub action_filter: str = ""
+    pub preview_open: bool = false
+    pub confirm_delete: bool = false
+    pub toast_text: str = ""
+    pub toast_is_error: bool = false
+    pub toast_ticks: i32 = 0
+    pub max_results: i32 = 7
+    pub show_icons: bool = true
+    pub show_subtitles: bool = true
+    pub show_badges: bool = false
+    pub show_hints: bool = true
+    pub show_result_numbers: bool = false
+    pub single_click_launch: bool = true
+    pub esc_clears_first: bool = true
+    pub wrap_selection: bool = true
+    pub compact_empty_query: bool = false
+    pub theme_idx: u64 = 0u64
+    pub show_clock: bool = true
+    pub clock_text: str = ""
+    pub game_mode: bool = false
+    pub pending_req: PaletteReq = .None
+    pub req_hide: bool = false
+    pub req_open_settings: bool = false
+    pub req_open_manager: bool = false
+}
+
+@derive(Eq)
+pub enum PaletteMsg {
+    QueryChanged { pub q: str }
+    ClearQuery
+    MoveUp
+    MoveDown
+    PageUp
+    PageDown
+    Home
+    End
+    SelectRow { idx: i32 }
+    ClickRow { idx: i32 }
+    Activate
+    ActivateAdmin
+    Autocomplete
+    Escape
+    ToggleMode
+    ToggleActions
+    TogglePreview
+    ActionFilterChanged { pub q: str }
+    ExecContext { pub cidx: i32 }
+    RequestDelete
+    CancelDelete
+    ActionCopy
+    ActionCopyTarget
+    ActionOpenLoc
+    ActionDelete
+    OpenSettings
+    OpenManager
+    DismissToast
+    BeginDrag
+}
+
+pub fn PaletteState.new() -> PaletteState {
+    PaletteState {}
+}
+
+pub fn PaletteState.with_demo_rows() -> PaletteState {
+    let s = PaletteState { clock_text: "05:52 AM" }
+    s.rows.push(PaletteRow {
+        title: "Windows Terminal"
+        subtitle: "Command-line & PowerShell"
+        badge: "App"
+        initial: "T"
+        autocomplete: ""
+        expansion: ""
+        kind: blaunch.os.HIT_KIND_APP
+        flags: blaunch.os.HIT_FLAG_CAN_ADMIN
+        swatch_rgb: 0u32
+        match_start: 8
+        match_len: 4
+    })
+    s.rows.push(PaletteRow {
+        title: "Visual Studio Code"
+        subtitle: "Code editor"
+        badge: "App"
+        initial: "V"
+        autocomplete: ""
+        expansion: ""
+        kind: blaunch.os.HIT_KIND_APP
+        flags: blaunch.os.HIT_FLAG_CAN_ADMIN
+        swatch_rgb: 0u32
+        match_start: -1
+        match_len: 0
+    })
+    s.rows.push(PaletteRow {
+        title: "GitHub"
+        subtitle: "https://github.com"
+        badge: "Command"
+        initial: "G"
+        autocomplete: ""
+        expansion: ""
+        kind: blaunch.os.HIT_KIND_COMMAND
+        flags: blaunch.os.HIT_FLAG_CAN_EDIT
+        swatch_rgb: 0u32
+        match_start: -1
+        match_len: 0
+    })
+    s.rows.push(PaletteRow {
+        title: "7-Zip File Manager"
+        subtitle: "Archive utility"
+        badge: "App"
+        initial: "7"
+        autocomplete: ""
+        expansion: ""
+        kind: blaunch.os.HIT_KIND_APP
+        flags: blaunch.os.HIT_FLAG_CAN_ADMIN
+        swatch_rgb: 0u32
+        match_start: -1
+        match_len: 0
+    })
+    s.rows.push(PaletteRow {
+        title: "Adobe Acrobat"
+        subtitle: "PDF viewer & editor"
+        badge: "App"
+        initial: "A"
+        autocomplete: ""
+        expansion: ""
+        kind: blaunch.os.HIT_KIND_APP
+        flags: blaunch.os.HIT_FLAG_CAN_ADMIN
+        swatch_rgb: 0u32
+        match_start: -1
+        match_len: 0
+    })
+    s
+}
+
+pub fn PaletteState.set_toast(mut s: PaletteState, text: str, is_error: bool) {
+    s.toast_text = text.clone()
+    s.toast_is_error = is_error
+    s.toast_ticks = 75
+}
+
+pub fn PaletteState.tick_toast(mut s: PaletteState) -> bool {
+    if s.toast_ticks > 0 {
+        s.toast_ticks = s.toast_ticks - 1
+        if s.toast_ticks == 0 {
+            s.toast_text = ""
+            return true
+        }
+    }
+    false
+}
+
+priv fn reset_action_state(mut s: PaletteState) {
+    s.actions_open = false
+    s.confirm_delete = false
+    s.action_filter = ""
+    s.context_actions.clear()
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn contains_ci(haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    let hn = hb.len()
+    let nn = nb.len()
+    if nn > hn { return false }
+    let i: u64 = 0u64
+    let limit = hn - nn
+    while i <= limit {
+        let j: u64 = 0u64
+        let matched = true
+        while j < nn {
+            if ascii_lower(hb[i + j]) != ascii_lower(nb[j]) {
+                matched = false
+                break
+            }
+            j = j + 1u64
+        }
+        if matched { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn action_matches(filter: str, title: str, subtitle: str) -> bool {
+    contains_ci(title, filter) || contains_ci(subtitle, filter)
+}
+
+priv fn looks_like_mono(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = bs[i]
+        // '/' (47) or '\' (92) covers paths and URLs
+        if c == 47u8 || c == 92u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn preview_panel_height(s: PaletteState) -> f32 {
+    if s.rows.is_empty() || s.selected < 0 || s.selected >= s.rows.len().to_i32() {
+        return 0.0
+    }
+    if s.snippets_mode {
+        return 92.0
+    }
+    if s.preview_open {
+        let sr = s.rows[s.selected.to_u64()]
+        if sr.kind == blaunch.os.HIT_KIND_SNIPPET || !sr.expansion.is_empty() {
+            return 92.0
+        }
+        if !sr.autocomplete.is_empty() {
+            return 100.0
+        }
+        return 82.0
+    }
+    0.0
+}
+
+priv fn action_list_height(s: PaletteState) -> f32 {
+    let has_row = !s.rows.is_empty() && s.selected >= 0 && s.selected < s.rows.len().to_i32()
+    let core_n: i32 = if has_row { 8 } else { 1 }
+    let ctx_n = s.context_actions.len().to_i32()
+    let total = core_n + ctx_n
+    let extra_del: f32 = if s.confirm_delete { 8.0 } else { 0.0 }
+    std.num.min(168.0, total.to_f32() * 28.0 + 10.0 + extra_del)
+}
+
+priv fn actions_drawer_height(s: PaletteState) -> f32 {
+    if !s.actions_open { return 0.0 }
+    // Header + filter input (~42pt) + scrollable vertical list + hairline
+    43.0 + action_list_height(s)
+}
+
+pub fn PaletteState.desired_height(s: PaletteState) -> f32 {
+    let base: f32 = 54.0 + 1.0
+    let foot: f32 = if s.show_hints { 38.0 } else { 0.0 }
+    let toast_h: f32 = if !s.toast_text.is_empty() { 34.0 } else { 0.0 }
+    let act_h: f32 = actions_drawer_height(s)
+    if s.rows.is_empty() {
+        if s.query.is_empty() && s.compact_empty_query && !s.actions_open {
+            return base + foot + toast_h + 2.0
+        }
+        return std.num.clamp((base + 84.0 + act_h + foot + toast_h).to_i32(), 96, 660).to_f32()
+    }
+    let row_h: f32 = if s.show_subtitles { 50.0 } else { 38.0 }
+    let vis = std.num.min(s.rows.len().to_i32(), std.num.clamp(s.max_results, 5, 12))
+    let header_h: f32 = 24.0
+    let hero_extra: f32 = if (s.rows[0].flags & blaunch.os.HIT_FLAG_CALC_HERO) != 0 { 26.0 } else { 0.0 }
+    let prev_h: f32 = preview_panel_height(s)
+    std.num.clamp((base + header_h + vis.to_f32() * row_h + hero_extra + prev_h + act_h + foot + toast_h + 16.0).to_i32(), 96, 660).to_f32()
+}
+
+pub fn update_palette(mut s: PaletteState, move msg: PaletteMsg) {
+    let n = s.rows.len().to_i32()
+    match move msg {
+        PaletteMsg.QueryChanged { q } => {
+            s.query = q
+            s.selected = 0
+            reset_action_state(mut s)
+            s.pending_req = PaletteReq.Query { q: s.query.clone(), snippets_mode: s.snippets_mode }
+        }
+        PaletteMsg.ClearQuery => {
+            s.query = ""
+            s.selected = 0
+            reset_action_state(mut s)
+            s.pending_req = PaletteReq.Query { q: "", snippets_mode: s.snippets_mode }
+        }
+        PaletteMsg.MoveUp => {
+            if n > 0 {
+                let prev = s.selected
+                if s.selected > 0 { s.selected = s.selected - 1 }
+                else if s.wrap_selection { s.selected = n - 1 }
+                if s.selected != prev {
+                    s.confirm_delete = false
+                    s.context_actions.clear()
+                }
+            }
+        }
+        PaletteMsg.MoveDown => {
+            if n > 0 {
+                let prev = s.selected
+                if s.selected + 1 < n { s.selected = s.selected + 1 }
+                else if s.wrap_selection { s.selected = 0 }
+                if s.selected != prev {
+                    s.confirm_delete = false
+                    s.context_actions.clear()
+                }
+            }
+        }
+        PaletteMsg.PageUp => {
+            if n > 0 {
+                let prev = s.selected
+                s.selected = std.num.max(0, s.selected - 5)
+                if s.selected != prev {
+                    s.confirm_delete = false
+                    s.context_actions.clear()
+                }
+            }
+        }
+        PaletteMsg.PageDown => {
+            if n > 0 {
+                let prev = s.selected
+                s.selected = std.num.min(n - 1, s.selected + 5)
+                if s.selected != prev {
+                    s.confirm_delete = false
+                    s.context_actions.clear()
+                }
+            }
+        }
+        PaletteMsg.Home => {
+            if s.selected != 0 {
+                s.selected = 0
+                s.confirm_delete = false
+                s.context_actions.clear()
+            }
+        }
+        PaletteMsg.End => {
+            if n > 0 {
+                let target = n - 1
+                if s.selected != target {
+                    s.selected = target
+                    s.confirm_delete = false
+                    s.context_actions.clear()
+                }
+            }
+        }
+        PaletteMsg.SelectRow { idx } => {
+            if idx >= 0 && idx < n {
+                if s.selected != idx {
+                    s.selected = idx
+                    s.confirm_delete = false
+                    s.context_actions.clear()
+                }
+            }
+        }
+        PaletteMsg.ClickRow { idx } => {
+            if idx >= 0 && idx < n {
+                if s.selected != idx {
+                    s.context_actions.clear()
+                }
+                s.selected = idx
+                s.confirm_delete = false
+                if s.single_click_launch {
+                    s.pending_req = PaletteReq.Execute { idx: idx, as_admin: false }
+                }
+            }
+        }
+        PaletteMsg.Activate => {
+            s.confirm_delete = false
+            reset_action_state(mut s)
+            if n > 0 && s.selected >= 0 && s.selected < n {
+                s.pending_req = PaletteReq.Execute { idx: s.selected, as_admin: false }
+            }
+        }
+        PaletteMsg.ActivateAdmin => {
+            s.confirm_delete = false
+            reset_action_state(mut s)
+            if n > 0 && s.selected >= 0 && s.selected < n {
+                s.pending_req = PaletteReq.Execute { idx: s.selected, as_admin: true }
+            }
+        }
+        PaletteMsg.Autocomplete => {
+            if n > 0 && s.selected >= 0 && s.selected < n {
+                let r = s.rows[s.selected.to_u64()]
+                if (r.flags & blaunch.os.HIT_FLAG_NOOP) == 0 && !r.autocomplete.is_empty() {
+                    s.query = r.autocomplete.clone()
+                    s.selected = 0
+                    reset_action_state(mut s)
+                    s.pending_req = PaletteReq.Query { q: s.query.clone(), snippets_mode: s.snippets_mode }
+                }
+            }
+        }
+        PaletteMsg.Escape => {
+            if s.confirm_delete {
+                s.confirm_delete = false
+            } else if s.actions_open {
+                reset_action_state(mut s)
+            } else if s.preview_open {
+                s.preview_open = false
+            } else if s.esc_clears_first && !s.query.is_empty() {
+                s.query = ""
+                s.selected = 0
+                s.context_actions.clear()
+                s.pending_req = PaletteReq.Query { q: "", snippets_mode: s.snippets_mode }
+            } else {
+                s.req_hide = true
+            }
+        }
+        PaletteMsg.ToggleMode => {
+            s.snippets_mode = !s.snippets_mode
+            s.query = ""
+            s.selected = 0
+            reset_action_state(mut s)
+            s.pending_req = PaletteReq.Query { q: "", snippets_mode: s.snippets_mode }
+        }
+        PaletteMsg.ToggleActions => {
+            let will_open = !s.actions_open
+            s.actions_open = will_open
+            s.confirm_delete = false
+            s.action_filter = ""
+            s.context_actions.clear()
+            if will_open && n > 0 && s.selected >= 0 && s.selected < n {
+                if s.rows[s.selected.to_u64()].kind == blaunch.os.HIT_KIND_PLUGIN {
+                    s.pending_req = PaletteReq.LoadContext { idx: s.selected }
+                }
+            }
+        }
+        PaletteMsg.TogglePreview => {
+            s.preview_open = !s.preview_open
+        }
+        PaletteMsg.ActionFilterChanged { q } => {
+            s.action_filter = q
+        }
+        PaletteMsg.ExecContext { cidx } => {
+            reset_action_state(mut s)
+            if n > 0 && s.selected >= 0 && s.selected < n && cidx >= 0 {
+                s.pending_req = PaletteReq.ExecContext { idx: s.selected, cidx: cidx }
+            }
+        }
+        PaletteMsg.RequestDelete => {
+            if n > 0 && s.selected >= 0 && s.selected < n &&
+               (s.rows[s.selected.to_u64()].flags & blaunch.os.HIT_FLAG_CAN_EDIT) != 0 {
+                s.confirm_delete = true
+            }
+        }
+        PaletteMsg.CancelDelete => {
+            s.confirm_delete = false
+        }
+        PaletteMsg.ActionCopy => {
+            reset_action_state(mut s)
+            if n > 0 && s.selected >= 0 && s.selected < n {
+                s.pending_req = PaletteReq.Copy { idx: s.selected, target_only: false }
+            }
+        }
+        PaletteMsg.ActionCopyTarget => {
+            reset_action_state(mut s)
+            if n > 0 && s.selected >= 0 && s.selected < n {
+                s.pending_req = PaletteReq.Copy { idx: s.selected, target_only: true }
+            }
+        }
+        PaletteMsg.ActionOpenLoc => {
+            reset_action_state(mut s)
+            if n > 0 && s.selected >= 0 && s.selected < n {
+                s.pending_req = PaletteReq.OpenLocation { idx: s.selected }
+            }
+        }
+        PaletteMsg.ActionDelete => {
+            reset_action_state(mut s)
+            if n > 0 && s.selected >= 0 && s.selected < n {
+                s.pending_req = PaletteReq.Delete { idx: s.selected }
+            }
+        }
+        PaletteMsg.OpenSettings => {
+            reset_action_state(mut s)
+            s.req_open_settings = true
+        }
+        PaletteMsg.OpenManager => {
+            reset_action_state(mut s)
+            s.req_open_manager = true
+        }
+        PaletteMsg.DismissToast => {
+            s.toast_text = ""
+            s.toast_ticks = 0
+        }
+        PaletteMsg.BeginDrag => {
+            s.pending_req = PaletteReq.BeginDrag
+        }
+    }
+}
+
+priv fn draw_calc_hero(row: PaletteRow, selected: bool, t: blaunch.ui_theme.PaletteTokens, mut v: ui.View<PaletteMsg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(if selected { t.selected } else { t.surface })
+        border: .Some(if selected { t.selected_border } else { t.border })
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.xy(16.0, 12.0)
+    })
+    v.row("calc_hero", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, style: card_st }) { mut v =>
+        v.col("ch_l", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+            let expr_st = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+            v.text("ch_expr", row.subtitle, expr_st)
+            let ans_st = v.style(ui.Style { font: blaunch.ui_theme.font_calc_hero(), color: .Some(t.text) })
+            v.text("ch_ans", row.title, ans_st)
+        }
+        blaunch.ui_theme.keycap_hint(mut v, "ch_copy", "Enter", "Copy", t)
+    }
+    v.on_click(PaletteMsg.ClickRow { idx: 0 })
+}
+
+priv fn draw_result_row(
+    idx: i32,
+    row: PaletteRow,
+    selected: bool,
+    show_icons: bool,
+    show_subtitles: bool,
+    show_badges: bool,
+    show_numbers: bool,
+    t: blaunch.ui_theme.PaletteTokens,
+    mut v: ui.View<PaletteMsg>,
+) {
+    let row_st = v.style(ui.Style {
+        bg: if selected { .Some(t.selected) } else { .None }
+        hover_bg: .Some(if selected { t.selected } else { t.hover })
+        pressed_bg: .Some(t.selected)
+        border: if selected { .Some(t.selected_border) } else { .None }
+        border_w: if selected { 1.0 } else { 0.0 }
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, if show_subtitles { 7.0 } else { 6.0 })
+    })
+    let row_h: f32 = if show_subtitles { 48.0 } else { 36.0 }
+    let is_mono = (row.flags & blaunch.os.HIT_FLAG_MONO) != 0
+    v.row_ix(idx.to_u64(), ui.Box { w: .Fill, h: .Fixed { pt: row_h }, align: .Center, justify: .SpaceBetween, gap: 10.0, style: row_st }) { mut v =>
+        v.row("rl", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            if selected {
+                let bar = v.style(ui.Style { bg: .Some(t.accent), radius: 2.0 })
+                v.rect("acc", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 20.0 }, style: bar })
+            }
+            if show_icons {
+                if row.kind == blaunch.os.HIT_KIND_APP {
+                    blaunch.ui_theme.app_icon_tile(mut v, "ic", row.icon_id, t)
+                } else {
+                    let has_sw = (row.flags & blaunch.os.HIT_FLAG_HAS_SWATCH) != 0
+                    blaunch.ui_theme.icon_tile(mut v, "ic", row.initial, row.kind, has_sw, row.swatch_rgb, t)
+                }
+            }
+            v.col("txt", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                if is_mono {
+                    let mono_st = v.style(ui.Style {
+                        font: blaunch.ui_theme.font_mono()
+                        color: .Some(t.text)
+                    })
+                    v.text("t", row.title, mono_st)
+                } else {
+                    blaunch.ui_theme.highlighted_text(mut v, "t", row.title, row.match_start, row.match_len, t)
+                }
+                if show_subtitles && !row.subtitle.is_empty() {
+                    let sub_st = v.style(ui.Style {
+                        font: if is_mono { blaunch.ui_theme.font_mono_sm() } else { blaunch.ui_theme.font_sub() }
+                        color: .Some(t.text_secondary)
+                    })
+                    v.text("s", row.subtitle, sub_st)
+                }
+            }
+        }
+        v.row("rr", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            if show_badges && row.kind != blaunch.os.HIT_KIND_APP && !row.badge.is_empty() {
+                let b_st = v.style(ui.Style {
+                    bg: .Some(t.surface_elevated)
+                    border: .Some(t.border)
+                    border_w: 1.0
+                    radius: 4.0
+                    pad: ui.Insets.xy(6.0, 2.0)
+                    font: blaunch.ui_theme.font_keycap()
+                    color: .Some(t.text_muted)
+                })
+                v.row("bdg", ui.Box { w: .Hug, style: b_st }) { mut v =>
+                    v.text("bt", row.badge, b_st)
+                }
+            }
+            if show_numbers && idx >= 0 && idx < 9 {
+                blaunch.ui_theme.keycap(mut v, "altk", "Alt+${idx + 1}", t)
+            }
+        }
+    }
+    v.on_click(PaletteMsg.ClickRow { idx: idx })
+}
+
+priv fn draw_token_pill(mut v: ui.View<PaletteMsg>, key: str, tok: str, t: blaunch.ui_theme.PaletteTokens) {
+    let st = v.style(ui.Style {
+        bg: .Some(t.surface_elevated)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 4.0
+        pad: ui.Insets.xy(5.0, 2.0)
+        font: blaunch.ui_theme.font_mono_sm()
+        color: .Some(t.text_muted)
+    })
+    v.row(key, ui.Box { w: .Hug, align: .Center, style: st }) { mut v =>
+        v.text("t", tok, st)
+    }
+}
+
+priv fn draw_preview_pane(
+    row: PaletteRow,
+    snippets_mode: bool,
+    panel_h: f32,
+    t: blaunch.ui_theme.PaletteTokens,
+    mut v: ui.View<PaletteMsg>,
+) {
+    let is_snippet = snippets_mode || row.kind == blaunch.os.HIT_KIND_SNIPPET || !row.expansion.is_empty()
+    let prev_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        pad: ui.Insets.xy(14.0, 10.0)
+    })
+    blaunch.ui_theme.hairline(mut v, "prev_div", t)
+    v.col("prev_pane", ui.Box { w: .Fill, h: .Fixed { pt: panel_h }, gap: 6.0, style: prev_st }) { mut v =>
+        if is_snippet {
+            v.row("sp_h", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                blaunch.ui_theme.section_label(mut v, "sp_lbl", "SNIPPET PREVIEW", t)
+                v.row("sp_toks", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                    draw_token_pill(mut v, "tk_date", "{date}", t)
+                    draw_token_pill(mut v, "tk_time", "{time}", t)
+                    draw_token_pill(mut v, "tk_clip", "{clipboard}", t)
+                    draw_token_pill(mut v, "tk_cur", "{cursor}", t)
+                }
+            }
+            let code_card = v.style(ui.Style {
+                bg: .Some(t.surface_elevated)
+                border: .Some(t.border_subtle)
+                border_w: 1.0
+                radius: 6.0
+                pad: ui.Insets.xy(10.0, 7.0)
+            })
+            v.row("sp_card", ui.Box { w: .Fill, h: .Fill, align: .Center, style: code_card }) { mut v =>
+                let body_st = v.style(ui.Style { font: blaunch.ui_theme.font_mono(), color: .Some(t.text_secondary) })
+                v.text("sp_body", if row.expansion.is_empty() { row.subtitle } else { row.expansion }, body_st)
+            }
+        } else {
+            let is_mono = (row.flags & blaunch.os.HIT_FLAG_MONO) != 0 || looks_like_mono(row.subtitle)
+            v.row("pv_h", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                blaunch.ui_theme.section_label(mut v, "pv_lbl", "PREVIEW", t)
+                v.row("pv_hr", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    if !row.badge.is_empty() {
+                        let b_st = v.style(ui.Style {
+                            bg: .Some(t.surface_elevated)
+                            border: .Some(t.border)
+                            border_w: 1.0
+                            radius: 4.0
+                            pad: ui.Insets.xy(6.0, 2.0)
+                            font: blaunch.ui_theme.font_keycap()
+                            color: .Some(t.text_secondary)
+                        })
+                        v.row("pv_bdg", ui.Box { w: .Hug, style: b_st }) { mut v =>
+                            v.text("bt", row.badge, b_st)
+                        }
+                    }
+                    blaunch.ui_theme.keycap(mut v, "pv_f1", "F1", t)
+                }
+            }
+            let title_st = v.style(ui.Style {
+                font: if (row.flags & blaunch.os.HIT_FLAG_MONO) != 0 { blaunch.ui_theme.font_mono() } else { blaunch.ui_theme.font_row_title() }
+                color: .Some(t.text)
+            })
+            v.text("pv_title", row.title, title_st)
+            if !row.subtitle.is_empty() {
+                let sub_st = v.style(ui.Style {
+                    font: if is_mono { blaunch.ui_theme.font_mono_sm() } else { blaunch.ui_theme.font_sub() }
+                    color: .Some(t.text_secondary)
+                })
+                v.text("pv_sub", row.subtitle, sub_st)
+            }
+            if !row.autocomplete.is_empty() {
+                v.row("pv_auto", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                    blaunch.ui_theme.keycap_hint(mut v, "pv_tab", "Tab", "Autocomplete", t)
+                    draw_token_pill(mut v, "pv_kw", row.autocomplete, t)
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+struct ActionItemSpec {
+    title: view str
+    subtitle: view str = ""
+    shortcut: view str = ""
+    is_plugin: bool = false
+}
+
+priv fn draw_action_item(
+    key: str,
+    spec: ActionItemSpec,
+    t: blaunch.ui_theme.PaletteTokens,
+    mut v: ui.View<PaletteMsg>,
+    move msg: PaletteMsg,
+) {
+    let st = v.style(ui.Style {
+        hover_bg: .Some(t.hover)
+        pressed_bg: .Some(t.selected)
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 5.0)
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0, style: st }) { mut v =>
+        v.row("al", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            let t_st = v.style(ui.Style {
+                font: blaunch.ui_theme.font_sub()
+                color: .Some(if spec.is_plugin { t.accent_text } else { t.text })
+            })
+            v.text("at", spec.title, t_st)
+            if !spec.subtitle.is_empty() {
+                let s_st = v.style(ui.Style {
+                    font: blaunch.ui_theme.font_keycap()
+                    color: .Some(t.text_muted)
+                })
+                v.text("as", spec.subtitle, s_st)
+            }
+        }
+        v.row("ar", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            if spec.is_plugin {
+                let p_st = v.style(ui.Style {
+                    bg: .Some(t.accent_soft)
+                    border: .Some(t.border_subtle)
+                    border_w: 1.0
+                    radius: 4.0
+                    pad: ui.Insets.xy(5.0, 1.0)
+                    font: blaunch.ui_theme.font_keycap()
+                    color: .Some(t.accent_text)
+                })
+                v.row("ap", ui.Box { w: .Hug, style: p_st }) { mut v =>
+                    v.text("pt", "Plugin", p_st)
+                }
+            }
+            if !spec.shortcut.is_empty() {
+                blaunch.ui_theme.keycap(mut v, "ak", spec.shortcut, t)
+            }
+        }
+    }
+    v.on_click(move msg)
+}
+
+priv fn draw_actions_drawer(s: PaletteState, t: blaunch.ui_theme.PaletteTokens, mut v: ui.View<PaletteMsg>) {
+    let has_row = !s.rows.is_empty() && s.selected >= 0 && s.selected < s.rows.len().to_i32()
+    let can_admin = has_row && (s.rows[s.selected.to_u64()].flags & blaunch.os.HIT_FLAG_CAN_ADMIN) != 0
+    let can_edit = has_row && (s.rows[s.selected.to_u64()].flags & blaunch.os.HIT_FLAG_CAN_EDIT) != 0
+    let f = s.action_filter
+    let list_h = action_list_height(s)
+
+    blaunch.ui_theme.hairline(mut v, "act_div", t)
+    let drawer_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+    })
+    v.col("act_drawer", ui.Box { w: .Fill, h: .Fixed { pt: actions_drawer_height(s) }, style: drawer_st }) { mut v =>
+        // Compact header with inline action filter field
+        let hdr_st = v.style(ui.Style {
+            bg: .Some(t.surface)
+            pad: ui.Insets.xy(12.0, 8.0)
+        })
+        v.row("act_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 42.0 }, align: .Center, justify: .SpaceBetween, gap: 10.0, style: hdr_st }) { mut v =>
+            blaunch.ui_theme.section_label(mut v, "act_lbl", "ACTIONS", t)
+            let flt_st = v.style(ui.Style {
+                bg: .Some(t.surface_elevated)
+                color: .Some(if f.is_empty() { t.text_muted } else { t.text })
+                font: blaunch.ui_theme.font_sub()
+                border: .Some(t.border)
+                border_w: 1.0
+                radius: 6.0
+                pad: ui.Insets.xy(8.0, 3.0)
+            })
+            let spec = ui.FieldSpec {
+                w: .Fill
+                h: .Fixed { pt: 26.0 }
+                font: .Some(blaunch.ui_theme.font_sub())
+                style: flt_st
+            }
+            v.field("act_filter", "Filter actions...", s.action_filter, spec) { move val =>
+                PaletteMsg.ActionFilterChanged { q: val }
+            }
+            v.on_key(.Escape, ui.Mods {}, PaletteMsg.Escape)
+            v.on_key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, PaletteMsg.ToggleActions)
+            v.on_key(.Char { ch: 111u32 }, ui.Mods { cmd: true }, PaletteMsg.ToggleActions)
+            v.on_key(.Char { ch: 44u32 }, ui.Mods { cmd: true }, PaletteMsg.OpenSettings)
+            v.on_key(.F { n: 1u8 }, ui.Mods {}, PaletteMsg.TogglePreview)
+        }
+        blaunch.ui_theme.hairline(mut v, "act_hdiv", t)
+
+        // Sleek vertical scrollable action list
+        v.scroll("act_scroll", ui.Box { w: .Fill, h: .Fixed { pt: list_h }, pad: ui.Insets.xy(8.0, 4.0), gap: 2.0 }) { mut v =>
+            let shown: i32 = 0
+
+            if has_row {
+                if action_matches(f, "Open", "Launch selected result") {
+                    draw_action_item("a_open", ActionItemSpec { title: "Open", shortcut: "Enter" }, t, mut v, PaletteMsg.Activate)
+                    shown = shown + 1
+                }
+                if can_admin && action_matches(f, "Run as Admin", "Elevate administrator") {
+                    draw_action_item("a_admin", ActionItemSpec { title: "Run as Admin", shortcut: "Alt+Enter" }, t, mut v, PaletteMsg.ActivateAdmin)
+                    shown = shown + 1
+                }
+                if action_matches(f, "Copy", "Clipboard value") {
+                    draw_action_item("a_copy", ActionItemSpec { title: "Copy" }, t, mut v, PaletteMsg.ActionCopy)
+                    shown = shown + 1
+                }
+                if action_matches(f, "Copy Target", "Path URL") {
+                    draw_action_item("a_copy_t", ActionItemSpec { title: "Copy Target", shortcut: "Ctrl+Shift+C" }, t, mut v, PaletteMsg.ActionCopyTarget)
+                    shown = shown + 1
+                }
+                if action_matches(f, "Reveal File", "Open location folder explorer") {
+                    draw_action_item("a_loc", ActionItemSpec { title: "Reveal File" }, t, mut v, PaletteMsg.ActionOpenLoc)
+                    shown = shown + 1
+                }
+                let prev_lbl = if s.preview_open { "Hide Preview" } else { "Toggle Preview" }
+                if action_matches(f, prev_lbl, "Toggle preview details") {
+                    draw_action_item("a_prev", ActionItemSpec { title: prev_lbl, shortcut: "F1" }, t, mut v, PaletteMsg.TogglePreview)
+                    shown = shown + 1
+                }
+            }
+
+            // 3P plugin context actions
+            let ci: u64 = 0u64
+            while ci < s.context_actions.len() {
+                let ce = s.context_actions[ci]
+                if action_matches(f, ce.title, ce.subtitle) {
+                    draw_action_item("a_ctx_${ci}", ActionItemSpec { title: ce.title, subtitle: ce.subtitle, is_plugin: true }, t, mut v, PaletteMsg.ExecContext { cidx: ci.to_i32() })
+                    shown = shown + 1
+                }
+                ci = ci + 1u64
+            }
+
+            // Two-step inline Delete confirmation
+            if can_edit && (s.confirm_delete || action_matches(f, "Delete", "Remove item")) {
+                if s.confirm_delete {
+                    let cf_st = v.style(ui.Style {
+                        bg: .Some(t.warn_soft)
+                        border: .Some(t.warn.with_alpha(0.35))
+                        border_w: 1.0
+                        radius: 6.0
+                        pad: ui.Insets.xy(8.0, 4.0)
+                    })
+                    v.row("a_del_cf", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0, style: cf_st }) { mut v =>
+                        let msg_st = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.warn) })
+                        v.text("cf_msg", "Permanently remove this item?", msg_st)
+                        v.row("cf_btns", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            blaunch.ui_theme.danger_button(mut v, "a_del_yes", "Confirm Delete?", t, PaletteMsg.ActionDelete)
+                            blaunch.ui_theme.warn_button(mut v, "a_del_no", "Cancel", t, PaletteMsg.CancelDelete)
+                        }
+                    }
+                } else {
+                    v.row("a_del_row", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+                        blaunch.ui_theme.danger_button(mut v, "a_del", "Delete", t, PaletteMsg.RequestDelete)
+                    }
+                }
+                shown = shown + 1
+            }
+
+            if action_matches(f, "Settings...", "Preferences theme") {
+                draw_action_item("a_set", ActionItemSpec { title: "Settings..." }, t, mut v, PaletteMsg.OpenSettings)
+                shown = shown + 1
+            }
+
+            if shown == 0 {
+                v.row("a_empty", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+                    let em_st = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+                    v.text("a_em_t", "No matching actions", em_st)
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_palette(s: PaletteState, mut v: ui.View<PaletteMsg>) {
+    let t = blaunch.ui_theme.tokens_for(s.theme_idx)
+    let root_st = v.style(ui.Style {
+        bg: .Some(t.canvas)
+        color: .Some(t.text)
+    })
+
+    // Global palette shortcuts (Windows maps Ctrl -> cmd)
+    v.key(.Escape, ui.Mods {}, PaletteMsg.Escape)
+    v.key(.Enter, ui.Mods {}, PaletteMsg.Activate)
+    v.key(.Enter, ui.Mods { opt: true }, PaletteMsg.ActivateAdmin)
+    v.key(.Enter, ui.Mods { cmd: true, shift: true }, PaletteMsg.ActivateAdmin)
+    v.key(.Up, ui.Mods {}, PaletteMsg.MoveUp)
+    v.key(.Down, ui.Mods {}, PaletteMsg.MoveDown)
+    v.key(.PageUp, ui.Mods {}, PaletteMsg.PageUp)
+    v.key(.PageDown, ui.Mods {}, PaletteMsg.PageDown)
+    v.key(.Home, ui.Mods {}, PaletteMsg.Home)
+    v.key(.End, ui.Mods {}, PaletteMsg.End)
+    v.key(.Tab, ui.Mods {}, PaletteMsg.Autocomplete)
+    v.key(.Space, ui.Mods { cmd: true, shift: true }, PaletteMsg.ToggleMode)
+    v.key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, PaletteMsg.ToggleActions)
+    v.key(.Char { ch: 111u32 }, ui.Mods { cmd: true }, PaletteMsg.ToggleActions)
+    v.key(.Char { ch: 44u32 }, ui.Mods { cmd: true }, PaletteMsg.OpenSettings)
+    v.key(.F { n: 1u8 }, ui.Mods {}, PaletteMsg.TogglePreview)
+    v.key(.Char { ch: 99u32 }, ui.Mods { cmd: true, shift: true }, PaletteMsg.ActionCopyTarget)
+
+    v.col("pal_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        // --- 1. Clean search-first bar with crisp vector chrome ---
+        let bar_st = v.style(ui.Style {
+            bg: .Some(t.canvas)
+            pad: ui.Insets.xy(16.0, 9.0)
+        })
+        v.row("search_bar", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, align: .Center, gap: 10.0, style: bar_st }) { mut v =>
+            let grip_st = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+            v.row("drag_grip", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.text("grip_dots", "⠿", grip_st)
+            }
+            v.on_drag({ ev => if ev.kind is .Start { .Some(PaletteMsg.BeginDrag) } else { .None } })
+            if s.snippets_mode {
+                let semi_st = v.style(ui.Style {
+                    font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD)
+                    color: .Some(t.accent_text)
+                })
+                v.row("s_ic_wrap", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center }) { mut v =>
+                    v.text("s_semi", ";", semi_st)
+                }
+            } else {
+                v.row("s_ic_wrap", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center }) { mut v =>
+                    blaunch.ui_theme.icon_search(mut v, "s_icon", 17.0, t.text_muted)
+                }
+            }
+
+            let q_st = v.style(ui.Style {
+                bg: .Some(t.canvas)
+                color: .Some(if s.query.is_empty() { t.text_muted } else { t.text })
+                font: blaunch.ui_theme.font_query()
+                pad: ui.Insets.xy(0.0, 4.0)
+            })
+            let spec = ui.FieldSpec {
+                w: .Fill
+                h: .Fixed { pt: 36.0 }
+                font: .Some(blaunch.ui_theme.font_query())
+                style: q_st
+            }
+            v.field("pal_q", if s.snippets_mode { "Search snippets..." } else { "Search apps and commands..." }, s.query, spec) { move val =>
+                PaletteMsg.QueryChanged { q: val }
+            }
+            v.on_key(.Up, ui.Mods {}, PaletteMsg.MoveUp)
+            v.on_key(.Down, ui.Mods {}, PaletteMsg.MoveDown)
+            v.on_key(.Enter, ui.Mods {}, PaletteMsg.Activate)
+            v.on_key(.Escape, ui.Mods {}, PaletteMsg.Escape)
+            v.on_key(.Tab, ui.Mods {}, PaletteMsg.Autocomplete)
+            v.on_key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, PaletteMsg.ToggleActions)
+            v.on_key(.Char { ch: 111u32 }, ui.Mods { cmd: true }, PaletteMsg.ToggleActions)
+            v.on_key(.Char { ch: 44u32 }, ui.Mods { cmd: true }, PaletteMsg.OpenSettings)
+            v.on_key(.F { n: 1u8 }, ui.Mods {}, PaletteMsg.TogglePreview)
+            v.on_key(.Char { ch: 99u32 }, ui.Mods { cmd: true, shift: true }, PaletteMsg.ActionCopyTarget)
+
+            v.row("sb_right", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                if s.game_mode {
+                    let gm_st = v.style(ui.Style {
+                        bg: .Some(t.warn_soft)
+                        border: .Some(t.warn.with_alpha(0.35))
+                        border_w: 1.0
+                        radius: 99.0
+                        pad: ui.Insets.xy(8.0, 2.0)
+                        font: blaunch.ui_theme.font_keycap()
+                        color: .Some(t.warn)
+                    })
+                    v.row("gm_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, style: gm_st }) { mut v =>
+                        v.text("gm_t", "Paused", gm_st)
+                    }
+                }
+
+                if !s.query.is_empty() {
+                    let clr_st = v.style(ui.Style {
+                        bg: .None
+                        hover_bg: .Some(t.hover)
+                        pressed_bg: .Some(t.selected)
+                        radius: 6.0
+                    })
+                    v.row("clr_btn", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: clr_st }) { mut v =>
+                        blaunch.ui_theme.icon_close(mut v, "clr_x", 12.0, t.text_muted)
+                    }
+                    v.on_click(PaletteMsg.ClearQuery)
+                } else if !s.snippets_mode {
+                    if s.show_clock && !s.clock_text.is_empty() {
+                        let clk_st = v.style(ui.Style {
+                            font: blaunch.ui_theme.font_clock()
+                            color: .Some(t.text_muted)
+                        })
+                        v.text("sb_clock", s.clock_text, clk_st)
+                    }
+                    let qh_st = v.style(ui.Style {
+                        bg: .Some(t.keycap_bg)
+                        hover_bg: .Some(t.hover)
+                        pressed_bg: .Some(t.selected)
+                        border: .Some(t.keycap_border)
+                        border_w: 1.0
+                        radius: 4.0
+                        pad: ui.Insets.xy(6.0, 2.0)
+                        font: blaunch.ui_theme.font_keycap()
+                        color: .Some(t.text_muted)
+                    })
+                    v.button_styled("q_hint_btn", "?", qh_st, PaletteMsg.QueryChanged { q: "?" })
+                }
+
+                let qs_btn_st = v.style(ui.Style {
+                    bg: .None
+                    hover_bg: .Some(t.hover)
+                    pressed_bg: .Some(t.selected)
+                    radius: 6.0
+                })
+                v.row("qs_btn", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: qs_btn_st }) { mut v =>
+                    blaunch.ui_theme.icon_sliders(mut v, "qs_ic", 15.0, t.text_muted)
+                }
+                v.on_click(PaletteMsg.OpenSettings)
+            }
+        }
+        v.on_drag({ ev => if ev.kind is .Start { .Some(PaletteMsg.BeginDrag) } else { .None } })
+
+        // Hairline divider (or subtle crimson shimmer line while async 3P plugins load)
+        if s.plugins_loading {
+            let load_st = v.style(ui.Style { bg: .Some(t.accent) })
+            v.rect("loading_bar", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: load_st })
+        } else {
+            blaunch.ui_theme.hairline(mut v, "top_div", t)
+        }
+
+        // --- 2. Results area ---
+        if s.rows.is_empty() {
+            if !(s.query.is_empty() && s.compact_empty_query && !s.actions_open) {
+                v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 4.0, pad: ui.Insets.all(24.0) }) { mut v =>
+                    let e1 = v.style(ui.Style { font: blaunch.ui_theme.font_row_title(), color: .Some(t.text_secondary) })
+                    let e2 = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+                    v.text("e_t", if s.snippets_mode { "No matching snippets" } else { "No matching results" }, e1)
+                    v.text("e_s", "Try another search, ? plugins, = math, w web, win windows, or ; snippets", e2)
+                }
+            }
+        } else {
+            v.scroll("res_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(10.0, 8.0), gap: 2.0 }) { mut v =>
+                let lbl = if s.snippets_mode { "SNIPPETS" } else if s.query.is_empty() { if s.is_recent_section { "RECENT" } else { "SUGGESTIONS" } } else { "RESULTS" }
+                v.row("sec_hdr", ui.Box { w: .Fill, pad: ui.Insets.xy(6.0, 2.0) }) { mut v =>
+                    blaunch.ui_theme.section_label(mut v, "sec_lbl", lbl, t)
+                }
+                let vis = std.num.min(s.rows.len().to_i32(), 12)
+                let i = 0
+                while i < vis {
+                    let row = s.rows[i.to_u64()]
+                    let sel = i == s.selected
+                    if i == 0 && (row.flags & blaunch.os.HIT_FLAG_CALC_HERO) != 0 {
+                        draw_calc_hero(row, sel, t, mut v)
+                    } else {
+                        draw_result_row(i, row, sel, s.show_icons, s.show_subtitles, s.show_badges, s.show_result_numbers, t, mut v)
+                    }
+                    i = i + 1
+                }
+            }
+        }
+
+        // --- 3. Preview panel (auto in snippets_mode, or toggled anytime with F1) ---
+        let prev_h = preview_panel_height(s)
+        if prev_h > 0.0 {
+            let sr = s.rows[s.selected.to_u64()]
+            draw_preview_pane(sr, s.snippets_mode, prev_h, t, mut v)
+        }
+
+        // --- 4. Searchable vertical Actions drawer (Ctrl+K / Ctrl+O) ---
+        if s.actions_open {
+            draw_actions_drawer(s, t, mut v)
+        }
+
+        // --- 5. Inline transient Toast pill ---
+        if !s.toast_text.is_empty() {
+            let t_bg = if s.toast_is_error {
+                ui.Color.over_srgb(t.surface, t.danger, 0.16)
+            } else {
+                ui.Color.over_srgb(t.surface, t.success, 0.14)
+            }
+            let t_fg = if s.toast_is_error { t.danger } else { t.success }
+            let toast_st = v.style(ui.Style {
+                bg: .Some(t_bg)
+                pad: ui.Insets.xy(14.0, 6.0)
+                font: blaunch.ui_theme.font_sub()
+                color: .Some(t_fg)
+            })
+            v.row("toast", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, justify: .SpaceBetween, style: toast_st }) { mut v =>
+                v.text("toast_msg", s.toast_text, toast_st)
+                let tx_st = v.style(ui.Style {
+                    bg: .None
+                    hover_bg: .Some(t.hover)
+                    pressed_bg: .Some(t.selected)
+                    radius: 5.0
+                })
+                v.row("toast_x", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: tx_st }) { mut v =>
+                    blaunch.ui_theme.icon_close(mut v, "toast_xc", 11.0, t_fg)
+                }
+                v.on_click(PaletteMsg.DismissToast)
+            }
+        }
+
+        // --- 6. Ultra-clean minimal footer (no Settings/Snippets/Manage clutter!) ---
+        if s.show_hints {
+            blaunch.ui_theme.hairline(mut v, "foot_div", t)
+            let foot_st = v.style(ui.Style {
+                bg: .Some(t.surface)
+                pad: ui.Insets.xy(14.0, 6.0)
+            })
+            v.row("pal_foot", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, justify: .SpaceBetween, style: foot_st }) { mut v =>
+                v.row("fl", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    if s.snippets_mode {
+                        let mode_st = v.style(ui.Style {
+                            bg: .Some(t.accent_soft)
+                            hover_bg: .Some(t.hover)
+                            border: .Some(t.accent_text.with_alpha(0.45))
+                            border_w: 1.0
+                            radius: 5.0
+                            pad: ui.Insets.xy(8.0, 2.0)
+                            font: blaunch.ui_theme.font_keycap()
+                            color: .Some(t.accent_text)
+                        })
+                        v.button_styled("mode_btn", "Snippets  ·  Back to Apps", mode_st, PaletteMsg.ToggleMode)
+                    } else {
+                        let hint_st = v.style(ui.Style {
+                            font: blaunch.ui_theme.font_keycap()
+                            color: .Some(t.text_muted)
+                        })
+                        v.text("semi_hint", "Type ; for snippets", hint_st)
+                    }
+                }
+                v.row("fr", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    blaunch.ui_theme.keycap_hint(mut v, "hk_open", "Enter", "Open", t)
+                    let act_btn_st = v.style(ui.Style {
+                        hover_bg: .Some(t.hover)
+                        radius: 4.0
+                        pad: ui.Insets.xy(4.0, 2.0)
+                    })
+                    v.row("hk_act_wrap", ui.Box { w: .Hug, style: act_btn_st }) { mut v =>
+                        blaunch.ui_theme.keycap_hint(mut v, "hk_act", "Ctrl+K", "Actions", t)
+                    }
+                    v.on_click(PaletteMsg.ToggleActions)
+                    blaunch.ui_theme.keycap_hint(mut v, "hk_esc", "Esc", if s.confirm_delete { "Cancel" } else if s.actions_open || s.preview_open { "Close" } else if s.esc_clears_first && !s.query.is_empty() { "Clear" } else { "Hide" }, t)
+                }
+            }
+            v.on_drag({ ev => if ev.kind is .Start { .Some(PaletteMsg.BeginDrag) } else { .None } })
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        let s = PaletteState.with_demo_rows()
+        let h = PaletteState.desired_height(s)
+        ui.app.run(
+            "BLaunch",
+            660.0,
+            h,
+            s,
+            draw_palette,
+            |mut st, move m, mut _c| { update_palette(mut st, move m) },
+        )
+    }
+}

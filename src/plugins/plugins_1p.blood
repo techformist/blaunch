@@ -1,0 +1,253 @@
+namespace blaunch
+
+// Pure first-party plugin helpers migrated from native/plugins.c:
+// RFC 3986 percent-encoding, calculator number formatting, preview collapsing,
+// word counting, and clipboard text transformations.
+
+priv fn hex_digit_upper(n: u8) -> u16 {
+    if n < 10u8 { (48u8 + n).to_u16() } else { (55u8 + n).to_u16() }
+}
+
+priv fn is_url_unreserved(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) ||
+    (b >= 97u8 && b <= 122u8) ||
+    (b >= 48u8 && b <= 57u8) ||
+    b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+}
+
+priv fn is_ws_u16(c: u16) -> bool {
+    c == 32u16 || c == 9u16 || c == 13u16 || c == 10u16
+}
+
+priv fn u16_to_str_lossy(s: [u16]) -> str {
+    let bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s[i].to_u32()
+        let cp = c
+        if c >= 0xD800u32 && c <= 0xDBFFu32 && i + 1u64 < s.len() {
+            let lo = s[i + 1u64].to_u32()
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                cp = 0x10000u32 + ((c - 0xD800u32) * 1024u32) + (lo - 0xDC00u32)
+                i = i + 1u64
+            }
+        }
+        if cp <= 0x7Fu32 {
+            bytes.push_byte(cp.to_u8())
+        } else if cp <= 0x7FFu32 {
+            bytes.push_byte((0xC0u32 | (cp / 64u32)).to_u8())
+            bytes.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else if cp <= 0xFFFFu32 {
+            bytes.push_byte((0xE0u32 | (cp / 4096u32)).to_u8())
+            bytes.push_byte((0x80u32 | ((cp / 64u32) & 0x3Fu32)).to_u8())
+            bytes.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else {
+            bytes.push_byte((0xF0u32 | (cp / 262144u32)).to_u8())
+            bytes.push_byte((0x80u32 | ((cp / 4096u32) & 0x3Fu32)).to_u8())
+            bytes.push_byte((0x80u32 | ((cp / 64u32) & 0x3Fu32)).to_u8())
+            bytes.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+@export("blaunch_url_encode_utf8")
+pub fn url_encode_utf8_c(src: [u16], mut out: [u16]) -> u32 {
+    if out.is_empty() { return 0u32 }
+    let max_w = out.len() - 1u64
+    let utf8 = std.bytes.of_str(u16_to_str_lossy(src))
+    let w: u64 = 0u64
+    for i in 0..utf8.len() {
+        let b = utf8[i]
+        if is_url_unreserved(b) {
+            if w >= max_w { break }
+            out[w] = b.to_u16()
+            w = w + 1u64
+        } else {
+            if w + 3u64 > max_w { break }
+            out[w] = 37u16 // '%'
+            out[w + 1u64] = hex_digit_upper((b / 16u8) & 0xFu8)
+            out[w + 2u64] = hex_digit_upper(b & 0xFu8)
+            w = w + 3u64
+        }
+    }
+    out[w] = 0u16
+    w.to_u32()
+}
+
+@export("blaunch_format_preview")
+pub fn format_preview_c(src: [u16], mut out: [u16]) -> u32 {
+    if out.is_empty() { return 0u32 }
+    let max_w = out.len() - 1u64
+    let w = std.num.min(src.len(), max_w)
+    for i in 0..w {
+        let c = src[i]
+        out[i] = if c == 13u16 || c == 10u16 || c == 9u16 { 32u16 } else { c }
+    }
+    out[w] = 0u16
+    w.to_u32()
+}
+
+@export("blaunch_count_words")
+pub fn count_words_c(src: [u16]) -> u32 {
+    let words: u32 = 0u32
+    let in_word = false
+    for i in 0..src.len() {
+        if is_ws_u16(src[i]) {
+            in_word = false
+        } else if !in_word {
+            in_word = true
+            words = words + 1u32
+        }
+    }
+    words
+}
+
+pub fn format_calc_number_str(val: f64) -> str {
+    if !(val == val && (val - val) == 0.0) {
+        return "Cannot divide by zero"
+    }
+    let neg = val < 0.0
+    let av = if neg { -val } else { val }
+    if av == 0.0 { return "0" }
+    if av >= 1e15 || av < 1e-9 {
+        return std.text.show(val)
+    }
+    let int_part = av.to_u64()
+    let frac = av - int_part.to_f64()
+    // Round to nearest integer when within floating-point epsilon.
+    if frac < 1e-12 {
+        let b = std.bytes.Bytes.new()
+        if neg { b.push_byte(45u8) }
+        b.push_u64(int_part)
+        return std.text.from_utf8_lossy(b.view_of())
+    }
+    if 1.0 - frac < 1e-12 {
+        let b = std.bytes.Bytes.new()
+        if neg { b.push_byte(45u8) }
+        b.push_u64(int_part + 1u64)
+        return std.text.from_utf8_lossy(b.view_of())
+    }
+    // Scale fractional part to 10 decimal places, round half-up, strip trailing zeros.
+    let scale: u64 = 10000000000u64
+    let frac_scaled = (frac * 10000000000.0 + 0.5).to_u64()
+    let whole = int_part
+    if frac_scaled >= scale {
+        whole = whole + 1u64
+        frac_scaled = frac_scaled - scale
+    }
+    let b = std.bytes.Bytes.new()
+    if neg { b.push_byte(45u8) }
+    b.push_u64(whole)
+    if frac_scaled > 0u64 {
+        let digits: [u8; 10] = [48u8; 10]
+        let rem = frac_scaled
+        let k: u64 = 10u64
+        while k > 0u64 {
+            k = k - 1u64
+            digits[k] = (48u64 + (rem % 10u64)).to_u8()
+            rem = rem / 10u64
+        }
+        let end: u64 = 10u64
+        while end > 0u64 && digits[end - 1u64] == 48u8 {
+            end = end - 1u64
+        }
+        if end > 0u64 {
+            b.push_byte(46u8)
+            for j in 0..end {
+                b.push_byte(digits[j])
+            }
+        }
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+@export("blaunch_format_calc_number")
+pub fn format_calc_number_c(val: f64, mut out: [u16]) -> u32 {
+    if out.is_empty() { return 0u32 }
+    let s = format_calc_number_str(val)
+    let sb = std.bytes.of_str(s)
+    let w = std.num.min(sb.len(), out.len() - 1u64)
+    for i in 0..w {
+        out[i] = sb[i].to_u16()
+    }
+    out[w] = 0u16
+    w.to_u32()
+}
+
+priv fn eq_u16_lit(a: [u16], lit: str) -> bool {
+    let sb = std.bytes.of_str(lit)
+    if a.len() != sb.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != sb[i].to_u16() { return false }
+    }
+    true
+}
+
+// Clipboard text transformations (upper, lower, title, trim, urlencode, count).
+@export("blaunch_transform_text")
+pub fn transform_text_c(src: [u16], mode: [u16], mut out: [u16]) -> u32 {
+    if out.is_empty() { return 0u32 }
+    let max_w = out.len() - 1u64
+    if eq_u16_lit(mode, "urlencode") {
+        return url_encode_utf8_c(src, mut out)
+    }
+    if eq_u16_lit(mode, "count") {
+        let words = count_words_c(src)
+        let s = "${src.len()} chars, ${words} words"
+        let sb = std.bytes.of_str(s)
+        let w = std.num.min(sb.len(), max_w)
+        for i in 0..w { out[i] = sb[i].to_u16() }
+        out[w] = 0u16
+        return w.to_u32()
+    }
+    if eq_u16_lit(mode, "trim") {
+        let lo: u64 = 0u64
+        while lo < src.len() && is_ws_u16(src[lo]) { lo = lo + 1u64 }
+        let hi: u64 = src.len()
+        while hi > lo && is_ws_u16(src[hi - 1u64]) { hi = hi - 1u64 }
+        let w = std.num.min(hi - lo, max_w)
+        for i in 0..w { out[i] = src[lo + i] }
+        out[w] = 0u16
+        return w.to_u32()
+    }
+    if eq_u16_lit(mode, "upper") {
+        let w = std.num.min(src.len(), max_w)
+        for i in 0..w {
+            let c = src[i]
+            out[i] = if c >= 97u16 && c <= 122u16 { c - 32u16 } else { c }
+        }
+        out[w] = 0u16
+        return w.to_u32()
+    }
+    if eq_u16_lit(mode, "lower") {
+        let w = std.num.min(src.len(), max_w)
+        for i in 0..w {
+            let c = src[i]
+            out[i] = if c >= 65u16 && c <= 90u16 { c + 32u16 } else { c }
+        }
+        out[w] = 0u16
+        return w.to_u32()
+    }
+    if eq_u16_lit(mode, "title") {
+        let w = std.num.min(src.len(), max_w)
+        let new_word = true
+        for i in 0..w {
+            let c = src[i]
+            if is_ws_u16(c) || c == 45u16 || c == 95u16 {
+                out[i] = c
+                new_word = true
+            } else if new_word {
+                out[i] = if c >= 97u16 && c <= 122u16 { c - 32u16 } else { c }
+                new_word = false
+            } else {
+                out[i] = if c >= 65u16 && c <= 90u16 { c + 32u16 } else { c }
+            }
+        }
+        out[w] = 0u16
+        return w.to_u32()
+    }
+    out[0] = 0u16
+    0u32
+}

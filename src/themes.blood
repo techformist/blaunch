@@ -1,0 +1,232 @@
+namespace blaunch
+
+// Built-in theme metadata & custom JSON theme parser (using std.json.Cursor).
+// Replaces THEMES_BUILTIN in native/host.c and themes_load_custom / JSON parsing in native/plugins.c.
+
+pub struct ThemeMeta {
+    pub key: str
+    pub label: str
+    pub is_dark: bool
+    pub is_custom: bool
+    pub accent_colorref: u32 // Win32 COLORREF (0x00BBGGRR)
+}
+
+pub fn builtin_themes() -> Vec<ThemeMeta> {
+    [
+        ThemeMeta { key: "blood", label: "Blood", is_dark: true, is_custom: false, accent_colorref: 0x004E34F0u32 },
+        ThemeMeta { key: "charcoal", label: "Charcoal", is_dark: true, is_custom: false, accent_colorref: 0x00F2EBE8u32 },
+        ThemeMeta { key: "black", label: "Black", is_dark: true, is_custom: false, accent_colorref: 0x00FFFFFFu32 },
+        ThemeMeta { key: "white", label: "White", is_dark: false, is_custom: false, accent_colorref: 0x00161212u32 },
+        ThemeMeta { key: "light", label: "Light", is_dark: false, is_custom: false, accent_colorref: 0x003A1ED6u32 },
+    ]
+}
+
+priv fn write_str_to_u16(s: str, mut out: [u16]) -> u32 {
+    if out.is_empty() { return 0u32 }
+    let max_w = out.len() - 1u64
+    let pos: u64 = 0u64
+    for ch in s.chars() {
+        if ch <= 0xFFFFu32 {
+            if pos >= max_w { break }
+            out[pos] = ch.to_u16()
+            pos = pos + 1u64
+        } else {
+            if pos + 1u64 >= max_w { break }
+            let u = ch - 0x10000u32
+            out[pos] = (0xD800u32 + (u / 1024u32)).to_u16()
+            out[pos + 1u64] = (0xDC00u32 + (u % 1024u32)).to_u16()
+            pos = pos + 2u64
+        }
+    }
+    out[pos] = 0u16
+    pos.to_u32()
+}
+
+priv fn utf8_to_u16_vec(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for ch in s.chars() {
+        if ch <= 0xFFFFu32 {
+            out.push(ch.to_u16())
+        } else {
+            let u = ch - 0x10000u32
+            out.push((0xD800u32 + (u / 1024u32)).to_u16())
+            out.push((0xDC00u32 + (u % 1024u32)).to_u16())
+        }
+    }
+    out
+}
+
+priv fn sanitize_theme_key_str(src: str) -> str {
+    let bytes = std.bytes.of_str(src)
+    let out = std.bytes.Bytes.new()
+    let prev_dash = false
+    for i in 0..bytes.len() {
+        let raw = bytes[i]
+        let c = if raw >= 65u8 && raw <= 90u8 { raw + 32u8 } else { raw }
+        let keep = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8
+        if keep {
+            out.push_byte(c)
+            prev_dash = c == 45u8
+        } else if (c == 32u8 || c == 46u8) && !out.is_empty() && !prev_dash {
+            out.push_byte(45u8)
+            prev_dash = true
+        }
+    }
+    let s = std.text.from_utf8_lossy(out.view_of())
+    let sb = std.bytes.of_str(s)
+    let end = sb.len()
+    while end > 0u64 && sb[end - 1u64] == 45u8 {
+        end = end - 1u64
+    }
+    if end == sb.len() { s } else { std.text.from_utf8_lossy(sb.view_of()[0..end]) }
+}
+
+priv fn parse_hex_color_str(s: str) -> Option<u32> {
+    let units = utf8_to_u16_vec(s)
+    parse_hex_color_impl(units.view_of())
+}
+
+priv fn colorref_is_dark(c: u32) -> bool {
+    let r = (c % 256u32).to_f64()
+    let g = ((c / 256u32) % 256u32).to_f64()
+    let b = ((c / 65536u32) % 256u32).to_f64()
+    let lum = 0.299 * r + 0.587 * g + 0.114 * b
+    lum < 128.0
+}
+
+priv fn eq_ci_str(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ab.len() != bb.len() { return false }
+    for i in 0..ab.len() {
+        let ca = if ab[i] >= 65u8 && ab[i] <= 90u8 { ab[i] + 32u8 } else { ab[i] }
+        let cb = if bb[i] >= 65u8 && bb[i] <= 90u8 { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+// Parses a custom theme JSON document using std.json.Cursor.
+// Accepts keys case-insensitively: key, label/name, is_dark/dark, bg, accent.
+pub fn parse_theme_json_meta(json_utf8: [u8], stem: str) -> Option<ThemeMeta> {
+    let cur = std.json.Cursor.new(json_utf8)
+    let key_raw = ""
+    let label_raw = ""
+    let name_raw = ""
+    let bg_raw = ""
+    let accent_raw = ""
+    let has_dark = false
+    let dark_val = true
+
+    // Walk top-level object fields with case-insensitive matching.
+    let ok = try {
+        let k = cur.kind()?
+        if k != .Object { return .None }
+        let mut_c = cur
+        while true {
+            let entry = mut_c.next_field()?
+            let .Some(f) = entry else { break }
+            let fk = f.key_str()?
+            let val_cur = f.value
+            let vkind = val_cur.kind()?
+            if eq_ci_str(fk, "key") && vkind == .Str {
+                key_raw = val_cur.as_str()?
+            } else if eq_ci_str(fk, "label") && vkind == .Str {
+                label_raw = val_cur.as_str()?
+            } else if eq_ci_str(fk, "name") && vkind == .Str {
+                name_raw = val_cur.as_str()?
+            } else if eq_ci_str(fk, "bg") && vkind == .Str {
+                bg_raw = val_cur.as_str()?
+            } else if eq_ci_str(fk, "accent") && vkind == .Str {
+                accent_raw = val_cur.as_str()?
+            } else if (eq_ci_str(fk, "is_dark") || eq_ci_str(fk, "dark")) && vkind == .Bool {
+                dark_val = val_cur.as_bool()?
+                has_dark = true
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok { return .None }
+
+    let key = sanitize_theme_key_str(
+        if !key_raw.is_empty() { key_raw.clone() }
+        else if !name_raw.is_empty() { name_raw.clone() }
+        else { stem.clone() },
+    )
+    if key.is_empty() {
+        key = sanitize_theme_key_str(stem)
+    }
+    if key.is_empty() { return .None }
+
+    let is_dark = if has_dark {
+        dark_val
+    } else if parse_hex_color_str(bg_raw) is .Some(bg_c) {
+        colorref_is_dark(bg_c)
+    } else {
+        true
+    }
+
+    let label = if !label_raw.is_empty() {
+        label_raw
+    } else if !name_raw.is_empty() {
+        name_raw
+    } else {
+        stem.clone()
+    }
+
+    let default_accent = if is_dark { 0x004E34F0u32 } else { 0x003A1ED6u32 }
+    let accent = if parse_hex_color_str(accent_raw) is .Some(ac) { ac } else { default_accent }
+
+    .Some(ThemeMeta {
+        key: key
+        label: label
+        is_dark: is_dark
+        is_custom: true
+        accent_colorref: accent
+    })
+}
+
+@export("blaunch_builtin_theme_count")
+pub fn builtin_theme_count_c() -> i32 {
+    builtin_themes().len().to_i32()
+}
+
+@export("blaunch_builtin_theme_info")
+pub fn builtin_theme_info_c(
+    idx: i32,
+    mut key_out: [u16],
+    mut label_out: [u16],
+    mut out_dark_accent: [u32],
+) -> i32 {
+    let list = builtin_themes()
+    if idx < 0 || idx.to_u64() >= list.len() { return 0 }
+    let t = list[idx.to_u64()]
+    write_str_to_u16(t.key, mut key_out)
+    write_str_to_u16(t.label, mut label_out)
+    if out_dark_accent.len() >= 2u64 {
+        out_dark_accent[0] = if t.is_dark { 1u32 } else { 0u32 }
+        out_dark_accent[1] = t.accent_colorref
+    }
+    1
+}
+
+@export("blaunch_parse_theme_json")
+pub fn parse_theme_json_c(
+    json_utf8: [u8],
+    stem_utf8: [u8],
+    mut key_out: [u16],
+    mut label_out: [u16],
+    mut out_dark_accent: [u32],
+) -> i32 {
+    let stem = std.text.from_utf8_lossy(stem_utf8)
+    let .Some(meta) = parse_theme_json_meta(json_utf8, stem) else { return 0 }
+    write_str_to_u16(meta.key, mut key_out)
+    write_str_to_u16(meta.label, mut label_out)
+    if out_dark_accent.len() >= 2u64 {
+        out_dark_accent[0] = if meta.is_dark { 1u32 } else { 0u32 }
+        out_dark_accent[1] = meta.accent_colorref
+    }
+    1
+}

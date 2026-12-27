@@ -1,0 +1,168 @@
+namespace blaunch
+
+test "p1_dev empty query returns clickable quick commands" {
+    let rows = p1_dev_query("   ", 42u64)
+    assert rows.len() >= 7u64
+    let found_uuid = false
+    let found_b64 = false
+    let found_epoch = false
+    let found_json = false
+    for i in 0..rows.len() {
+        assert rows[i].local_action == "change_query"
+        if rows[i].title == "dev uuid" { found_uuid = true }
+        if rows[i].title == "dev b64 hello" { found_b64 = true }
+        if rows[i].title == "dev epoch 1735689600" { found_epoch = true }
+        if rows[i].title == "dev json {\"a\":1}" { found_json = true }
+    }
+    assert found_uuid
+    assert found_b64
+    assert found_epoch
+    assert found_json
+}
+
+test "p1_dev base64 encode and decode roundtrip including url-safe and unpadded" {
+    let enc = p1_dev_query("b64 hello", 0u64)
+    assert enc.len() >= 1u64
+    assert enc[0].local_arg == "aGVsbG8="
+    assert (enc[0].flags & P1_FLAG_MONO) != 0
+
+    let dec = p1_dev_query("b64d aGVsbG8=", 0u64)
+    assert dec.len() >= 1u64
+    assert dec[0].local_arg == "hello"
+
+    let dec_unpad = p1_dev_query("unb64 aGVsbG8", 0u64)
+    assert dec_unpad[0].local_arg == "hello"
+
+    // URL-safe base64 alphabet ('_' and '-') and unpadded JSON segment
+    let enc2 = p1_dev_query("base64 foo bar!", 0u64)
+    let dec2 = p1_dev_query("b64d ${enc2[0].local_arg}", 0u64)
+    assert dec2[0].local_arg == "foo bar!"
+
+    let url_dec_u = p1_dev_query("b64d Pz8_", 0u64)
+    assert url_dec_u[0].local_arg == "???"
+
+    let url_dec_d = p1_dev_query("b64d Pz8-", 0u64)
+    assert url_dec_d[0].local_arg == "??>"
+
+    let url_dec = p1_dev_query("b64d eyJzdWIiOiIxIn0", 0u64)
+    assert url_dec[0].local_arg == "{\"sub\":\"1\"}"
+}
+
+test "p1_dev jwt auto-detection and unverified decode" {
+    let tok = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkFkYSIsImlhdCI6MTczNTY4OTYwMH0.sig"
+    let rows = p1_dev_query(tok, 0u64)
+    assert rows.len() >= 3u64
+    assert rows[0].subtitle.contains("unverified")
+    assert rows[0].local_arg.contains("\"name\"")
+    assert rows[0].local_arg.contains("\"Ada\"")
+    assert rows[1].local_arg.contains("\"HS256\"")
+    assert (rows[0].flags & P1_FLAG_MONO) != 0
+
+    let found_iat = false
+    for i in 0..rows.len() {
+        if rows[i].local_arg == "2025-01-01T00:00:00Z" {
+            found_iat = true
+        }
+    }
+    assert found_iat
+
+    let explicit = p1_dev_query("jwt $tok", 0u64)
+    assert explicit[0].local_arg == rows[0].local_arg
+}
+
+test "p1_dev json pretty and minify with auto-detection and error hint" {
+    let rows = p1_dev_query("{\"a\": 1, \"b\": \"hi there\"}", 0u64)
+    assert rows.len() >= 2u64
+    assert rows[0].local_arg.contains("\n")
+    assert rows[0].local_arg.contains("\"a\"")
+    assert rows[1].local_arg == "{\"a\":1,\"b\":\"hi there\"}"
+    assert (rows[0].flags & P1_FLAG_MONO) != 0
+
+    let explicit = p1_dev_query("json [1, 2, 3]", 0u64)
+    assert explicit.len() >= 2u64
+    assert explicit[1].local_arg == "[1,2,3]"
+
+    let bad = p1_dev_query("json {broken}", 0u64)
+    assert bad.len() >= 1u64
+    assert bad[0].title == "Invalid JSON"
+}
+
+test "p1_dev url percent-encode and decode" {
+    let enc = p1_dev_query("url hello world&a=b", 0u64)
+    assert enc[0].local_arg == "hello%20world%26a%3Db"
+    assert (enc[0].flags & P1_FLAG_MONO) != 0
+
+    let dec = p1_dev_query("urld hello%20world%26a%3Db", 0u64)
+    assert dec[0].local_arg == "hello world&a=b"
+
+    let plus_dec = p1_dev_query("urld hello+world", 0u64)
+    assert plus_dec[0].local_arg == "hello world"
+}
+
+test "p1_dev epoch converts seconds, milliseconds, and negative timestamps to ISO-8601 UTC" {
+    let zero = p1_dev_query("epoch 0", 0u64)
+    assert zero[0].local_arg == "1970-01-01T00:00:00Z"
+    assert (zero[0].flags & P1_FLAG_MONO) != 0
+
+    let y2025 = p1_dev_query("epoch 1735689600", 0u64)
+    assert y2025[0].local_arg == "2025-01-01T00:00:00Z"
+
+    let auto_s = p1_dev_query("1735689600", 0u64)
+    assert auto_s[0].local_arg == "2025-01-01T00:00:00Z"
+
+    let auto_ms = p1_dev_query("1735689600123", 0u64)
+    assert auto_ms[0].local_arg == "2025-01-01T00:00:00.123Z"
+
+    let neg = p1_dev_query("epoch -1", 0u64)
+    assert neg[0].local_arg == "1969-12-31T23:59:59Z"
+}
+
+test "p1_dev uuid v4 format, RFC 4122 bits, and determinism" {
+    let r1 = p1_dev_query("uuid", 12345u64)
+    let r2 = p1_dev_query("uuid", 12345u64)
+    let r3 = p1_dev_query("uuid", 99999u64)
+    assert r1.len() >= 3u64
+    let u = r1[0].local_arg
+    assert u.len() == 36u64
+    assert u == r2[0].local_arg
+    assert u != r3[0].local_arg
+    assert (r1[0].flags & P1_FLAG_MONO) != 0
+
+    let ub = std.bytes.of_str(u)
+    assert ub[8] == 45u8
+    assert ub[13] == 45u8
+    assert ub[18] == 45u8
+    assert ub[23] == 45u8
+    // Version 4 nibble at index 14 must be '4'
+    assert ub[14] == 52u8
+    // Variant 1 nibble at index 19 must be '8', '9', 'a', or 'b'
+    let v = ub[19]
+    assert v == 56u8 || v == 57u8 || v == 97u8 || v == 98u8
+
+    // Compact variant has 32 chars and no dashes
+    assert r1[2].local_arg.len() == 32u64
+    assert !r1[2].local_arg.contains("-")
+}
+
+test "p1_dev hex encode and decode roundtrip" {
+    let enc = p1_dev_query("hex hello", 0u64)
+    assert enc[0].local_arg == "68656c6c6f"
+    assert enc[1].local_arg == "68656C6C6F"
+    assert (enc[0].flags & P1_FLAG_MONO) != 0
+
+    let dec = p1_dev_query("unhex 68656c6c6f", 0u64)
+    assert dec[0].local_arg == "hello"
+
+    let dec_prefix = p1_dev_query("unhex 0x68 69", 0u64)
+    assert dec_prefix[0].local_arg == "hi"
+}
+
+test "p1_dev fnv-1a 32/64-bit checksums and text stats" {
+    let r = p1_dev_query("fnv foobar", 0u64)
+    assert r.len() >= 3u64
+    assert r[0].local_arg == "bf9cf968"
+    assert r[1].local_arg == "85944171f73967e8"
+    assert r[0].subtitle.contains("non-cryptographic")
+    assert (r[0].flags & P1_FLAG_MONO) != 0
+    assert r[2].local_arg.contains("6 bytes")
+}

@@ -1,0 +1,264 @@
+namespace blaunch.settings_ui
+
+// Headless tests for the pkg/ui Settings workspace using ui.Scene, ui.FakeShell,
+// and ui.OutlineText (zero native window required).
+
+test "settings ui renders and switches across all 6 tabs via ui.Scene" {
+    let s = SettingsUiState.with_demo_plugins()
+    let w = ui.Scene.open<SettingsMsg>(64, 860.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+
+    let dummy = ui.Cmds.new<SettingsMsg>()
+    // Tab 1: Appearance + all 4 real themes
+    on_settings_msg(mut s, .SetTab { tab: 1u64 }, mut dummy)
+    assert s.active_tab == 1u64
+    for ti in 0u64..4u64 {
+        on_settings_msg(mut s, .SetThemeKind { idx: ti }, mut dummy)
+        assert s.theme_idx == ti
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+    }
+    // Verify out-of-range theme wraps safely to 0
+    on_settings_msg(mut s, .SetThemeKind { idx: 99u64 }, mut dummy)
+    assert s.theme_idx == 0u64
+
+    on_settings_msg(mut s, .SetBackdrop { idx: 2u64 }, mut dummy)
+    on_settings_msg(mut s, .SetWidth { val: 780.0 }, mut dummy)
+    on_settings_msg(mut s, .SetOpacity { val: 85.0 }, mut dummy)
+    assert s.backdrop_mode == 2u64
+    assert s.window_width == 780.0
+    assert s.opacity == 85.0
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+
+    // Tab 2: Search
+    on_settings_msg(mut s, .SetTab { tab: 2u64 }, mut dummy)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+    // Tab 3: Shortcuts
+    on_settings_msg(mut s, .SetTab { tab: 3u64 }, mut dummy)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+    // Tab 4: Plugins (with demo 1P Blood plugins)
+    on_settings_msg(mut s, .SetTab { tab: 4u64 }, mut dummy)
+    assert s.plugins.len() == 6u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+    // Tab 5: Automation & CLI
+    on_settings_msg(mut s, .SetTab { tab: 5u64 }, mut dummy)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+    // Clamp tab index > 5
+    on_settings_msg(mut s, .SetTab { tab: 42u64 }, mut dummy)
+    assert s.active_tab == 5u64
+}
+
+test "settings ui hotkey drafts, presets, and validation" {
+    let s = SettingsUiState.new()
+    let dummy = ui.Cmds.new<SettingsMsg>()
+
+    assert s.hotkey_launcher == "Shift+Esc"
+
+    on_settings_msg(mut s, .SetHotkeyPreset { slot: 0, text: "Alt+Space" }, mut dummy)
+    assert s.hotkey_launcher == "Alt+Space"
+    assert s.hotkey_error == ""
+
+    on_settings_msg(mut s, .ApplyHotkey { slot: 0 }, mut dummy)
+    assert s.hotkey_error == ""
+    assert s.pending_req is SettingsReq.ApplyHotkey { .. }
+
+    // App Launcher shortcut (slot 0) cannot be left empty.
+    on_settings_msg(mut s, .HotkeyDraftChanged { slot: 0, text: "" }, mut dummy)
+    on_settings_msg(mut s, .ApplyHotkey { slot: 0 }, mut dummy)
+    assert !s.hotkey_error.is_empty()
+
+    // Text Expander global controls update cleanly and clamp trigger mode.
+    assert s.snippet_global_expand
+    assert s.snippet_trigger_mode == 0u64
+    assert s.snippet_palette_insert
+    on_settings_msg(mut s, .ToggleSnippetGlobalExpand, mut dummy)
+    assert !s.snippet_global_expand
+    on_settings_msg(mut s, .SetSnippetTriggerMode { idx: 2u64 }, mut dummy)
+    assert s.snippet_trigger_mode == 2u64
+    on_settings_msg(mut s, .SetSnippetTriggerMode { idx: 99u64 }, mut dummy)
+    assert s.snippet_trigger_mode == 0u64
+    on_settings_msg(mut s, .ToggleSnippetPaletteInsert, mut dummy)
+    assert !s.snippet_palette_insert
+}
+
+test "settings ui plugin filtering, selection, toggle, and keyword edit" {
+    let s = SettingsUiState.with_demo_plugins()
+    let w = ui.Scene.open<SettingsMsg>(64, 860.0, 640.0)
+    let sh = ui.FakeShell {}
+    let dummy = ui.Cmds.new<SettingsMsg>()
+
+    on_settings_msg(mut s, .SetTab { tab: 4u64 }, mut dummy)
+    on_settings_msg(mut s, .PluginFilterChanged { q: "calc" }, mut dummy)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+
+    on_settings_msg(mut s, .ClearPluginFilter, mut dummy)
+    assert s.plugin_filter == ""
+
+    on_settings_msg(mut s, .SelectPlugin { idx: 0 }, mut dummy)
+    assert s.plugin_selected == 0
+    assert s.plugin_kw_draft == "="
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+
+    on_settings_msg(mut s, .PluginKwDraftChanged { val: "math" }, mut dummy)
+    on_settings_msg(mut s, .SavePluginKeyword { idx: 0 }, mut dummy)
+    assert s.plugins[0u64].keyword == "math"
+    assert s.pending_req is SettingsReq.SetPluginKeyword { .. }
+
+    assert s.plugins[0u64].enabled
+    on_settings_msg(mut s, .TogglePlugin { idx: 0 }, mut dummy)
+    assert !s.plugins[0u64].enabled
+    assert s.pending_req is SettingsReq.TogglePlugin { .. }
+
+    on_settings_msg(mut s, .SelectPlugin { idx: 0 }, mut dummy)
+    assert s.plugin_selected == -1
+}
+
+test "settings ui toggles switches and resets defaults preserving tab" {
+    let s = SettingsUiState { active_tab: 1u64 }
+    assert !s.show_badges
+    assert !s.show_result_numbers
+    assert s.single_click_launch
+    assert s.esc_clears_first
+    assert !s.compact_empty_query
+
+    let dummy = ui.Cmds.new<SettingsMsg>()
+    on_settings_msg(mut s, .ToggleShowIcons, mut dummy)
+    on_settings_msg(mut s, .ToggleShowBadges, mut dummy)
+    on_settings_msg(mut s, .ToggleAutostart, mut dummy)
+    on_settings_msg(mut s, .ToggleSingleClickLaunch, mut dummy)
+    on_settings_msg(mut s, .ToggleEscClearsFirst, mut dummy)
+    on_settings_msg(mut s, .ToggleCompactEmptyQuery, mut dummy)
+    assert !s.show_icons
+    assert s.show_badges
+    assert s.start_with_windows
+    assert !s.single_click_launch
+    assert !s.esc_clears_first
+    assert s.compact_empty_query
+
+    on_settings_msg(mut s, .ClearHistory, mut dummy)
+    assert s.pending_req is SettingsReq.ClearHistory
+    on_settings_msg(mut s, .ClearUsage, mut dummy)
+    assert s.pending_req is SettingsReq.ClearUsage
+
+    on_settings_msg(mut s, .CopyCliText { text: "BLaunch.exe --open" }, mut dummy)
+    assert s.pending_req is SettingsReq.CopyText { .. }
+
+    on_settings_msg(mut s, .Save, mut dummy)
+    assert s.saved_once
+    assert s.pending_req is SettingsReq.Save
+
+    on_settings_msg(mut s, .ResetDefaults, mut dummy)
+    assert s.active_tab == 1u64
+    assert s.search_filter == ""
+    assert s.show_icons
+    assert !s.show_badges
+    assert !s.show_result_numbers
+    assert s.show_clock
+    assert !s.game_mode
+    assert !s.start_with_windows
+    assert s.single_click_launch
+    assert s.esc_clears_first
+    assert !s.compact_empty_query
+    assert !s.saved_once
+    assert s.pending_req is SettingsReq.ResetDefaults
+}
+
+test "settings ui quick search filter, show_clock, game_mode, and empty state" {
+    let s = SettingsUiState.with_demo_plugins()
+    s.active_tab = 2u64
+    let w = ui.Scene.open<SettingsMsg>(64, 860.0, 640.0)
+    let sh = ui.FakeShell {}
+    let dummy = ui.Cmds.new<SettingsMsg>()
+
+    assert s.search_filter == ""
+    assert s.show_clock
+    assert !s.game_mode
+
+    // Cross-section search filter renders matching controls
+    on_settings_msg(mut s, .SearchFilterChanged { q: "mica" }, mut dummy)
+    assert s.search_filter == "mica"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+
+    on_settings_msg(mut s, .SearchFilterChanged { q: "clock" }, mut dummy)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+
+    on_settings_msg(mut s, .SearchFilterChanged { q: "game" }, mut dummy)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+
+    // Non-matching query renders empty state cleanly
+    on_settings_msg(mut s, .SearchFilterChanged { q: "zzzzzz_no_match" }, mut dummy)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+
+    // ClearSearchFilter restores active tab view
+    on_settings_msg(mut s, .ClearSearchFilter, mut dummy)
+    assert s.search_filter == ""
+    assert s.active_tab == 2u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+
+    // ToggleShowClock updates state and mini preview renders both states
+    on_settings_msg(mut s, .SetTab { tab: 1u64 }, mut dummy)
+    on_settings_msg(mut s, .ToggleShowClock, mut dummy)
+    assert !s.show_clock
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+    on_settings_msg(mut s, .ToggleShowClock, mut dummy)
+    assert s.show_clock
+
+    // ToggleGameMode updates state and emits SettingsReq.SetGameMode
+    on_settings_msg(mut s, .ToggleGameMode, mut dummy)
+    assert s.game_mode
+    assert s.pending_req is SettingsReq.SetGameMode { enabled: true }
+    on_settings_msg(mut s, .ToggleGameMode, mut dummy)
+    assert !s.game_mode
+    assert s.pending_req is SettingsReq.SetGameMode { enabled: false }
+
+    // SetTab clears any active search filter so the tab view is clean
+    on_settings_msg(mut s, .SearchFilterChanged { q: "theme" }, mut dummy)
+    on_settings_msg(mut s, .SetTab { tab: 0u64 }, mut dummy)
+    assert s.active_tab == 0u64
+    assert s.search_filter == ""
+
+    // ResetDefaults restores show_clock and game_mode and clears search_filter while keeping active_tab
+    on_settings_msg(mut s, .ToggleShowClock, mut dummy)
+    on_settings_msg(mut s, .ToggleGameMode, mut dummy)
+    on_settings_msg(mut s, .SearchFilterChanged { q: "tray" }, mut dummy)
+    on_settings_msg(mut s, .ResetDefaults, mut dummy)
+    assert s.active_tab == 0u64
+    assert s.search_filter == ""
+    assert s.show_clock
+    assert !s.game_mode
+    assert s.pending_req is SettingsReq.ResetDefaults
+}
+
+test "draw_settings_pane renders standalone across all tabs and slider search results" {
+    let s = SettingsUiState.with_demo_plugins()
+    let w = ui.Scene.open<SettingsMsg>(64, 660.0, 640.0)
+    let sh = ui.FakeShell {}
+    let dummy = ui.Cmds.new<SettingsMsg>()
+
+    // All 4 themes on Appearance tab (exercises width, opacity, max_results labeled sliders)
+    on_settings_msg(mut s, .SetTab { tab: 1u64 }, mut dummy)
+    for ti in 0u64..4u64 {
+        on_settings_msg(mut s, .SetThemeKind { idx: ti }, mut dummy)
+        assert s.theme_idx == ti
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
+    }
+
+    // All remaining tabs standalone
+    for tab in 0u64..6u64 {
+        on_settings_msg(mut s, .SetTab { tab: tab }, mut dummy)
+        assert s.active_tab == tab
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
+    }
+
+    // Search results covering all 4 labeled sliders in Paper Light (3)
+    on_settings_msg(mut s, .SetThemeKind { idx: 3u64 }, mut dummy)
+    on_settings_msg(mut s, .SearchFilterChanged { q: "width" }, mut dummy)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
+    on_settings_msg(mut s, .SearchFilterChanged { q: "opacity" }, mut dummy)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
+    on_settings_msg(mut s, .SearchFilterChanged { q: "max visible" }, mut dummy)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
+    on_settings_msg(mut s, .SearchFilterChanged { q: "delay" }, mut dummy)
+    assert s.search_filter == "delay"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
+}

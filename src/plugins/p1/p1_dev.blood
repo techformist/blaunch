@@ -1,0 +1,875 @@
+namespace blaunch
+
+// First-party Developer Swiss-Army Knife plugin (blaunch.dev).
+// Pure Blood implementations (zero C shims, no unaudited std.crypto):
+//   - Base64 encode/decode (standard RFC 4648 & URL-safe decode)
+//   - JWT header/payload decoder (unverified; auto-detected)
+//   - JSON pretty-print & minify (auto-detected)
+//   - RFC 3986 URL percent-encode / decode
+//   - Unix epoch (s / ms) <-> ISO-8601 UTC via Howard Hinnant civil_from_days
+//   - Deterministic UUID v4 (RFC 4122, seeded via p1_rng_mix)
+//   - UTF-8 <-> Hex encode/decode
+//   - FNV-1a 32/64-bit non-cryptographic checksum + text counts
+
+priv fn p1_dev_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+priv fn p1_dev_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn p1_dev_slice_bytes(src: [u8], start: u64, end: u64) -> str {
+    if start >= end || start >= src.len() { return "" }
+    let hi = std.num.min(end, src.len())
+    std.text.from_utf8_lossy(src[start..hi])
+}
+
+priv fn p1_dev_split_cmd(s: str) -> (str, str) {
+    let t = s.trim()
+    let b = std.bytes.of_str(t)
+    let n = b.len()
+    let sp = n
+    for i in 0..n {
+        if p1_dev_is_ws(b[i]) {
+            sp = i
+            break
+        }
+    }
+    if sp == n {
+        return (p1_ascii_lower_str(t), "")
+    }
+    let cmd = p1_ascii_lower_str(p1_dev_slice_bytes(b.view_of(), 0u64, sp))
+    let rest_start = sp
+    while rest_start < n && p1_dev_is_ws(b[rest_start]) {
+        rest_start += 1u64
+    }
+    let rest = p1_dev_slice_bytes(b.view_of(), rest_start, n)
+    (cmd, rest)
+}
+
+priv fn p1_dev_hex_nibble(n: u8, upper: bool) -> u8 {
+    if n < 10u8 {
+        48u8 + n
+    } else if upper {
+        65u8 + (n - 10u8)
+    } else {
+        97u8 + (n - 10u8)
+    }
+}
+
+priv fn p1_dev_hex_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i32() }
+    -1
+}
+
+priv fn p1_dev_hex_encode_bytes(src: [u8], upper: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(src.len() * 2u64)
+    for i in 0..src.len() {
+        let v = src[i]
+        out.push_byte(p1_dev_hex_nibble((v >> 4) & 0x0Fu8, upper))
+        out.push_byte(p1_dev_hex_nibble(v & 0x0Fu8, upper))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn p1_dev_hex_decode_str(s: str) -> Option<Vec<u8>> {
+    let src = std.bytes.of_str(s)
+    let digits: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < src.len() {
+        if p1_dev_is_ws(src[i]) {
+            i += 1u64
+            continue
+        }
+        // Allow optional leading 0x / 0X prefix.
+        if digits.is_empty() && src[i] == 48u8 && i + 1u64 < src.len() && (src[i + 1u64] == 120u8 || src[i + 1u64] == 88u8) {
+            i += 2u64
+            continue
+        }
+        if p1_dev_hex_val(src[i]) < 0 { return .None }
+        digits.push(src[i])
+        i += 1u64
+    }
+    if digits.is_empty() || (digits.len() % 2u64) != 0u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(digits.len() / 2u64)
+    let j: u64 = 0u64
+    while j < digits.len() {
+        let hi = p1_dev_hex_val(digits[j])
+        let lo = p1_dev_hex_val(digits[j + 1u64])
+        if hi < 0 || lo < 0 { return .None }
+        out.push_byte(((hi << 4) | lo).to_u8())
+        j += 2u64
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn p1_dev_format_u32_hex(v: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let shift = (7u64 - i) * 4u64
+        let nib = ((v >> shift.to_u32()) & 0x0Fu32).to_u8()
+        out.push_byte(p1_dev_hex_nibble(nib, false))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn p1_dev_format_u64_hex(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = ((v >> shift) & 0x0Fu64).to_u8()
+        out.push_byte(p1_dev_hex_nibble(nib, false))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// --- Base64 (RFC 4648 standard & URL-safe) ---
+
+priv fn p1_dev_b64_char(idx: u8, url_safe: bool) -> u8 {
+    if idx < 26u8 { return 65u8 + idx }
+    if idx < 52u8 { return 97u8 + (idx - 26u8) }
+    if idx < 62u8 { return 48u8 + (idx - 52u8) }
+    if idx == 62u8 {
+        return if url_safe { 45u8 } else { 43u8 }
+    }
+    if url_safe { 95u8 } else { 47u8 }
+}
+
+priv fn p1_dev_b64_encode_bytes(src: [u8], url_safe: bool, pad: bool) -> str {
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = src[i].to_u32()
+        let has1 = i + 1u64 < n
+        let has2 = i + 2u64 < n
+        let b1: u32 = if has1 { src[i + 1u64].to_u32() } else { 0u32 }
+        let b2: u32 = if has2 { src[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(p1_dev_b64_char(((triple >> 18) & 0x3Fu32).to_u8(), url_safe))
+        out.push_byte(p1_dev_b64_char(((triple >> 12) & 0x3Fu32).to_u8(), url_safe))
+        if has1 {
+            out.push_byte(p1_dev_b64_char(((triple >> 6) & 0x3Fu32).to_u8(), url_safe))
+        } else if pad {
+            out.push_byte(61u8)
+        }
+        if has2 {
+            out.push_byte(p1_dev_b64_char((triple & 0x3Fu32).to_u8(), url_safe))
+        } else if pad {
+            out.push_byte(61u8)
+        }
+        i += 3u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn p1_dev_b64_val(b: u8) -> i32 {
+    if b >= 65u8 && b <= 90u8 { return (b - 65u8).to_i32() }
+    if b >= 97u8 && b <= 122u8 { return (b - 71u8).to_i32() }
+    if b >= 48u8 && b <= 57u8 { return (b + 4u8).to_i32() }
+    if b == 43u8 || b == 45u8 { return 62 }
+    if b == 47u8 || b == 95u8 { return 63 }
+    -1
+}
+
+priv fn p1_dev_b64_decode_str(s: str) -> Option<Vec<u8>> {
+    let src = std.bytes.of_str(s)
+    let clean: Vec<u8> = []
+    let saw_pad = false
+    let pad_count: u64 = 0u64
+    for i in 0..src.len() {
+        let b = src[i]
+        if p1_dev_is_ws(b) { continue }
+        if b == 61u8 {
+            saw_pad = true
+            pad_count += 1u64
+            if pad_count > 2u64 { return .None }
+            continue
+        }
+        if saw_pad { return .None }
+        if p1_dev_b64_val(b) < 0 { return .None }
+        clean.push(b)
+    }
+    let n = clean.len()
+    let rem = n % 4u64
+    if rem == 1u64 { return .None }
+    if pad_count > 0u64 && ((n + pad_count) % 4u64) != 0u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity((n * 3u64) / 4u64 + 1u64)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let v0 = p1_dev_b64_val(clean[i]).to_u32()
+        let v1 = p1_dev_b64_val(clean[i + 1u64]).to_u32()
+        let v2 = p1_dev_b64_val(clean[i + 2u64]).to_u32()
+        let v3 = p1_dev_b64_val(clean[i + 3u64]).to_u32()
+        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3
+        out.push_byte(((triple >> 16) & 0xFFu32).to_u8())
+        out.push_byte(((triple >> 8) & 0xFFu32).to_u8())
+        out.push_byte((triple & 0xFFu32).to_u8())
+        i += 4u64
+    }
+    if rem == 2u64 {
+        let v0 = p1_dev_b64_val(clean[i]).to_u32()
+        let v1 = p1_dev_b64_val(clean[i + 1u64]).to_u32()
+        out.push_byte((((v0 << 2) | (v1 >> 4)) & 0xFFu32).to_u8())
+    } else if rem == 3u64 {
+        let v0 = p1_dev_b64_val(clean[i]).to_u32()
+        let v1 = p1_dev_b64_val(clean[i + 1u64]).to_u32()
+        let v2 = p1_dev_b64_val(clean[i + 2u64]).to_u32()
+        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6)
+        out.push_byte(((triple >> 16) & 0xFFu32).to_u8())
+        out.push_byte(((triple >> 8) & 0xFFu32).to_u8())
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+// --- URL percent-encoding / decoding (RFC 3986) ---
+
+priv fn p1_dev_is_url_unreserved(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 45u8
+        || b == 95u8
+        || b == 46u8
+        || b == 126u8
+}
+
+priv fn p1_dev_url_encode(s: str) -> str {
+    let src = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(src.len() * 2u64)
+    for i in 0..src.len() {
+        let b = src[i]
+        if p1_dev_is_url_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(p1_dev_hex_nibble((b >> 4) & 0x0Fu8, true))
+            out.push_byte(p1_dev_hex_nibble(b & 0x0Fu8, true))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn p1_dev_url_decode(s: str) -> Option<str> {
+    let src = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        let b = src[i]
+        if b == 37u8 {
+            if i + 2u64 >= src.len() { return .None }
+            let hi = p1_dev_hex_val(src[i + 1u64])
+            let lo = p1_dev_hex_val(src[i + 2u64])
+            if hi < 0 || lo < 0 { return .None }
+            out.push_byte(((hi << 4) | lo).to_u8())
+            i += 3u64
+        } else if b == 43u8 {
+            out.push_byte(32u8)
+            i += 1u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+// --- JSON pretty-print & minify ---
+
+priv fn p1_dev_json_pretty(s: str) -> Option<str> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try {
+        .Some(std.json.format_pretty(t)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn p1_dev_json_minify(s: str) -> str {
+    let src = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let in_str = false
+    let escaped = false
+    for i in 0..src.len() {
+        let b = src[i]
+        if in_str {
+            out.push_byte(b)
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+        } else {
+            if p1_dev_is_ws(b) { continue }
+            out.push_byte(b)
+            if b == 34u8 {
+                in_str = true
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn p1_dev_count_lines(s: str) -> u64 {
+    if s.is_empty() { return 0u64 }
+    let b = std.bytes.of_str(s)
+    let count: u64 = 1u64
+    for i in 0..b.len() {
+        if b[i] == 10u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn p1_dev_count_words(s: str) -> u64 {
+    let b = std.bytes.of_str(s)
+    let in_word = false
+    let count: u64 = 0u64
+    for i in 0..b.len() {
+        if p1_dev_is_ws(b[i]) {
+            in_word = false
+        } else if !in_word {
+            in_word = true
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn p1_dev_count_chars(s: str) -> u64 {
+    let count: u64 = 0u64
+    for _ch in s.chars() {
+        count += 1u64
+    }
+    count
+}
+
+// --- Epoch <-> ISO-8601 UTC (Howard Hinnant civil_from_days) ---
+
+priv fn p1_dev_civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z = z_in + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    (year, m, d)
+}
+
+priv fn p1_dev_push_pad(mut out: std.bytes.Bytes, v: i64, width: u64) {
+    let n = v
+    if n < 0 {
+        out.push_byte(45u8)
+        n = -n
+    }
+    let tmp = std.bytes.Bytes.new()
+    if n == 0 {
+        tmp.push_byte(48u8)
+    } else {
+        while n > 0 {
+            tmp.push_byte((48 + (n % 10)).to_u8())
+            n /= 10
+        }
+    }
+    let w = width
+    while tmp.len() < w {
+        out.push_byte(48u8)
+        w -= 1u64
+    }
+    let tv = tmp.view_of()
+    let i = tv.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(tv[i])
+    }
+}
+
+priv fn p1_dev_format_iso_utc(secs: i64, ms: i64, include_ms: bool, t_sep: bool) -> Option<str> {
+    let secs_per_day: i64 = 86400
+    let days = secs / secs_per_day
+    let rem = secs % secs_per_day
+    if rem < 0 {
+        days -= 1
+        rem += secs_per_day
+    }
+    if days < -36524250 || days > 36524250 { return .None }
+    let (year, month, day) = p1_dev_civil_from_days(days)
+    let hour = rem / 3600
+    let minute = (rem % 3600) / 60
+    let second = rem % 60
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    p1_dev_push_pad(mut out, year, 4u64)
+    out.push_byte(45u8)
+    p1_dev_push_pad(mut out, month, 2u64)
+    out.push_byte(45u8)
+    p1_dev_push_pad(mut out, day, 2u64)
+    out.push_byte(if t_sep { 84u8 } else { 32u8 })
+    p1_dev_push_pad(mut out, hour, 2u64)
+    out.push_byte(58u8)
+    p1_dev_push_pad(mut out, minute, 2u64)
+    out.push_byte(58u8)
+    p1_dev_push_pad(mut out, second, 2u64)
+    if include_ms {
+        out.push_byte(46u8)
+        p1_dev_push_pad(mut out, ms, 3u64)
+    }
+    if t_sep {
+        out.push_byte(90u8)
+    } else {
+        out.push_str(" UTC")
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn p1_dev_is_epoch_auto(s: str) -> bool {
+    let b = std.bytes.of_str(s.trim())
+    if b.is_empty() { return false }
+    let start: u64 = 0u64
+    if b[0] == 45u8 || b[0] == 43u8 {
+        start = 1u64
+    }
+    let digits = b.len() - start
+    if digits < 9u64 || digits > 13u64 { return false }
+    for i in start..b.len() {
+        if !p1_dev_is_digit(b[i]) { return false }
+    }
+    true
+}
+
+priv fn p1_dev_epoch_rows(raw: str) -> Vec<P1Row> {
+    let rows: Vec<P1Row> = []
+    let t = raw.trim()
+    if t.is_empty() {
+        rows.push(p1_copy_row("Usage: dev epoch <unix_ts>", "Convert Unix seconds or milliseconds to ISO-8601 UTC", "EPOCH", "dev epoch 1735689600", 30000, P1_FLAG_MONO))
+        return rows
+    }
+    let ts = std.num.parse_i64(t) catch {
+        Malformed { .. } => {
+            rows.push(p1_copy_row("Invalid timestamp", "Expected integer Unix seconds or milliseconds", "EPOCH", t, 30000, P1_FLAG_MONO))
+            return rows
+        }
+        std.Overflow { .. } => {
+            rows.push(p1_copy_row("Timestamp out of range", "Integer overflow while parsing Unix timestamp", "EPOCH", t, 30000, P1_FLAG_MONO))
+            return rows
+        }
+    }
+    let is_ms = if ts >= 0 { ts >= 100000000000 } else { ts <= -100000000000 }
+    if is_ms {
+        let secs = ts / 1000
+        let ms = ts % 1000
+        if ms < 0 {
+            secs -= 1
+            ms += 1000
+        }
+        if p1_dev_format_iso_utc(secs, ms, true, true) is .Some(iso_ms) {
+            rows.push(p1_copy_row(iso_ms.clone(), "ISO-8601 UTC (from milliseconds)", "EPOCH", iso_ms, 46000, P1_FLAG_MONO))
+        } else {
+            rows.push(p1_copy_row("Timestamp out of supported range", "Cannot format date safely", "EPOCH", t, 30000, P1_FLAG_MONO))
+            return rows
+        }
+        if p1_dev_format_iso_utc(secs, 0, false, true) is .Some(iso_s) {
+            rows.push(p1_copy_row(iso_s.clone(), "ISO-8601 UTC (seconds)", "EPOCH", iso_s, 45000, P1_FLAG_MONO))
+        }
+        let secs_s = "$secs"
+        rows.push(p1_copy_row(secs_s.clone(), "Unix timestamp in seconds", "EPOCH", secs_s, 44000, P1_FLAG_MONO))
+    } else {
+        if p1_dev_format_iso_utc(ts, 0, false, true) is .Some(iso_s) {
+            rows.push(p1_copy_row(iso_s.clone(), "ISO-8601 UTC (from seconds)", "EPOCH", iso_s, 46000, P1_FLAG_MONO))
+        } else {
+            rows.push(p1_copy_row("Timestamp out of supported range", "Cannot format date safely", "EPOCH", t, 30000, P1_FLAG_MONO))
+            return rows
+        }
+        if p1_dev_format_iso_utc(ts, 0, false, false) is .Some(human) {
+            rows.push(p1_copy_row(human.clone(), "UTC date and time", "EPOCH", human, 45000, P1_FLAG_MONO))
+        }
+        if ts >= -9000000000000000 && ts <= 9000000000000000 {
+            let ms_s = "${ts * 1000}"
+            rows.push(p1_copy_row(ms_s.clone(), "Unix timestamp in milliseconds", "EPOCH", ms_s, 44000, P1_FLAG_MONO))
+        }
+    }
+    rows
+}
+
+// --- UUID v4 (RFC 4122, deterministic from seed) ---
+
+priv fn p1_dev_format_uuid(bytes: [u8], upper: bool, dashes: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(if dashes { 36u64 } else { 32u64 })
+    for i in 0..16u64 {
+        if dashes && (i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64) {
+            out.push_byte(45u8)
+        }
+        let v = bytes[i]
+        out.push_byte(p1_dev_hex_nibble((v >> 4) & 0x0Fu8, upper))
+        out.push_byte(p1_dev_hex_nibble(v & 0x0Fu8, upper))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn p1_dev_uuid_rows(seed: u64) -> Vec<P1Row> {
+    let r1 = p1_rng_mix(seed)
+    let r2 = p1_rng_mix(r1 ^ 0xA5A5A5A5A5A5A5A5u64)
+    let bytes: [u8; 16] = [0u8; 16]
+    for i in 0..8u64 {
+        bytes[i] = ((r1 >> (i * 8u64)) & 0xFFu64).to_u8()
+        bytes[i + 8u64] = ((r2 >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+    // RFC 4122 version 4 (0100xxxx) and variant 1 (10xxxxxx).
+    bytes[6] = (bytes[6] & 0x0Fu8) | 0x40u8
+    bytes[8] = (bytes[8] & 0x3Fu8) | 0x80u8
+
+    let lower = p1_dev_format_uuid(bytes, false, true)
+    let upper = p1_dev_format_uuid(bytes, true, true)
+    let compact = p1_dev_format_uuid(bytes, false, false)
+
+    let rows: Vec<P1Row> = []
+    rows.push(p1_copy_row(lower.clone(), "UUID v4 (lowercase, RFC 4122)", "UUID", lower, 46000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(upper.clone(), "UUID v4 (uppercase)", "UUID", upper, 45000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(compact.clone(), "UUID v4 (compact, no dashes)", "UUID", compact, 44000, P1_FLAG_MONO))
+    rows
+}
+
+// --- FNV-1a non-cryptographic checksums ---
+
+@overflow(wrap)
+priv fn p1_dev_fnv1a_32(src: [u8]) -> u32 {
+    let h: u32 = 0x811c9dc5u32
+    for i in 0..src.len() {
+        h = (h ^ src[i].to_u32()) * 0x01000193u32
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn p1_dev_fnv1a_64(src: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0..src.len() {
+        h = (h ^ src[i].to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+priv fn p1_dev_fnv_rows(text: str) -> Vec<P1Row> {
+    let raw = std.bytes.of_str(text)
+    let h32 = p1_dev_format_u32_hex(p1_dev_fnv1a_32(raw.view_of()))
+    let h64 = p1_dev_format_u64_hex(p1_dev_fnv1a_64(raw.view_of()))
+    let n_bytes = raw.len()
+    let n_chars = p1_dev_count_chars(text)
+    let n_words = p1_dev_count_words(text)
+    let n_lines = p1_dev_count_lines(text)
+    let stats = "$n_bytes bytes, $n_chars chars, $n_words words, $n_lines lines"
+
+    let rows: Vec<P1Row> = []
+    rows.push(p1_copy_row(h32.clone(), "FNV-1a 32-bit checksum (non-cryptographic)", "FNV", h32, 46000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(h64.clone(), "FNV-1a 64-bit checksum (non-cryptographic)", "FNV", h64, 45000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(stats.clone(), "Input length and text statistics", "STAT", stats, 44000, P1_FLAG_MONO))
+    rows
+}
+
+// --- JWT detection & decode (unverified!) ---
+
+priv fn p1_dev_is_b64url_segment(seg: str) -> bool {
+    let b = std.bytes.of_str(seg)
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8)
+            || c == 45u8
+            || c == 95u8
+            || c == 61u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn p1_dev_looks_like_jwt(s: str) -> bool {
+    let t = s.trim()
+    if !t.starts_with("eyJ") { return false }
+    let parts = t.split(".")
+    if parts.len() != 3u64 { return false }
+    if parts[0].is_empty() || parts[1].is_empty() { return false }
+    p1_dev_is_b64url_segment(parts[0])
+        && p1_dev_is_b64url_segment(parts[1])
+        && p1_dev_is_b64url_segment(parts[2])
+}
+
+priv fn p1_dev_try_claim_u64(json_bytes: [u8], key: str) -> Option<u64> {
+    try {
+        let cur = std.json.Cursor.new(json_bytes)
+        let fc = cur.field(key)?
+        .Some(fc.as_u64()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn p1_dev_push_jwt_claim_row(mut rows: Vec<P1Row>, json_bytes: [u8], key: str, score: i32) {
+    if p1_dev_try_claim_u64(json_bytes, key) is .Some(val) {
+        if val <= 253402300799u64 {
+            if p1_dev_format_iso_utc(val.to_i64(), 0, false, true) is .Some(iso) {
+                rows.push(p1_copy_row(iso.clone(), "Claim $key (unverified) — Unix $val", "JWT", iso, score, P1_FLAG_MONO))
+            }
+        }
+    }
+}
+
+priv fn p1_dev_jwt_rows(raw: str) -> Vec<P1Row> {
+    let rows: Vec<P1Row> = []
+    let t = raw.trim()
+    if t.is_empty() {
+        rows.push(p1_copy_row("Usage: dev jwt <token>", "Decode JWT header and payload (no signature verification)", "JWT", "dev jwt ", 30000, P1_FLAG_MONO))
+        return rows
+    }
+    let parts = t.split(".")
+    if parts.len() != 3u64 {
+        rows.push(p1_copy_row("Invalid JWT format", "Expected 3 dot-separated base64url segments", "JWT", t, 30000, P1_FLAG_MONO))
+        return rows
+    }
+    let .Some(hdr_bytes) = p1_dev_b64_decode_str(parts[0]) else {
+        rows.push(p1_copy_row("Invalid JWT header encoding", "Segment 1 is not valid base64url", "JWT", t, 30000, P1_FLAG_MONO))
+        return rows
+    }
+    let .Some(pay_bytes) = p1_dev_b64_decode_str(parts[1]) else {
+        rows.push(p1_copy_row("Invalid JWT payload encoding", "Segment 2 is not valid base64url", "JWT", t, 30000, P1_FLAG_MONO))
+        return rows
+    }
+    let hdr_raw = std.text.from_utf8_lossy(hdr_bytes.view_of())
+    let pay_raw = std.text.from_utf8_lossy(pay_bytes.view_of())
+    let hdr_pretty = p1_dev_json_pretty(hdr_raw) ?? hdr_raw.clone()
+    let pay_pretty = p1_dev_json_pretty(pay_raw) ?? pay_raw.clone()
+    let hdr_mini = p1_dev_json_minify(hdr_raw)
+    let pay_mini = p1_dev_json_minify(pay_raw)
+
+    rows.push(p1_copy_row(pay_mini, "Decoded payload (unverified — signature NOT checked)", "JWT", pay_pretty, 46000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(hdr_mini, "Decoded header (unverified)", "JWT", hdr_pretty, 45000, P1_FLAG_MONO))
+
+    p1_dev_push_jwt_claim_row(mut rows, pay_bytes.view_of(), "exp", 44500)
+    p1_dev_push_jwt_claim_row(mut rows, pay_bytes.view_of(), "iat", 44200)
+    p1_dev_push_jwt_claim_row(mut rows, pay_bytes.view_of(), "nbf", 44100)
+
+    let sig_len = parts[2].len()
+    let sig_note = if sig_len == 0u64 {
+        "No signature segment present (unverified)"
+    } else {
+        "Signature NOT verified ($sig_len base64url chars)"
+    }
+    rows.push(p1_copy_row(parts[2].clone(), sig_note, "JWT", parts[2].clone(), 43000, P1_FLAG_MONO))
+    rows
+}
+
+// --- Command handlers ---
+
+priv fn p1_dev_b64_rows(text: str) -> Vec<P1Row> {
+    let rows: Vec<P1Row> = []
+    if text.is_empty() {
+        rows.push(p1_copy_row("Usage: dev b64 <text>", "Encode UTF-8 text to Base64 (RFC 4648)", "B64", "dev b64 hello", 30000, P1_FLAG_MONO))
+        return rows
+    }
+    let raw = std.bytes.of_str(text)
+    let std_enc = p1_dev_b64_encode_bytes(raw.view_of(), false, true)
+    let url_enc = p1_dev_b64_encode_bytes(raw.view_of(), true, false)
+    rows.push(p1_copy_row(std_enc.clone(), "Base64 encoded (standard RFC 4648)", "B64", std_enc, 46000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(url_enc.clone(), "Base64url encoded (no padding)", "B64", url_enc, 45000, P1_FLAG_MONO))
+    rows
+}
+
+priv fn p1_dev_b64d_rows(text: str) -> Vec<P1Row> {
+    let rows: Vec<P1Row> = []
+    let t = text.trim()
+    if t.is_empty() {
+        rows.push(p1_copy_row("Usage: dev b64d <base64>", "Decode standard or URL-safe Base64", "B64", "dev b64d aGVsbG8=", 30000, P1_FLAG_MONO))
+        return rows
+    }
+    let .Some(decoded) = p1_dev_b64_decode_str(t) else {
+        rows.push(p1_copy_row("Invalid Base64 input", "Expected standard or URL-safe Base64 characters", "B64", t, 30000, P1_FLAG_MONO))
+        return rows
+    }
+    let as_utf8 = std.text.from_utf8_slice(decoded.view_of()) catch {
+        Malformed { .. } => {
+            let hex_s = p1_dev_hex_encode_bytes(decoded.view_of(), false)
+            rows.push(p1_copy_row(hex_s.clone(), "Decoded binary bytes (${decoded.len()} bytes, hex)", "B64", hex_s, 46000, P1_FLAG_MONO))
+            return rows
+        }
+    }
+    rows.push(p1_copy_row(as_utf8.clone(), "Base64 decoded (${decoded.len()} bytes, UTF-8)", "B64", as_utf8, 46000, P1_FLAG_MONO))
+    rows
+}
+
+priv fn p1_dev_json_rows(text: str) -> Vec<P1Row> {
+    let rows: Vec<P1Row> = []
+    let t = text.trim()
+    if t.is_empty() {
+        rows.push(p1_copy_row("Usage: dev json <json>", "Pretty-print and minify JSON", "JSON", "dev json {\"a\":1}", 30000, P1_FLAG_MONO))
+        return rows
+    }
+    let .Some(pretty) = p1_dev_json_pretty(t) else {
+        rows.push(p1_copy_row("Invalid JSON", "Check quotes, commas, braces, and brackets", "JSON", t, 30000, P1_FLAG_MONO))
+        return rows
+    }
+    let minified = p1_dev_json_minify(pretty)
+    let lines = p1_dev_count_lines(pretty)
+    let pretty_title = if lines <= 1u64 {
+        pretty.clone()
+    } else {
+        "Pretty JSON ($lines lines, ${pretty.len()} bytes)"
+    }
+    rows.push(p1_copy_row(pretty_title, "Pretty-printed JSON (copies formatted output)", "JSON", pretty, 46000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(minified.clone(), "Minified JSON (${minified.len()} bytes)", "JSON", minified, 45000, P1_FLAG_MONO))
+    rows
+}
+
+priv fn p1_dev_url_rows(text: str) -> Vec<P1Row> {
+    let rows: Vec<P1Row> = []
+    if text.is_empty() {
+        rows.push(p1_copy_row("Usage: dev url <text>", "RFC 3986 percent-encode text", "URL", "dev url hello world", 30000, P1_FLAG_MONO))
+        return rows
+    }
+    let enc = p1_dev_url_encode(text)
+    rows.push(p1_copy_row(enc.clone(), "URL percent-encoded (RFC 3986)", "URL", enc, 46000, P1_FLAG_MONO))
+    rows
+}
+
+priv fn p1_dev_urld_rows(text: str) -> Vec<P1Row> {
+    let rows: Vec<P1Row> = []
+    if text.is_empty() {
+        rows.push(p1_copy_row("Usage: dev urld <encoded>", "Percent-decode URL text (+ decoded as space)", "URL", "dev urld hello%20world", 30000, P1_FLAG_MONO))
+        return rows
+    }
+    let .Some(dec) = p1_dev_url_decode(text) else {
+        rows.push(p1_copy_row("Invalid percent-encoding", "Expected valid %XX hexadecimal escape sequences", "URL", text, 30000, P1_FLAG_MONO))
+        return rows
+    }
+    rows.push(p1_copy_row(dec.clone(), "URL percent-decoded", "URL", dec, 46000, P1_FLAG_MONO))
+    rows
+}
+
+priv fn p1_dev_hex_rows(text: str) -> Vec<P1Row> {
+    let rows: Vec<P1Row> = []
+    if text.is_empty() {
+        rows.push(p1_copy_row("Usage: dev hex <text>", "Encode UTF-8 text as hexadecimal", "HEX", "dev hex hello", 30000, P1_FLAG_MONO))
+        return rows
+    }
+    let raw = std.bytes.of_str(text)
+    let lo = p1_dev_hex_encode_bytes(raw.view_of(), false)
+    let hi = p1_dev_hex_encode_bytes(raw.view_of(), true)
+    rows.push(p1_copy_row(lo.clone(), "Hex encoded (lowercase, ${raw.len()} bytes)", "HEX", lo, 46000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(hi.clone(), "Hex encoded (uppercase)", "HEX", hi, 45000, P1_FLAG_MONO))
+    rows
+}
+
+priv fn p1_dev_unhex_rows(text: str) -> Vec<P1Row> {
+    let rows: Vec<P1Row> = []
+    let t = text.trim()
+    if t.is_empty() {
+        rows.push(p1_copy_row("Usage: dev unhex <hex>", "Decode hexadecimal string to UTF-8 text", "HEX", "dev unhex 68656c6c6f", 30000, P1_FLAG_MONO))
+        return rows
+    }
+    let .Some(decoded) = p1_dev_hex_decode_str(t) else {
+        rows.push(p1_copy_row("Invalid hex string", "Expected even number of hexadecimal digits (optional 0x prefix)", "HEX", t, 30000, P1_FLAG_MONO))
+        return rows
+    }
+    let as_utf8 = std.text.from_utf8_slice(decoded.view_of()) catch {
+        Malformed { .. } => {
+            rows.push(p1_copy_row("Decoded bytes are not valid UTF-8", "${decoded.len()} raw bytes decoded", "HEX", t, 30000, P1_FLAG_MONO))
+            return rows
+        }
+    }
+    rows.push(p1_copy_row(as_utf8.clone(), "Hex decoded (${decoded.len()} bytes, UTF-8)", "HEX", as_utf8, 46000, P1_FLAG_MONO))
+    rows
+}
+
+priv fn p1_dev_quick_help_rows() -> Vec<P1Row> {
+    let sample_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkFkYSIsImlhdCI6MTczNTY4OTYwMH0.sig"
+    let rows: Vec<P1Row> = []
+    rows.push(p1_query_row("dev uuid", "Generate deterministic UUID v4 variants", "DEV", "dev uuid", 46000))
+    rows.push(p1_query_row("dev b64 hello", "Base64 encode text (RFC 4648)", "DEV", "dev b64 hello", 45500))
+    rows.push(p1_query_row("dev b64d aGVsbG8=", "Base64 decode standard or URL-safe text", "DEV", "dev b64d aGVsbG8=", 45000))
+    rows.push(p1_query_row("dev epoch 1735689600", "Convert Unix seconds or ms to ISO-8601 UTC", "DEV", "dev epoch 1735689600", 44500))
+    rows.push(p1_query_row("dev json {\"a\":1}", "Pretty-print and minify JSON", "DEV", "dev json {\"a\":1}", 44000))
+    rows.push(p1_query_row("dev jwt <sample>", "Decode JWT header and payload (unverified)", "DEV", "dev jwt $sample_jwt", 43500))
+    rows.push(p1_query_row("dev url hello world", "RFC 3986 URL percent-encode text", "DEV", "dev url hello world", 43000))
+    rows.push(p1_query_row("dev hex hello", "Encode UTF-8 text to hexadecimal", "DEV", "dev hex hello", 42500))
+    rows.push(p1_query_row("dev fnv hello", "FNV-1a 32/64-bit checksum and text stats", "DEV", "dev fnv hello", 42000))
+    rows
+}
+
+pub fn p1_dev_query(arg: str, seed: u64) -> Vec<P1Row> {
+    let trimmed = arg.trim()
+    if trimmed.is_empty() {
+        return p1_dev_quick_help_rows()
+    }
+
+    let (cmd, rest) = p1_dev_split_cmd(trimmed)
+    if cmd == "b64" || cmd == "base64" {
+        return p1_dev_b64_rows(rest)
+    }
+    if cmd == "b64d" || cmd == "unb64" {
+        return p1_dev_b64d_rows(rest)
+    }
+    if cmd == "jwt" {
+        return p1_dev_jwt_rows(rest)
+    }
+    if cmd == "json" {
+        return p1_dev_json_rows(rest)
+    }
+    if cmd == "url" {
+        return p1_dev_url_rows(rest)
+    }
+    if cmd == "urld" {
+        return p1_dev_urld_rows(rest)
+    }
+    if cmd == "epoch" {
+        return p1_dev_epoch_rows(rest)
+    }
+    if cmd == "uuid" {
+        return p1_dev_uuid_rows(seed)
+    }
+    if cmd == "hex" {
+        return p1_dev_hex_rows(rest)
+    }
+    if cmd == "unhex" {
+        return p1_dev_unhex_rows(rest)
+    }
+    if cmd == "fnv" {
+        return p1_dev_fnv_rows(rest)
+    }
+
+    // Smart auto-detection when no explicit subcommand was given.
+    if p1_dev_looks_like_jwt(trimmed) {
+        return p1_dev_jwt_rows(trimmed)
+    }
+    if trimmed.starts_with("{") || trimmed.starts_with("[") {
+        return p1_dev_json_rows(trimmed)
+    }
+    if p1_dev_is_epoch_auto(trimmed) {
+        return p1_dev_epoch_rows(trimmed)
+    }
+
+    // Helpful fallback: quick conversions on raw text.
+    let raw = std.bytes.of_str(trimmed)
+    let b64 = p1_dev_b64_encode_bytes(raw.view_of(), false, true)
+    let url = p1_dev_url_encode(trimmed)
+    let hex = p1_dev_hex_encode_bytes(raw.view_of(), false)
+    let h32 = p1_dev_format_u32_hex(p1_dev_fnv1a_32(raw.view_of()))
+    let rows: Vec<P1Row> = []
+    rows.push(p1_copy_row(b64.clone(), "Base64 encoded (standard RFC 4648)", "B64", b64, 42000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(url.clone(), "URL percent-encoded (RFC 3986)", "URL", url, 41000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(hex.clone(), "Hex encoded (lowercase)", "HEX", hex, 40000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(h32.clone(), "FNV-1a 32-bit checksum (non-cryptographic)", "FNV", h32, 39000, P1_FLAG_MONO))
+    rows
+}

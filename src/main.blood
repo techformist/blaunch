@@ -1,0 +1,375 @@
+namespace blaunch
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, blaunch.os.BLaunchOs } { blaunch.app.run() }
+}
+
+fn word_break(c: u16) -> bool {
+    c == 32 || c == 45 || c == 46 || c == 47 || c == 92 || c == 95
+}
+
+@export("blaunch_rank")
+pub fn rank(query: [u16], name: [u16]) -> i32 {
+    if query.is_empty() { return 1 }
+    if query.len() > name.len() { return 0 }
+    let penalty = std.num.min(name.len(), 512).to_i32()
+    let score: i32 = 0
+    for start in 0..(name.len() - query.len() + 1) {
+        let i: u64 = 0
+        while i < query.len() && query[i] == name[start + i] {
+            i = i + 1
+        }
+        if i == query.len() {
+            if start == 0 {
+                if query.len() == name.len() { return 50000 }
+                return 40000 - penalty
+            }
+            let offset = std.num.min(start, 512).to_i32()
+            let base: i32 = if word_break(name[start - 1]) { 30000 } else { 20000 }
+            score = std.num.max(score, base - offset - penalty)
+        }
+    }
+    if score > 0 { return score }
+    let matched: u64 = 0
+    let first: u64 = 0
+    for i in 0..name.len() {
+        if name[i] == query[matched] {
+            if matched == 0 { first = i }
+            matched = matched + 1
+            if matched == query.len() {
+                let skips = std.num.min(i + 1 - first - matched, 512).to_i32()
+                return 10000 - skips * 4 - std.num.min(first, 512).to_i32() - penalty
+            }
+        }
+    }
+    0
+}
+
+@export("blaunch_valid_trigger")
+pub fn valid_trigger(trigger: [u16]) -> i32 {
+    if trigger.len() < 2 || trigger.len() > 64 || trigger[0] != 59 { return 0 }
+    for i in 1..trigger.len() {
+        let c = trigger[i]
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+             (c >= 48 && c <= 57) || c == 45 || c == 95) { return 0 }
+    }
+    1
+}
+
+fn is_ascii_alpha(c: u16) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn is_scheme_char(c: u16) -> bool {
+    is_ascii_alpha(c) || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46
+}
+
+fn to_lower_ascii(c: u16) -> u16 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+@export("blaunch_valid_command_name")
+pub fn valid_command_name(name: [u16]) -> i32 {
+    if name.len() < 1 || name.len() > 128 { return 0 }
+    let has_visible = false
+    for i in 0..name.len() {
+        let c = name[i]
+        if c < 32 || c == 127 { return 0 }
+        if c != 32 { has_visible = true }
+    }
+    if has_visible { 1 } else { 0 }
+}
+
+@export("blaunch_is_adhoc_input")
+pub fn is_adhoc_input(query: [u16]) -> i32 {
+    if query.is_empty() { return 0 }
+    // Explicit shell command prefix: ">ipconfig"
+    if query[0] == 62 {
+        for i in 1..query.len() {
+            if query[i] != 32 { return 1 }
+        }
+        return 0
+    }
+    // UNC path: "\\server\share"
+    if query.len() >= 3 && query[0] == 92 && query[1] == 92 && query[2] != 92 && query[2] != 32 {
+        return 1
+    }
+    // Windows drive path: "C:\..." or "C:/..."
+    if query.len() >= 3 && is_ascii_alpha(query[0]) && query[1] == 58 &&
+       (query[2] == 92 || query[2] == 47) {
+        return 1
+    }
+    // URI scheme: "https://...", "vscode://...", "mailto:...", "ms-settings:..."
+    if !is_ascii_alpha(query[0]) { return 0 }
+    let colon: u64 = 0
+    for i in 1..query.len() {
+        let c = query[i]
+        if c == 58 {
+            colon = i
+            break
+        }
+        if !is_scheme_char(c) { return 0 }
+    }
+    if colon < 2 || colon + 1 >= query.len() { return 0 }
+    if colon + 3 < query.len() && query[colon + 1] == 47 && query[colon + 2] == 47 {
+        return 1
+    }
+    // Special colon-only schemes: "mailto:a@b", "ms-settings:display"
+    if colon == 6 &&
+       to_lower_ascii(query[0]) == 109 &&
+       to_lower_ascii(query[1]) == 97 &&
+       to_lower_ascii(query[2]) == 105 &&
+       to_lower_ascii(query[3]) == 108 &&
+       to_lower_ascii(query[4]) == 116 &&
+       to_lower_ascii(query[5]) == 111 {
+        return 1
+    }
+    if colon >= 4 &&
+       to_lower_ascii(query[0]) == 109 &&
+       to_lower_ascii(query[1]) == 115 &&
+       query[2] == 45 {
+        return 1
+    }
+    0
+}
+
+@export("blaunch_fuzzy_match_mask")
+pub fn fuzzy_match_mask(query: [u16], name: [u16], mut mask: [u8]) -> i32 {
+    let clear_len = std.num.min(mask.len(), name.len())
+    for i in 0..clear_len {
+        mask[i] = 0
+    }
+    if query.is_empty() || query.len() > name.len() { return 0 }
+    let penalty = std.num.min(name.len(), 512).to_i32()
+    let best_score: i32 = 0
+    let best_start: u64 = 0
+    for start in 0..(name.len() - query.len() + 1) {
+        let i: u64 = 0
+        while i < query.len() && query[i] == name[start + i] {
+            i = i + 1
+        }
+        if i == query.len() {
+            if start == 0 {
+                best_start = 0
+                best_score = if query.len() == name.len() { 50000 } else { 40000 - penalty }
+                break
+            }
+            let offset = std.num.min(start, 512).to_i32()
+            let base: i32 = if word_break(name[start - 1]) { 30000 } else { 20000 }
+            let cand = base - offset - penalty
+            if cand > best_score {
+                best_score = cand
+                best_start = start
+            }
+        }
+    }
+    if best_score > 0 {
+        let count: i32 = 0
+        for i in 0..query.len() {
+            let idx = best_start + i
+            if idx < mask.len() {
+                mask[idx] = 1
+                count = count + 1
+            }
+        }
+        return count
+    }
+    let matched: u64 = 0
+    for i in 0..name.len() {
+        if name[i] == query[matched] {
+            matched = matched + 1
+            if matched == query.len() {
+                let m: u64 = 0
+                let count: i32 = 0
+                for j in 0..name.len() {
+                    if name[j] == query[m] {
+                        if j < mask.len() {
+                            mask[j] = 1
+                            count = count + 1
+                        }
+                        m = m + 1
+                        if m == query.len() { break }
+                    }
+                }
+                return count
+            }
+        }
+    }
+    0
+}
+
+priv fn match_token_ci(s: [u16], start: u64, token_lower: [u16]) -> bool {
+    if start + token_lower.len() > s.len() { return false }
+    for i in 0..token_lower.len() {
+        if to_lower_ascii(s[start + i]) != token_lower[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn append_u16(src: [u16], mut out: [u16], written: u64) -> u64 {
+    let w = written
+    for i in 0..src.len() {
+        if w >= out.len() { break }
+        out[w] = src[i]
+        w = w + 1
+    }
+    w
+}
+
+@export("blaunch_expand_template")
+pub fn expand_template(
+    tmpl: [u16],
+    date_str: [u16],
+    time_str: [u16],
+    clip_str: [u16],
+    mut out: [u16],
+    mut cursor_from_end: [i32],
+) -> i32 {
+    // "{date}", "{time}", "{clipboard}", "{cursor}"
+    let tok_date: [u16; 6] = [123, 100, 97, 116, 101, 125]
+    let tok_time: [u16; 6] = [123, 116, 105, 109, 101, 125]
+    let tok_clip: [u16; 11] = [123, 99, 108, 105, 112, 98, 111, 97, 114, 100, 125]
+    let tok_cursor: [u16; 8] = [123, 99, 117, 114, 115, 111, 114, 125]
+    let pos: u64 = 0
+    let written: u64 = 0
+    let has_cursor = false
+    let cursor_idx: u64 = 0
+    while pos < tmpl.len() {
+        if tmpl[pos] == 123 {
+            if match_token_ci(tmpl, pos, tok_date) {
+                written = append_u16(date_str, mut out, written)
+                pos = pos + 6
+                continue
+            }
+            if match_token_ci(tmpl, pos, tok_time) {
+                written = append_u16(time_str, mut out, written)
+                pos = pos + 6
+                continue
+            }
+            if match_token_ci(tmpl, pos, tok_clip) {
+                written = append_u16(clip_str, mut out, written)
+                pos = pos + 11
+                continue
+            }
+            if match_token_ci(tmpl, pos, tok_cursor) {
+                if !has_cursor {
+                    has_cursor = true
+                    cursor_idx = written
+                }
+                pos = pos + 8
+                continue
+            }
+        }
+        if written < out.len() {
+            out[written] = tmpl[pos]
+            written = written + 1
+        }
+        pos = pos + 1
+    }
+    if cursor_from_end.len() > 0 {
+        if has_cursor {
+            cursor_from_end[0] = (written - cursor_idx).to_i32()
+        } else {
+            cursor_from_end[0] = -1
+        }
+    }
+    written.to_i32()
+}
+
+priv fn is_app_word_boundary(c: u16) -> bool {
+    c == 32 || c == 45 || c == 95 || c == 40 || c == 41 || c == 47 || c == 92 || c == 58 || c == 46
+}
+
+priv fn eq_u16_ci(a: [u16], lower: [u16]) -> bool {
+    if a.len() != lower.len() { return false }
+    for i in 0..a.len() {
+        if to_lower_ascii(a[i]) != lower[i] { return false }
+    }
+    true
+}
+
+priv fn starts_u16_ci(a: [u16], prefix_lower: [u16]) -> bool {
+    if a.len() < prefix_lower.len() { return false }
+    for i in 0..prefix_lower.len() {
+        if to_lower_ascii(a[i]) != prefix_lower[i] { return false }
+    }
+    true
+}
+
+priv fn ends_u16_ci(a: [u16], suffix_lower: [u16]) -> bool {
+    if a.len() < suffix_lower.len() { return false }
+    let off = a.len() - suffix_lower.len()
+    for i in 0..suffix_lower.len() {
+        if to_lower_ascii(a[off + i]) != suffix_lower[i] { return false }
+    }
+    true
+}
+
+priv fn contains_u16_ci(a: [u16], needle_lower: [u16]) -> bool {
+    if needle_lower.is_empty() || a.len() < needle_lower.len() { return false }
+    for start in 0..(a.len() - needle_lower.len() + 1) {
+        if match_token_ci(a, start, needle_lower) { return true }
+    }
+    false
+}
+
+priv fn contains_word_ci(a: [u16], word_lower: [u16]) -> bool {
+    if word_lower.is_empty() || a.len() < word_lower.len() { return false }
+    for start in 0..(a.len() - word_lower.len() + 1) {
+        let left_ok = start == 0 || is_app_word_boundary(a[start - 1])
+        let end = start + word_lower.len()
+        let right_ok = end == a.len() || is_app_word_boundary(a[end])
+        if left_ok && right_ok && match_token_ci(a, start, word_lower) {
+            return true
+        }
+    }
+    false
+}
+
+// Filters out junk / non-launchable Start Menu entries (uninstallers, docs, readme, etc.)
+// so the launcher stays focused on apps people actually open.
+@export("blaunch_should_index_app")
+pub fn should_index_app(name: [u16]) -> i32 {
+    if name.is_empty() { return 0 }
+    // Trim leading/trailing spaces
+    let lo: u64 = 0
+    while lo < name.len() && (name[lo] == 32 || name[lo] == 9) { lo = lo + 1 }
+    if lo >= name.len() { return 0 }
+    let hi: u64 = name.len()
+    while hi > lo && (name[hi - 1] == 32 || name[hi - 1] == 9) { hi = hi - 1 }
+    let s = name[lo..hi]
+    if s.len() == 1 && s[0] < 32 { return 0 }
+
+    // Uninstall / uninstaller / "remove ..."
+    if contains_word_ci(s, [117, 110, 105, 110, 115, 116, 97, 108, 108]) { return 0 }
+    if contains_word_ci(s, [117, 110, 105, 110, 115, 116, 97, 108, 108, 101, 114]) { return 0 }
+    if starts_u16_ci(s, [114, 101, 109, 111, 118, 101, 32]) { return 0 }
+
+    // Website / visit / homepage / license / credits / faq
+    if starts_u16_ci(s, [118, 105, 115, 105, 116, 32]) { return 0 }
+    if eq_u16_ci(s, [119, 101, 98, 115, 105, 116, 101]) || ends_u16_ci(s, [32, 119, 101, 98, 115, 105, 116, 101]) { return 0 }
+    if contains_u16_ci(s, [104, 111, 109, 101, 32, 112, 97, 103, 101]) || contains_u16_ci(s, [104, 111, 109, 101, 112, 97, 103, 101]) { return 0 }
+    if eq_u16_ci(s, [108, 105, 99, 101, 110, 115, 101]) || ends_u16_ci(s, [32, 108, 105, 99, 101, 110, 115, 101]) || contains_u16_ci(s, [108, 105, 99, 101, 110, 115, 101, 32, 97, 103, 114, 101, 101, 109, 101, 110, 116]) { return 0 }
+    if eq_u16_ci(s, [99, 114, 101, 100, 105, 116, 115]) { return 0 }
+    if eq_u16_ci(s, [102, 97, 113]) || ends_u16_ci(s, [32, 102, 97, 113]) { return 0 }
+
+    // Readme / release notes / changelog
+    if starts_u16_ci(s, [114, 101, 97, 100, 109, 101]) || ends_u16_ci(s, [32, 114, 101, 97, 100, 109, 101]) || eq_u16_ci(s, [114, 101, 97, 100, 32, 109, 101]) { return 0 }
+    if contains_u16_ci(s, [114, 101, 108, 101, 97, 115, 101, 32, 110, 111, 116, 101, 115]) { return 0 }
+    if contains_u16_ci(s, [99, 104, 97, 110, 103, 101, 108, 111, 103]) || contains_u16_ci(s, [99, 104, 97, 110, 103, 101, 32, 108, 111, 103]) { return 0 }
+
+    // Docs / manuals / guides / help
+    if eq_u16_ci(s, [100, 111, 99, 117, 109, 101, 110, 116, 97, 116, 105, 111, 110]) || ends_u16_ci(s, [32, 100, 111, 99, 117, 109, 101, 110, 116, 97, 116, 105, 111, 110]) { return 0 }
+    if eq_u16_ci(s, [100, 111, 99, 115]) || ends_u16_ci(s, [32, 100, 111, 99, 115]) { return 0 }
+    if eq_u16_ci(s, [109, 97, 110, 117, 97, 108]) || ends_u16_ci(s, [32, 109, 97, 110, 117, 97, 108]) || ends_u16_ci(s, [32, 109, 97, 110, 117, 97, 108, 115]) { return 0 }
+    if eq_u16_ci(s, [117, 115, 101, 114, 32, 103, 117, 105, 100, 101]) || ends_u16_ci(s, [32, 117, 115, 101, 114, 32, 103, 117, 105, 100, 101]) { return 0 }
+    if eq_u16_ci(s, [104, 101, 108, 112]) || ends_u16_ci(s, [32, 104, 101, 108, 112]) || ends_u16_ci(s, [32, 104, 101, 108, 112, 32, 102, 105, 108, 101]) || contains_u16_ci(s, [111, 110, 108, 105, 110, 101, 32, 104, 101, 108, 112]) { return 0 }
+
+    // Bug reports / update checkers / donate / support forum
+    if contains_u16_ci(s, [114, 101, 112, 111, 114, 116, 32, 97, 32, 98, 117, 103]) || contains_u16_ci(s, [98, 117, 103, 32, 114, 101, 112, 111, 114, 116]) { return 0 }
+    if contains_u16_ci(s, [99, 104, 101, 99, 107, 32, 102, 111, 114, 32, 117, 112, 100, 97, 116, 101, 115]) || contains_u16_ci(s, [117, 112, 100, 97, 116, 101, 32, 99, 104, 101, 99, 107, 101, 114]) { return 0 }
+    if contains_word_ci(s, [100, 111, 110, 97, 116, 101]) || contains_u16_ci(s, [115, 117, 112, 112, 111, 114, 116, 32, 102, 111, 114, 117, 109]) { return 0 }
+    1
+}

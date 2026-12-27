@@ -1,0 +1,48 @@
+namespace blaunch
+
+test "parse_plugin_manifest handles ActionKeyword, ActionKeywords array, case-insensitivity, and invalid JSON" {
+    let j1 = std.bytes.of_str("{\"ID\":\"my.plugin\",\"Name\":\"Demo\",\"Description\":\"Desc\",\"Author\":\"Me\",\"Version\":\"1.0.0\",\"Language\":\"python\",\"ExecuteFileName\":\"main.py\",\"ActionKeyword\":\"dm\"}")
+    let m1 = parse_plugin_manifest(j1.view_of())
+    assert m1 is .Some(p) && p.id == "my.plugin" && p.name == "Demo" && p.action_keyword == "dm" && p.language == "python" && p.execute_file == "main.py"
+
+    let j2 = std.bytes.of_str("{\"id\":\"kw.arr\",\"name\":\"Arr\",\"ActionKeywords\":[\"ka\",\"kb\"]}")
+    let m2 = parse_plugin_manifest(j2.view_of())
+    assert m2 is .Some(p) && p.action_keyword == "ka"
+
+    let j3 = std.bytes.of_str("{\"id\":\"default.kw\"}")
+    let m3 = parse_plugin_manifest(j3.view_of())
+    assert m3 is .Some(p) && p.action_keyword == "*"
+
+    assert parse_plugin_manifest(std.bytes.of_str("[]").view_of()).is_none()
+    assert parse_plugin_manifest(std.bytes.of_str("{bad").view_of()).is_none()
+}
+
+test "encode_rpc_request escapes quotes and control characters via std.json" {
+    let req = encode_rpc_request("query", "hi \"world\"\nline2")
+    assert req == "{\"method\":\"query\",\"parameters\":[\"hi \\\"world\\\"\\nline2\"]}"
+}
+
+test "parse_rpc_results handles noisy stdout prefix, Score, ContextData, and JsonRPCAction" {
+    let raw = std.bytes.of_str("debug log\n{\"result\":[{\"Title\":\"Open\",\"SubTitle\":\"Desc\",\"Score\":1234,\"AutoCompleteText\":\"op\",\"ContextData\":{\"id\":7},\"JsonRPCAction\":{\"method\":\"openUrl\",\"parameters\":[\"https://example.com\"],\"dontHideAfterAction\":true}},{\"Title\":\"\"}]}")
+    let res = parse_rpc_results(raw.view_of())
+    assert res.len() == 1u64
+    assert res[0].title == "Open"
+    assert res[0].subtitle == "Desc"
+    assert res[0].score == 1234
+    assert res[0].autocomplete == "op"
+    assert res[0].dont_hide
+    assert res[0].rpc_method == "openUrl"
+    assert res[0].rpc_params_raw == "[\"https://example.com\"]"
+    assert res[0].context_data_raw == "{\"id\":7}"
+}
+
+test "parse_host_rpc_params extracts string and bool second parameter" {
+    let p1 = parse_host_rpc_params(std.bytes.of_str("[\"https://example.com\",\"--flag\"]").view_of())
+    assert p1.arg0 == "https://example.com"
+    assert p1.arg1 == "--flag"
+    assert !p1.bool1
+
+    let p2 = parse_host_rpc_params(std.bytes.of_str("[\"calc 2+2\",true]").view_of())
+    assert p2.arg0 == "calc 2+2"
+    assert p2.bool1
+}

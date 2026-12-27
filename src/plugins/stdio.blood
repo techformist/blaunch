@@ -1,0 +1,186 @@
+namespace blaunch
+
+// Out-of-process 3P plugin JSON-RPC stdio runner via Blood std.sys.spawn_io / IoChild.
+// Replaces manual CreatePipe / CreateProcessW / PeekNamedPipe / Job Object loop in native/plugins.c.
+// On Windows with detached: false, std.sys.IoChild owns a kill-on-close Job Object for the child tree.
+
+// Zero `needs`: provides SystemProcess + Unsafe internally so C can call it directly.
+// Polls optional `shutdown_ptr` and `latest_gen_ptr` (aligned int32_t* from C) every 25ms.
+
+priv fn split_nul_args(args_u8: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if args_u8.is_empty() { return out }
+    let start: u64 = 0u64
+    for i in 0..args_u8.len() {
+        if args_u8[i] == 0u8 {
+            if i > start {
+                out.push(std.text.from_utf8_lossy(args_u8[start..i]))
+            }
+            start = i + 1u64
+        }
+    }
+    if start < args_u8.len() {
+        out.push(std.text.from_utf8_lossy(args_u8[start..args_u8.len()]))
+    }
+    out
+}
+
+pub fn run_plugin_stdio(
+    program: str,
+    move args: Vec<str>,
+    cwd: str,
+    request_u8: [u8],
+    timeout_ms: u64,
+    max_stdout_bytes: u64,
+    cancel_fn: () -> bool,
+) -> Option<Vec<u8>> needs { std.sys.Process } {
+    if program.is_empty() || max_stdout_bytes == 0u64 { return .None }
+    let timeout_ns: u64 = if timeout_ms == 0u64 { 0u64 } else { timeout_ms * 1_000_000u64 }
+    let started = std.perf.now_ns()
+    let cmd = std.sys.Command {
+        program: program.clone()
+        args: move args
+        cwd: cwd.clone()
+        env: .None
+        stdout: .Capture
+        stderr: .MergeStdout
+        timeout_ns: timeout_ns
+        raw_win_args: .None
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: .MergeStdout
+        own_group: false
+        reset_sigpipe: false
+        detached: false
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => return .None
+    }
+
+    // Write JSON-RPC request + newline, then close stdin to send EOF.
+    let write_ok = true
+    if !request_u8.is_empty() {
+        std.sys.IoChild.write_all(mut child, request_u8) catch {
+            std.sys.IoError { .. } => { write_ok = false }
+        }
+    }
+    if write_ok {
+        let nl: [u8; 1] = [10u8]
+        std.sys.IoChild.write_all(mut child, nl) catch {
+            std.sys.IoError { .. } => { write_ok = false }
+        }
+    }
+    std.sys.IoChild.close_stdin(mut child)
+
+    if !write_ok {
+        std.sys.IoChild.abort(move child)
+        return .None
+    }
+
+    let collected = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let aborted = false
+    let slice_ns: u64 = 25_000_000u64
+
+    while true {
+        if cancel_fn() {
+            aborted = true
+            break
+        }
+        if timeout_ns > 0u64 && (std.perf.now_ns() - started) >= timeout_ns {
+            aborted = true
+            break
+        }
+        chunk.clear()
+        let got = std.sys.IoChild.read_stdout_within(mut child, mut chunk, slice_ns) catch {
+            e => {
+                if e.kind == .TimedOut {
+                    continue
+                }
+                aborted = true
+                break
+            }
+        }
+        if got == 0u64 {
+            break
+        }
+        let rem = if collected.len() < max_stdout_bytes { max_stdout_bytes - collected.len() } else { 0u64 }
+        if rem == 0u64 {
+            break
+        }
+        let cv = chunk.view_of()
+        let take = std.num.min(cv.len(), rem)
+        collected.push_bytes(cv[0..take])
+        if collected.len() >= max_stdout_bytes {
+            break
+        }
+    }
+
+    if aborted {
+        std.sys.IoChild.abort(move child)
+        return .None
+    }
+    let _exit = std.sys.IoChild.close_exit(move child) catch {
+        std.sys.IoError { .. } => {
+            return .None
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move collected))
+}
+
+// Returns bytes written into `out_u8` (excluding trailing NUL) on success, or -1 on error/timeout/cancel.
+@export("blaunch_run_plugin_stdio")
+pub fn run_plugin_stdio_c(
+    program_u8: [u8],
+    args_u8: [u8],
+    cwd_u8: [u8],
+    req_u8: [u8],
+    timeout_ms: u32,
+    max_stdout_bytes: u32,
+    cancel_gen: u32,
+    check_gen: i32,
+    shutdown_ptr: Option<std.ffi.Ptr<i32>>,
+    latest_gen_ptr: Option<std.ffi.Ptr<i32>>,
+    mut out_u8: [u8],
+) -> i32 {
+    if out_u8.is_empty() { return -1 }
+    out_u8[0] = 0u8
+    let program = std.text.from_utf8_lossy(program_u8)
+    let args = split_nul_args(args_u8)
+    let cwd = std.text.from_utf8_lossy(cwd_u8)
+    let cap = std.num.min(max_stdout_bytes.to_u64(), out_u8.len() - 1u64)
+    if cap == 0u64 { return -1 }
+
+    let res = provide { std.sys.SystemProcess, std.Unsafe } {
+        run_plugin_stdio(
+            program,
+            move args,
+            cwd,
+            req_u8,
+            timeout_ms.to_u64(),
+            cap,
+            || {
+                let sd = match shutdown_ptr {
+                    .Some(p) => std.ffi.Ptr.read(p) != 0
+                    .None => false
+                }
+                if sd { return true }
+                if check_gen != 0 {
+                    match latest_gen_ptr {
+                        .Some(p) => std.ffi.Ptr.read(p).to_u32() != cancel_gen
+                        .None => false
+                    }
+                } else {
+                    false
+                }
+            },
+        )
+    }
+    let .Some(bytes) = res else { return -1 }
+    let n = std.num.min(bytes.len(), out_u8.len() - 1u64)
+    for i in 0..n { out_u8[i] = bytes[i] }
+    out_u8[n] = 0u8
+    n.to_i32()
+}

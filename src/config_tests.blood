@@ -1,0 +1,194 @@
+namespace blaunch
+
+test "clamp_int bounds values inclusively" {
+    assert clamp_int(5, 1, 10) == 5
+    assert clamp_int(-2, 1, 10) == 1
+    assert clamp_int(99, 1, 10) == 10
+    assert clamp_int(1, 1, 10) == 1
+    assert clamp_int(10, 1, 10) == 10
+}
+
+test "parse_bool accepts true/false/yes/no/1/0 case-insensitively and preserves fallback" {
+    assert parse_bool([116, 114, 117, 101], 0) == 1
+    assert parse_bool([84, 82, 85, 69], 0) == 1
+    assert parse_bool([89, 101, 115], 0) == 1
+    assert parse_bool([49], 0) == 1
+    assert parse_bool([102, 97, 108, 115, 101], 1) == 0
+    assert parse_bool([78, 79], 1) == 0
+    assert parse_bool([48], 1) == 0
+    assert parse_bool([109, 97, 121, 98, 101], 1) == 1
+    assert parse_bool([109, 97, 121, 98, 101], 0) == 0
+    assert parse_bool([], 1) == 1
+}
+
+test "parse_int handles whitespace, signs, prefixes, clamping, and invalid input" {
+    let out: [i32; 1] = [0]
+    assert parse_int([52, 50], mut out) == 1
+    assert out[0] == 42
+    assert parse_int([32, 9, 45, 49, 50, 51], mut out) == 1
+    assert out[0] == -123
+    assert parse_int([43, 55, 112, 120], mut out) == 1
+    assert out[0] == 7
+    assert parse_int([57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57], mut out) == 1
+    assert out[0] == 2147483647
+    assert parse_int([45, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57], mut out) == 1
+    assert out[0] == -2147483648
+    assert parse_int([], mut out) == 0
+    assert parse_int([32, 32], mut out) == 0
+    assert parse_int([45], mut out) == 0
+    assert parse_int([97, 98, 99], mut out) == 0
+}
+
+test "settings enum parsers handle case-insensitivity, aliases, and fallback" {
+    // Backdrop: 0=none, 1=mica, 2=acrylic, 3=tabbed
+    assert parse_backdrop_mode([110, 111, 110, 101], 2) == 0
+    assert parse_backdrop_mode([77, 105, 99, 97], 0) == 1
+    assert parse_backdrop_mode([97, 99, 114, 121, 108, 105, 99], 0) == 2
+    assert parse_backdrop_mode([116, 97, 98, 98, 101, 100], 0) == 3
+    assert parse_backdrop_mode([120], 2) == 2
+
+    // Corners: 0=round, 1=small, 2=square
+    assert parse_corner_mode([114, 111, 117, 110, 100], 2) == 0
+    assert parse_corner_mode([83, 109, 97, 108, 108], 0) == 1
+    assert parse_corner_mode([115, 113, 117, 97, 114, 101], 0) == 2
+    assert parse_corner_mode([120], 1) == 1
+
+    // Position: 0=upper, 1=center, 2=remember
+    assert parse_position_mode([117, 112, 112, 101, 114], 2) == 0
+    assert parse_position_mode([67, 101, 110, 116, 101, 114], 0) == 1
+    assert parse_position_mode([114, 101, 109, 101, 109, 98, 101, 114], 0) == 2
+    assert parse_position_mode([120], 1) == 1
+
+    // Search engine: 0=google, 1=ddg/duckduckgo, 2=bing, 3=github
+    assert parse_search_engine([103, 111, 111, 103, 108, 101], 2) == 0
+    assert parse_search_engine([68, 68, 71], 0) == 1
+    assert parse_search_engine([100, 117, 99, 107, 100, 117, 99, 107, 103, 111], 0) == 1
+    assert parse_search_engine([98, 105, 110, 103], 0) == 2
+    assert parse_search_engine([103, 105, 116, 104, 117, 98], 0) == 3
+    assert parse_search_engine([120], 3) == 3
+}
+
+test "parse_plugin_lang recognizes supported runtimes and aliases and rejects unknown" {
+    assert parse_plugin_lang([101, 120, 101, 99, 117, 116, 97, 98, 108, 101]) == 1
+    assert parse_plugin_lang([101, 120, 101]) == 1
+    assert parse_plugin_lang([80, 121, 116, 104, 111, 110]) == 2
+    assert parse_plugin_lang([112, 121, 116, 104, 111, 110, 95, 118, 50]) == 2
+    assert parse_plugin_lang([106, 97, 118, 97, 115, 99, 114, 105, 112, 116]) == 3
+    assert parse_plugin_lang([116, 121, 112, 101, 115, 99, 114, 105, 112, 116]) == 3
+    assert parse_plugin_lang([110, 111, 100, 101]) == 3
+    assert parse_plugin_lang([112, 111, 119, 101, 114, 115, 104, 101, 108, 108]) == 4
+    assert parse_plugin_lang([80, 83, 49]) == 4
+    assert parse_plugin_lang([114, 117, 98, 121]) == 5
+    assert parse_plugin_lang([]) == 5
+}
+
+test "parse_hex_color packs RGB and RRGGBB into Win32 BGR COLORREF" {
+    let out: [u32; 1] = [0]
+    // "#F08" -> R=0xFF, G=0x00, B=0x88 -> 0x008800FF
+    assert parse_hex_color([35, 70, 48, 56], mut out) == 1
+    assert out[0] == 8913151
+    // "123456" -> R=0x12, G=0x34, B=0x56 -> 0x00563412
+    assert parse_hex_color([49, 50, 51, 52, 53, 54], mut out) == 1
+    assert out[0] == 5649426
+    // "#112233" -> R=0x11, G=0x22, B=0x33 -> 0x00332211
+    assert parse_hex_color([35, 49, 49, 50, 50, 51, 51], mut out) == 1
+    assert out[0] == 3351057
+    // Invalid
+    assert parse_hex_color([], mut out) == 0
+    assert parse_hex_color([35, 49, 50], mut out) == 0
+    assert parse_hex_color([35, 71, 71, 71], mut out) == 0
+    assert parse_hex_color([35, 49, 50, 51, 52, 53], mut out) == 0
+}
+
+test "sanitize_theme_key lowercases, collapses separators, and trims hyphens" {
+    let out: [u16; 32] = [0; 32]
+    // " My. Theme!  One- " -> "my-theme-one" (len 12)
+    let len = sanitize_theme_key(
+        [32, 77, 121, 46, 32, 84, 104, 101, 109, 101, 33, 32, 32, 79, 110, 101, 45, 32],
+        mut out
+    )
+    assert len == 12
+    assert out[0] == 109
+    assert out[1] == 121
+    assert out[2] == 45
+    assert out[3] == 116
+    assert out[8] == 45
+    assert out[9] == 111
+    assert out[11] == 101
+    assert out[12] == 0
+
+    // Truncates safely to buffer capacity - 1
+    let tiny: [u16; 4] = [0; 4]
+    let tlen = sanitize_theme_key([97, 98, 99, 100, 101], mut tiny)
+    assert tlen == 3
+    assert tiny[3] == 0
+}
+
+test "looks_like_math detects arithmetic operators and parens only" {
+    assert looks_like_math([50, 43, 50]) == 1
+    assert looks_like_math([40, 49, 41]) == 1
+    assert looks_like_math([50, 94, 51]) == 1
+    assert looks_like_math([49, 48, 37, 51]) == 1
+    assert looks_like_math([110, 111, 116, 101, 112, 97, 100]) == 0
+    assert looks_like_math([]) == 0
+}
+
+test "parse_expander_trigger_mode parses all modes and aliases with fallback" {
+    // "immediate", "instant", "auto" -> 0
+    assert parse_expander_trigger_mode([105, 109, 109, 101, 100, 105, 97, 116, 101], 2) == 0
+    assert parse_expander_trigger_mode([73, 110, 115, 116, 97, 110, 116], 2) == 0
+    assert parse_expander_trigger_mode([65, 85, 84, 79], 2) == 0
+    // "tab" -> 1
+    assert parse_expander_trigger_mode([84, 97, 98], 0) == 1
+    // "space" -> 2
+    assert parse_expander_trigger_mode([115, 112, 97, 99, 101], 0) == 2
+    // "enter", "return" -> 3
+    assert parse_expander_trigger_mode([101, 110, 116, 101, 114], 0) == 3
+    assert parse_expander_trigger_mode([82, 101, 116, 117, 114, 110], 0) == 3
+    // "space_tab", "any", "delimiter" -> 4
+    assert parse_expander_trigger_mode([115, 112, 97, 99, 101, 95, 116, 97, 98], 0) == 4
+    assert parse_expander_trigger_mode([97, 110, 121], 0) == 4
+    assert parse_expander_trigger_mode([100, 101, 108, 105, 109, 105, 116, 101, 114], 0) == 4
+    // Fallback
+    assert parse_expander_trigger_mode([120], 3) == 3
+    assert parse_expander_trigger_mode([], 1) == 1
+}
+
+test "match_expander_buffer checks case-insensitive suffix and word boundaries" {
+    // ";brb"
+    let trig: [u16; 4] = [59, 98, 114, 98]
+    // Exact buffer start
+    assert match_expander_buffer([59, 66, 82, 98], trig, 1) == 1
+    // Preceded by space
+    assert match_expander_buffer([104, 105, 32, 59, 98, 114, 98], trig, 1) == 1
+    // Preceded by opening paren
+    assert match_expander_buffer([40, 59, 98, 114, 98], trig, 1) == 1
+    // Mid-word rejected when require_boundary=1, allowed when 0
+    assert match_expander_buffer([97, 59, 98, 114, 98], trig, 1) == 0
+    assert match_expander_buffer([97, 59, 98, 114, 98], trig, 0) == 1
+    // Non-matching / short / empty
+    assert match_expander_buffer([59, 98, 114], trig, 1) == 0
+    assert match_expander_buffer([59, 98, 114, 120], trig, 1) == 0
+    assert match_expander_buffer([], trig, 1) == 0
+    assert match_expander_buffer([59, 98, 114, 98], [], 1) == 0
+}
+
+test "expander_app_excluded matches comma/semicolon lists case-insensitively" {
+    // "keepass.exe, 1password.exe ; Bitwarden.exe"
+    let list: [u16; 42] = [
+        107, 101, 101, 112, 97, 115, 115, 46, 101, 120, 101, 44, 32,
+        49, 112, 97, 115, 115, 119, 111, 114, 100, 46, 101, 120, 101, 32, 59, 32,
+        66, 105, 116, 119, 97, 114, 100, 101, 110, 46, 101, 120, 101
+    ]
+    // "KeePass.exe"
+    assert expander_app_excluded([75, 101, 101, 80, 97, 115, 115, 46, 101, 120, 101], list) == 1
+    // "1password.exe"
+    assert expander_app_excluded([49, 112, 97, 115, 115, 119, 111, 114, 100, 46, 101, 120, 101], list) == 1
+    // "bitwarden.exe"
+    assert expander_app_excluded([98, 105, 116, 119, 97, 114, 100, 101, 110, 46, 101, 120, 101], list) == 1
+    // "notepad.exe"
+    assert expander_app_excluded([110, 111, 116, 101, 112, 97, 100, 46, 101, 120, 101], list) == 0
+    // Empty inputs
+    assert expander_app_excluded([], list) == 0
+    assert expander_app_excluded([110, 111, 116, 101], []) == 0
+}

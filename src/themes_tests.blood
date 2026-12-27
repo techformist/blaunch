@@ -1,0 +1,39 @@
+namespace blaunch
+
+test "builtin_themes exposes all 5 built-in themes with dark flags and accents" {
+    let list = builtin_themes()
+    assert list.len() == 5u64
+    assert list[0].key == "blood"
+    assert list[0].is_dark
+    assert !list[0].is_custom
+    assert list[1].key == "charcoal"
+    assert list[1].is_dark
+    assert list[2].key == "black"
+    assert list[2].is_dark
+    assert list[3].key == "white"
+    assert !list[3].is_dark
+    assert list[4].key == "light"
+    assert !list[4].is_dark
+}
+
+test "parse_theme_json_meta handles custom keys, labels, dark flags, luminance fallback, and invalid JSON" {
+    let doc1 = std.bytes.of_str("{\"Name\": \"Nord Night.v2\", \"dark\": true, \"accent\": \"#88C0D0\"}")
+    let m1 = parse_theme_json_meta(doc1.view_of(), "nord")
+    assert m1 is .Some(t) && t.key == "nord-night-v2" && t.label == "Nord Night.v2" && t.is_dark && t.is_custom && t.accent_colorref == 0x00D0C088u32
+
+    // Light luminance fallback when is_dark/dark omitted
+    let doc2 = std.bytes.of_str("{\"label\": \"Solarized Light\", \"bg\": \"#FDF6E3\", \"accent\": \"#268BD2\"}")
+    let m2 = parse_theme_json_meta(doc2.view_of(), "solarized")
+    assert m2 is .Some(t) && t.key == "solarized" && t.label == "Solarized Light" && !t.is_dark && t.accent_colorref == 0x00D28B26u32
+
+    // Dark luminance fallback
+    let doc3 = std.bytes.of_str("{\"bg\": \"#101218\"}")
+    let m3 = parse_theme_json_meta(doc3.view_of(), "midnight")
+    assert m3 is .Some(t) && t.key == "midnight" && t.label == "midnight" && t.is_dark
+
+    // Reject non-object or broken JSON
+    let bad1 = std.bytes.of_str("[1, 2, 3]")
+    assert parse_theme_json_meta(bad1.view_of(), "arr").is_none()
+    let bad2 = std.bytes.of_str("{broken")
+    assert parse_theme_json_meta(bad2.view_of(), "bad").is_none()
+}

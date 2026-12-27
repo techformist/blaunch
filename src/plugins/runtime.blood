@@ -1,0 +1,197 @@
+namespace blaunch
+
+// Pure Blood 1P plugin generators & OS bridge helpers:
+//   - UUID v4 via std.sys.Random (replaces COM CoCreateGuid in native/plugins.c)
+//   - Web search engine table & alias resolver (replaces k_web_engines in native/plugins.c)
+//   - Initial extraction & single-line preview (replaces helpers in native/os_bridge.c)
+//   - Clock HH:MM formatting (replaces _snwprintf in native/os_bridge.c)
+
+pub struct WebEngineDef {
+    pub alias: str
+    pub name: str
+    pub domain: str
+    pub url_tpl: str
+    pub engine_id: i32
+}
+
+pub fn web_engines() -> Vec<WebEngineDef> {
+    [
+        WebEngineDef { alias: "g", name: "Google", domain: "google.com", url_tpl: "https://www.google.com/search?q=", engine_id: 0 },
+        WebEngineDef { alias: "ddg", name: "DuckDuckGo", domain: "duckduckgo.com", url_tpl: "https://duckduckgo.com/?q=", engine_id: 1 },
+        WebEngineDef { alias: "b", name: "Bing", domain: "bing.com", url_tpl: "https://www.bing.com/search?q=", engine_id: 2 },
+        WebEngineDef { alias: "gh", name: "GitHub", domain: "github.com", url_tpl: "https://github.com/search?q=", engine_id: 3 },
+        WebEngineDef { alias: "yt", name: "YouTube", domain: "youtube.com", url_tpl: "https://www.youtube.com/results?search_query=", engine_id: 100 },
+        WebEngineDef { alias: "wiki", name: "Wikipedia", domain: "en.wikipedia.org", url_tpl: "https://en.wikipedia.org/w/index.php?search=", engine_id: 101 },
+    ]
+}
+
+priv fn hex_lo_u16(n: u8) -> u16 {
+    if n < 10u8 { (48u8 + n).to_u16() } else { (87u8 + n).to_u16() }
+}
+
+pub fn format_uuid_v4_from_bytes(rand16: [u8]) -> str {
+    let b: [u8; 16] = [0u8; 16]
+    let copy_n = std.num.min(rand16.len(), 16u64)
+    for i in 0..copy_n { b[i] = rand16[i] }
+    // RFC 4122 version 4 & variant 10xx bits.
+    b[6] = (b[6] & 0x0Fu8) | 0x40u8
+    b[8] = (b[8] & 0x3Fu8) | 0x80u8
+    let out = std.bytes.Bytes.new()
+    for i in 0..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push_byte(45u8)
+        }
+        let hi = (b[i] / 16u8) & 0x0Fu8
+        let lo = b[i] & 0x0Fu8
+        out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+        out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+@export("blaunch_generate_uuid_v4")
+pub fn generate_uuid_v4_c(mut out: [u16]) -> u32 {
+    if out.len() < 37u64 {
+        if !out.is_empty() { out[0] = 0u16 }
+        return 0u32
+    }
+    let rand_bytes = provide { std.sys.Random.Live } {
+        std.sys.Random.bytes(16u64) catch {
+            std.os.Errno { .. } => return 0u32
+        }
+    }
+    let s = format_uuid_v4_from_bytes(rand_bytes.view_of())
+    let sb = std.bytes.of_str(s)
+    let w = std.num.min(sb.len(), out.len() - 1u64)
+    for i in 0..w { out[i] = sb[i].to_u16() }
+    out[w] = 0u16
+    w.to_u32()
+}
+
+priv fn push_u8_to_u16_rt(s: str, mut out: [u16]) -> u32 {
+    if out.is_empty() { return 0u32 }
+    let sb = std.bytes.of_str(s)
+    let w = std.num.min(sb.len(), out.len() - 1u64)
+    for i in 0..w { out[i] = sb[i].to_u16() }
+    out[w] = 0u16
+    w.to_u32()
+}
+
+@export("blaunch_web_engine_count")
+pub fn web_engine_count_c() -> i32 {
+    web_engines().len().to_i32()
+}
+
+// field_id: 0=alias, 1=name, 2=domain, 3=url_prefix.
+@export("blaunch_web_engine_field")
+pub fn web_engine_field_c(idx: i32, field_id: i32, mut out: [u16]) -> i32 {
+    let list = web_engines()
+    if idx < 0 || idx.to_u64() >= list.len() { return 0 }
+    let e = list[idx.to_u64()]
+    let s = if field_id == 0 { e.alias }
+        else if field_id == 1 { e.name }
+        else if field_id == 2 { e.domain }
+        else if field_id == 3 { e.url_tpl }
+        else { "" }
+    push_u8_to_u16_rt(s, mut out)
+    e.engine_id
+}
+
+// Resolves optional engine alias prefix ("gh query", "yt music", etc.).
+// Returns primary engine index and writes search term start offset into `out_term_start[0]`.
+@export("blaunch_resolve_web_engine")
+pub fn resolve_web_engine_c(query: [u16], default_engine_id: i32, mut out_term_start: [i32]) -> i32 {
+    let list = web_engines()
+    for i in 0..list.len() {
+        let al = std.bytes.of_str(list[i].alias)
+        if query.len() > al.len() && query[al.len()] == 32u16 {
+            let matched = for j in 0..al.len() {
+                if to_lower_ascii(query[j]) != al[j].to_u16() {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched {
+                let pos = al.len()
+                while pos < query.len() && (query[pos] == 32u16 || query[pos] == 9u16) {
+                    pos = pos + 1u64
+                }
+                if pos < query.len() {
+                    if !out_term_start.is_empty() {
+                        out_term_start[0] = pos.to_i32()
+                    }
+                    return i.to_i32()
+                }
+            }
+        }
+    }
+    if !out_term_start.is_empty() {
+        out_term_start[0] = 0
+    }
+    for i in 0..list.len() {
+        if list[i].engine_id == default_engine_id {
+            return i.to_i32()
+        }
+    }
+    0
+}
+
+@export("blaunch_extract_initial")
+pub fn extract_initial_c(name: [u16], mut out: [u16]) -> u32 {
+    if out.is_empty() { return 0u32 }
+    let i: u64 = 0u64
+    while i < name.len() && (name[i] == 32u16 || name[i] == 59u16 || name[i] == 62u16) {
+        i = i + 1u64
+    }
+    if i >= name.len() || out.len() < 2u64 {
+        out[0] = 0u16
+        return 0u32
+    }
+    let c = name[i]
+    out[0] = if c >= 97u16 && c <= 122u16 { c - 32u16 } else { c }
+    out[1] = 0u16
+    1u32
+}
+
+@export("blaunch_first_line_preview")
+pub fn first_line_preview_c(src: [u16], mut out: [u16]) -> u32 {
+    if out.is_empty() { return 0u32 }
+    let max_w = out.len() - 1u64
+    let w: u64 = 0u64
+    let prev_ws = true
+    for i in 0..src.len() {
+        if w >= max_w { break }
+        let c = src[i]
+        if c == 13u16 || c == 10u16 || c == 9u16 || c == 32u16 {
+            if !prev_ws {
+                out[w] = 32u16
+                w = w + 1u64
+                prev_ws = true
+            }
+        } else {
+            out[w] = c
+            w = w + 1u64
+            prev_ws = false
+        }
+    }
+    while w > 0u64 && out[w - 1u64] == 32u16 {
+        w = w - 1u64
+    }
+    out[w] = 0u16
+    w.to_u32()
+}
+
+@export("blaunch_format_clock_hm")
+pub fn format_clock_hm_c(hour: i32, minute: i32, mut out_u8: [u8]) -> i32 {
+    if out_u8.len() < 6u64 { return 0 }
+    let h = std.num.clamp(hour, 0, 23).to_u8()
+    let m = std.num.clamp(minute, 0, 59).to_u8()
+    out_u8[0] = 48u8 + (h / 10u8)
+    out_u8[1] = 48u8 + (h % 10u8)
+    out_u8[2] = 58u8 // ':'
+    out_u8[3] = 48u8 + (m / 10u8)
+    out_u8[4] = 48u8 + (m % 10u8)
+    out_u8[5] = 0u8
+    5
+}

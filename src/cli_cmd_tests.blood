@@ -1,0 +1,85 @@
+namespace blaunch.cli_cmd_tests
+
+test "empty and whitespace inputs return None" {
+    assert blaunch.cli_cmd.parse_args([]) == blaunch.cli_cmd.CliAction.None
+    assert blaunch.cli_cmd.parse_args([""]) == blaunch.cli_cmd.CliAction.None
+    assert blaunch.cli_cmd.parse_cmdline("") == blaunch.cli_cmd.CliAction.None
+    assert blaunch.cli_cmd.parse_cmdline("   \t\r\n  ") == blaunch.cli_cmd.CliAction.None
+}
+
+test "core mode and lifecycle flags parse cleanly" {
+    assert blaunch.cli_cmd.parse_args(["--open"]) == blaunch.cli_cmd.CliAction.Open
+    assert blaunch.cli_cmd.parse_args(["open"]) == blaunch.cli_cmd.CliAction.Open
+    assert blaunch.cli_cmd.parse_args(["--toggle"]) == blaunch.cli_cmd.CliAction.Toggle
+    assert blaunch.cli_cmd.parse_args(["toggle"]) == blaunch.cli_cmd.CliAction.Toggle
+    assert blaunch.cli_cmd.parse_args(["--snippets"]) == blaunch.cli_cmd.CliAction.Snippets
+    assert blaunch.cli_cmd.parse_args(["-e"]) == blaunch.cli_cmd.CliAction.Snippets
+    assert blaunch.cli_cmd.parse_args(["snippets"]) == blaunch.cli_cmd.CliAction.Snippets
+    assert blaunch.cli_cmd.parse_args(["--reload"]) == blaunch.cli_cmd.CliAction.Reload
+    assert blaunch.cli_cmd.parse_args(["reload"]) == blaunch.cli_cmd.CliAction.Reload
+    assert blaunch.cli_cmd.parse_args(["--quit"]) == blaunch.cli_cmd.CliAction.Quit
+    assert blaunch.cli_cmd.parse_args(["quit"]) == blaunch.cli_cmd.CliAction.Quit
+    assert blaunch.cli_cmd.parse_args(["--help"]) == blaunch.cli_cmd.CliAction.Help
+    assert blaunch.cli_cmd.parse_args(["-h"]) == blaunch.cli_cmd.CliAction.Help
+    assert blaunch.cli_cmd.parse_args(["help"]) == blaunch.cli_cmd.CliAction.Help
+}
+
+test "query forms preserve text" {
+    assert blaunch.cli_cmd.parse_cmdline("--query \"= 2 + 2\"") == blaunch.cli_cmd.CliAction.Query { text: "= 2 + 2" }
+    assert blaunch.cli_cmd.parse_cmdline("-q git") == blaunch.cli_cmd.CliAction.Query { text: "git" }
+    assert blaunch.cli_cmd.parse_cmdline("--query=hello") == blaunch.cli_cmd.CliAction.Query { text: "hello" }
+    assert blaunch.cli_cmd.parse_cmdline("--query=\"= 2 + 2\"") == blaunch.cli_cmd.CliAction.Query { text: "= 2 + 2" }
+}
+
+test "settings and manager tabs map case-insensitively" {
+    assert blaunch.cli_cmd.parse_cmdline("--settings") == blaunch.cli_cmd.CliAction.Settings { tab: 0u64 }
+    assert blaunch.cli_cmd.parse_cmdline("--settings general") == blaunch.cli_cmd.CliAction.Settings { tab: 0u64 }
+    assert blaunch.cli_cmd.parse_cmdline("--settings appearance") == blaunch.cli_cmd.CliAction.Settings { tab: 1u64 }
+    assert blaunch.cli_cmd.parse_cmdline("--settings Theme") == blaunch.cli_cmd.CliAction.Settings { tab: 1u64 }
+    assert blaunch.cli_cmd.parse_cmdline("--settings search") == blaunch.cli_cmd.CliAction.Settings { tab: 2u64 }
+    assert blaunch.cli_cmd.parse_cmdline("--settings hotkeys") == blaunch.cli_cmd.CliAction.Settings { tab: 3u64 }
+    assert blaunch.cli_cmd.parse_cmdline("--settings shortcuts") == blaunch.cli_cmd.CliAction.Settings { tab: 3u64 }
+    assert blaunch.cli_cmd.parse_cmdline("--settings plugins") == blaunch.cli_cmd.CliAction.Settings { tab: 4u64 }
+    assert blaunch.cli_cmd.parse_cmdline("--plugins") == blaunch.cli_cmd.CliAction.Settings { tab: 4u64 }
+    assert blaunch.cli_cmd.parse_cmdline("plugins") == blaunch.cli_cmd.CliAction.Settings { tab: 4u64 }
+    assert blaunch.cli_cmd.parse_cmdline("--settings automation") == blaunch.cli_cmd.CliAction.Settings { tab: 5u64 }
+    assert blaunch.cli_cmd.parse_cmdline("--settings CLI") == blaunch.cli_cmd.CliAction.Settings { tab: 5u64 }
+    assert blaunch.cli_cmd.parse_cmdline("--automation") == blaunch.cli_cmd.CliAction.Settings { tab: 5u64 }
+
+    assert blaunch.cli_cmd.parse_cmdline("--manager") == blaunch.cli_cmd.CliAction.Manager { tab: 0u64 }
+    assert blaunch.cli_cmd.parse_cmdline("--manager commands") == blaunch.cli_cmd.CliAction.Manager { tab: 0u64 }
+    assert blaunch.cli_cmd.parse_cmdline("--manager snippets") == blaunch.cli_cmd.CliAction.Manager { tab: 1u64 }
+    assert blaunch.cli_cmd.parse_cmdline("--manager apps") == blaunch.cli_cmd.CliAction.Manager { tab: 2u64 }
+}
+
+test "run, expand, and unknown flags" {
+    assert blaunch.cli_cmd.parse_cmdline("--run \"Visual Studio Code\"") == blaunch.cli_cmd.CliAction.RunCommand { name: "Visual Studio Code" }
+    assert blaunch.cli_cmd.parse_cmdline("--expand \";thanks\"") == blaunch.cli_cmd.CliAction.ExpandSnippet { trigger: ";thanks" }
+    assert blaunch.cli_cmd.parse_cmdline("--bogus") == blaunch.cli_cmd.CliAction.Unknown { raw: "--bogus" }
+}
+
+test "tokenize_cmdline handles quoted spaces and escapes" {
+    let toks = blaunch.cli_cmd.tokenize_cmdline("  --run  \"a \\\"quoted\\\" \\\\ path\"  tail  ")
+    assert toks.len() == 3u64
+    assert toks[0] == "--run"
+    assert toks[1] == "a \"quoted\" \\ path"
+    assert toks[2] == "tail"
+}
+
+test "cli_quote_arg and format_cli_example round-trip cleanly" {
+    assert blaunch.cli_cmd.cli_quote_arg("") == "\"\""
+    assert blaunch.cli_cmd.cli_quote_arg("BLaunch.exe") == "BLaunch.exe"
+    assert blaunch.cli_cmd.cli_quote_arg("= 2 + 2") == "\"= 2 + 2\""
+    assert blaunch.cli_cmd.cli_quote_arg("a \"b\" \\ c") == "\"a \\\"b\\\" \\\\ c\""
+
+    let tricky = "C:\\Program Files\\BLaunch \"dev\"\\app.exe"
+    let quoted = blaunch.cli_cmd.cli_quote_arg(tricky)
+    let toks = blaunch.cli_cmd.tokenize_cmdline(quoted)
+    assert toks.len() == 1u64
+    assert toks[0] == tricky
+
+    assert blaunch.cli_cmd.format_cli_example("BLaunch.exe", "--reload", "") == "BLaunch.exe --reload"
+    assert blaunch.cli_cmd.format_cli_example("BLaunch.exe", "--query", "= 2 + 2") == "BLaunch.exe --query \"= 2 + 2\""
+    assert blaunch.cli_cmd.format_cli_example("", "--toggle", "") == "BLaunch.exe --toggle"
+    assert !blaunch.cli_cmd.help_summary().is_empty()
+}

@@ -1,0 +1,786 @@
+namespace blaunch
+
+// First-party Unit & Base Converter plugin (blaunch.units).
+// Supports number base conversions, percentage helpers, and 7 unit categories.
+
+priv const P1_UNIT_CAT_LEN: i32 = 1
+priv const P1_UNIT_CAT_MASS: i32 = 2
+priv const P1_UNIT_CAT_TEMP: i32 = 3
+priv const P1_UNIT_CAT_DATA: i32 = 4
+priv const P1_UNIT_CAT_TIME: i32 = 5
+priv const P1_UNIT_CAT_SPEED: i32 = 6
+priv const P1_UNIT_CAT_VOL: i32 = 7
+
+priv struct P1UnitSpec {
+    cat: i32
+    factor: f64
+    temp_kind: i32 // 1 = C, 2 = F, 3 = K
+    key: str
+    label: str
+}
+
+priv struct P1UnitsInt {
+    val: u64
+    neg: bool
+    radix: i32
+    digits: u64
+}
+
+priv struct P1UnitsSplit {
+    num: f64
+    unit: str
+}
+
+priv fn p1_units_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+priv fn p1_units_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn p1_units_is_finite(x: f64) -> bool {
+    x == x && (x - x) == 0.0
+}
+
+priv fn p1_units_slice_str(s: str, start: u64, end: u64) -> str {
+    let b = std.bytes.of_str(s)
+    let lo = std.num.min(start, b.len())
+    let hi = std.num.min(end, b.len())
+    if hi <= lo { return "" }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    for i in lo..hi {
+        out.push_byte(b[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn p1_units_tokenize(s: str) -> Vec<str> {
+    let b = std.bytes.of_str(s)
+    let toks: Vec<str> = []
+    let i: u64 = 0u64
+    while i < b.len() {
+        while i < b.len() && p1_units_is_ws(b[i]) {
+            i = i + 1u64
+        }
+        if i >= b.len() { break }
+        let start = i
+        while i < b.len() && !p1_units_is_ws(b[i]) {
+            i = i + 1u64
+        }
+        toks.push(p1_units_slice_str(s, start, i))
+    }
+    toks
+}
+
+priv fn p1_units_merge_tokens(raw_toks: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < raw_toks.len() {
+        let cur = p1_ascii_lower_str(raw_toks[i])
+        if cur == "fl" && i + 1u64 < raw_toks.len() {
+            let nxt = p1_ascii_lower_str(raw_toks[i + 1u64])
+            if nxt == "oz" {
+                out.push("floz")
+                i = i + 2u64
+                continue
+            }
+        }
+        out.push(cur)
+        i = i + 1u64
+    }
+    out
+}
+
+// Strict decimal float parser rejecting non-numeric keywords (inf/nan).
+priv fn p1_units_parse_f64(raw: str) -> Option<f64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    if b[0] == 43u8 || b[0] == 45u8 {
+        i = 1u64
+    }
+    if i >= b.len() { return .None }
+    let saw_digit = false
+    let saw_dot = false
+    while i < b.len() {
+        let c = b[i]
+        if p1_units_is_digit(c) {
+            saw_digit = true
+            i = i + 1u64
+        } else if c == 46u8 && !saw_dot {
+            saw_dot = true
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    if !saw_digit { return .None }
+    if i < b.len() && (b[i] == 101u8 || b[i] == 69u8) {
+        i = i + 1u64
+        if i < b.len() && (b[i] == 43u8 || b[i] == 45u8) {
+            i = i + 1u64
+        }
+        let saw_exp = false
+        while i < b.len() && p1_units_is_digit(b[i]) {
+            saw_exp = true
+            i = i + 1u64
+        }
+        if !saw_exp { return .None }
+    }
+    if i != b.len() { return .None }
+    let v = std.num.parse_f64(s) catch {
+        std.Malformed { .. } => { return .None }
+    }
+    if !p1_units_is_finite(v) { return .None }
+    .Some(v)
+}
+
+// Splits a compact token like "100km" or "-12.5f" into numeric prefix + unit suffix.
+priv fn p1_units_split_num_unit(tok: str) -> Option<P1UnitsSplit> {
+    let b = std.bytes.of_str(tok)
+    if b.is_empty() { return .None }
+    let i: u64 = 0u64
+    if b[0] == 43u8 || b[0] == 45u8 {
+        i = 1u64
+    }
+    let saw_digit = false
+    let saw_dot = false
+    while i < b.len() {
+        let c = b[i]
+        if p1_units_is_digit(c) {
+            saw_digit = true
+            i = i + 1u64
+        } else if c == 46u8 && !saw_dot {
+            saw_dot = true
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    if !saw_digit { return .None }
+    // Consume exponent only when followed by valid exponent digits.
+    if i < b.len() && (b[i] == 101u8 || b[i] == 69u8) {
+        let j = i + 1u64
+        if j < b.len() && (b[j] == 43u8 || b[j] == 45u8) {
+            j = j + 1u64
+        }
+        let exp_start = j
+        while j < b.len() && p1_units_is_digit(b[j]) {
+            j = j + 1u64
+        }
+        if j > exp_start {
+            i = j
+        }
+    }
+    if i >= b.len() { return .None }
+    let num_s = p1_units_slice_str(tok, 0u64, i)
+    let unit_s = p1_units_slice_str(tok, i, b.len())
+    let .Some(num) = p1_units_parse_f64(num_s) else { return .None }
+    .Some(P1UnitsSplit { num: num, unit: unit_s })
+}
+
+priv fn p1_units_fmt(val: f64) -> str {
+    format_calc_number_str(val)
+}
+
+priv fn p1_units_hex_digit_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8 + 10u8).to_i32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8 + 10u8).to_i32() }
+    -1
+}
+
+priv fn p1_units_parse_int(raw: str) -> Option<P1UnitsInt> {
+    let s = p1_ascii_lower_str(raw.trim())
+    if s.is_empty() { return .None }
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    let neg = false
+    if b[0] == 45u8 {
+        neg = true
+        i = 1u64
+    } else if b[0] == 43u8 {
+        i = 1u64
+    }
+    if i >= b.len() { return .None }
+    let radix: i32 = 10
+    if i + 1u64 < b.len() && b[i] == 48u8 {
+        let p = b[i + 1u64]
+        if p == 120u8 {
+            radix = 16
+            i = i + 2u64
+        } else if p == 98u8 {
+            radix = 2
+            i = i + 2u64
+        } else if p == 111u8 {
+            radix = 8
+            i = i + 2u64
+        }
+    }
+    if i >= b.len() { return .None }
+    let digits: u64 = 0u64
+    let acc: u64 = 0u64
+    let base_u64 = radix.to_u64()
+    while i < b.len() {
+        let dv = p1_units_hex_digit_val(b[i])
+        if dv < 0 || dv >= radix { return .None }
+        let d_u64 = dv.to_u64()
+        if acc > (std.u64.MAX - d_u64) / base_u64 { return .None }
+        acc = acc * base_u64 + d_u64
+        digits = digits + 1u64
+        i = i + 1u64
+    }
+    if digits == 0u64 { return .None }
+    .Some(P1UnitsInt { val: acc, neg: neg && acc != 0u64, radix: radix, digits: digits })
+}
+
+priv fn p1_units_fmt_base(val: u64, neg: bool, radix: u64, prefix: str) -> str {
+    let out = std.bytes.Bytes.new()
+    if neg && val != 0u64 {
+        out.push_byte(45u8)
+    }
+    out.push_str(prefix)
+    if val == 0u64 {
+        out.push_byte(48u8)
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    let hex_chars = std.bytes.of_str("0123456789ABCDEF")
+    let rev: Vec<u8> = []
+    let rem = val
+    while rem > 0u64 {
+        rev.push(hex_chars[rem % radix])
+        rem = rem / radix
+    }
+    let k = rev.len()
+    while k > 0u64 {
+        k = k - 1u64
+        out.push_byte(rev[k])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn p1_units_match_base_name(tok: str) -> i32 {
+    let t = p1_ascii_lower_str(tok)
+    if t == "hex" || t == "hexadecimal" { return 16 }
+    if t == "bin" || t == "binary" { return 2 }
+    if t == "oct" || t == "octal" { return 8 }
+    if t == "dec" || t == "decimal" { return 10 }
+    0
+}
+
+priv fn p1_units_base_badge(radix: i32) -> str {
+    if radix == 16 { return "HEX" }
+    if radix == 2 { return "BIN" }
+    if radix == 8 { return "OCT" }
+    "DEC"
+}
+
+priv fn p1_units_base_name(radix: i32) -> str {
+    if radix == 16 { return "Hexadecimal" }
+    if radix == 2 { return "Binary" }
+    if radix == 8 { return "Octal" }
+    "Decimal"
+}
+
+priv fn p1_units_base_value_str(parsed: P1UnitsInt, radix: i32) -> str {
+    if radix == 16 { return p1_units_fmt_base(parsed.val, parsed.neg, 16u64, "0x") }
+    if radix == 2 { return p1_units_fmt_base(parsed.val, parsed.neg, 2u64, "0b") }
+    if radix == 8 { return p1_units_fmt_base(parsed.val, parsed.neg, 8u64, "0o") }
+    p1_units_fmt_base(parsed.val, parsed.neg, 10u64, "")
+}
+
+priv fn p1_units_base_rows(parsed: P1UnitsInt, primary_radix: i32) -> Vec<P1Row> {
+    let src_str = p1_units_base_value_str(parsed, parsed.radix)
+    let order: Vec<i32> = []
+    order.push(primary_radix)
+    let all: [i32; 4] = [10, 16, 2, 8]
+    for i in 0..4 {
+        if all[i] != primary_radix {
+            order.push(all[i])
+        }
+    }
+    let rows: Vec<P1Row> = []
+    for i in 0..order.len() {
+        let r = order[i]
+        let val_s = p1_units_base_value_str(parsed, r)
+        let is_primary = i == 0u64
+        let score = 58000 - (i.to_i32() * 10)
+        let flags = if is_primary { P1_FLAG_CALC_HERO } else { P1_FLAG_MONO }
+        let sub = if r == parsed.radix {
+            "${p1_units_base_name(r)} (input)"
+        } else {
+            "${src_str} → ${p1_units_base_name(r)}"
+        }
+        rows.push(p1_copy_row(val_s.clone(), sub, p1_units_base_badge(r), val_s, score, flags))
+    }
+    rows
+}
+
+priv fn p1_units_try_base(toks: Vec<str>, trimmed: str, is_global: bool) -> Vec<P1Row> {
+    let empty: Vec<P1Row> = []
+    // Explicit form: <val> to|in hex|bin|oct|dec
+    if toks.len() == 3u64 && (toks[1] == "to" || toks[1] == "in") {
+        let target = p1_units_match_base_name(toks[2])
+        if target > 0 {
+            let .Some(parsed) = p1_units_parse_int(toks[0]) else { return empty }
+            return p1_units_base_rows(parsed, target)
+        }
+    }
+    // Bare literal form: 0x<hex> / 0b<bin> (and 0o<oct> in explicit conv mode)
+    if toks.len() == 1u64 {
+        let low = p1_ascii_lower_str(trimmed)
+        if low.starts_with("0x") || low.starts_with("0b") || (!is_global && low.starts_with("0o")) {
+            let .Some(parsed) = p1_units_parse_int(low) else { return empty }
+            if is_global && parsed.digits < 2u64 {
+                return empty
+            }
+            if is_global && parsed.radix != 16 && parsed.radix != 2 {
+                return empty
+            }
+            return p1_units_base_rows(parsed, 10)
+        }
+    }
+    empty
+}
+
+priv fn p1_units_try_percent(toks: Vec<str>, trimmed: str) -> Vec<P1Row> {
+    let rows: Vec<P1Row> = []
+    // Form 1: "<pct>% of <val>"
+    if toks.len() == 3u64 && toks[1] == "of" && toks[0].ends_with("%") {
+        let pct_part = p1_units_slice_str(toks[0], 0u64, toks[0].len() - 1u64)
+        let .Some(pct) = p1_units_parse_f64(pct_part) else { return rows }
+        let .Some(val) = p1_units_parse_f64(toks[2]) else { return rows }
+        let res = (pct / 100.0) * val
+        if !p1_units_is_finite(res) { return rows }
+        let res_s = p1_units_fmt(res)
+        let pct_s = p1_units_fmt(pct)
+        let val_s = p1_units_fmt(val)
+        rows.push(p1_copy_row(res_s.clone(), "${pct_s}% of ${val_s}", "PERCENT", res_s, 58000, P1_FLAG_CALC_HERO))
+        let added = val + res
+        let subbed = val - res
+        if p1_units_is_finite(added) {
+            let add_s = p1_units_fmt(added)
+            rows.push(p1_copy_row(add_s.clone(), "${val_s} + ${pct_s}%", "PERCENT", add_s, 57900, 0))
+        }
+        if p1_units_is_finite(subbed) {
+            let sub_s = p1_units_fmt(subbed)
+            rows.push(p1_copy_row(sub_s.clone(), "${val_s} - ${pct_s}%", "PERCENT", sub_s, 57890, 0))
+        }
+        return rows
+    }
+    // Form 1b: "<pct> % of <val>"
+    if toks.len() == 4u64 && toks[1] == "%" && toks[2] == "of" {
+        let .Some(pct) = p1_units_parse_f64(toks[0]) else { return rows }
+        let .Some(val) = p1_units_parse_f64(toks[3]) else { return rows }
+        let res = (pct / 100.0) * val
+        if !p1_units_is_finite(res) { return rows }
+        let res_s = p1_units_fmt(res)
+        let pct_s = p1_units_fmt(pct)
+        let val_s = p1_units_fmt(val)
+        rows.push(p1_copy_row(res_s.clone(), "${pct_s}% of ${val_s}", "PERCENT", res_s, 58000, P1_FLAG_CALC_HERO))
+        let added = val + res
+        let subbed = val - res
+        if p1_units_is_finite(added) {
+            let add_s = p1_units_fmt(added)
+            rows.push(p1_copy_row(add_s.clone(), "${val_s} + ${pct_s}%", "PERCENT", add_s, 57900, 0))
+        }
+        if p1_units_is_finite(subbed) {
+            let sub_s = p1_units_fmt(subbed)
+            rows.push(p1_copy_row(sub_s.clone(), "${val_s} - ${pct_s}%", "PERCENT", sub_s, 57890, 0))
+        }
+        return rows
+    }
+    // Form 2: "<val> + <pct>%" or "<val> - <pct>%"
+    if !trimmed.ends_with("%") { return rows }
+    let b = std.bytes.of_str(trimmed)
+    let op_idx: u64 = 0u64
+    let op_is_add = false
+    let found_op = false
+    let i: u64 = 1u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 43u8 || c == 45u8 {
+            let prev = b[i - 1u64]
+            if prev != 101u8 && prev != 69u8 {
+                op_idx = i
+                op_is_add = c == 43u8
+                found_op = true
+            }
+        }
+        i = i + 1u64
+    }
+    if !found_op { return rows }
+    let left_s = p1_units_slice_str(trimmed, 0u64, op_idx).trim()
+    let right_s = p1_units_slice_str(trimmed, op_idx + 1u64, b.len() - 1u64).trim()
+    let .Some(val) = p1_units_parse_f64(left_s) else { return rows }
+    let .Some(pct) = p1_units_parse_f64(right_s) else { return rows }
+    let delta = val * (pct / 100.0)
+    let res = if op_is_add { val + delta } else { val - delta }
+    if !p1_units_is_finite(delta) || !p1_units_is_finite(res) { return rows }
+    let val_s = p1_units_fmt(val)
+    let pct_s = p1_units_fmt(pct)
+    let delta_s = p1_units_fmt(delta)
+    let res_s = p1_units_fmt(res)
+    let op_ch = if op_is_add { "+" } else { "-" }
+    rows.push(p1_copy_row(
+        res_s.clone(),
+        "${val_s} ${op_ch} ${pct_s}% (${op_ch}${delta_s})",
+        "PERCENT",
+        res_s,
+        58000,
+        P1_FLAG_CALC_HERO,
+    ))
+    rows.push(p1_copy_row(
+        delta_s.clone(),
+        "${pct_s}% of ${val_s}",
+        "PERCENT",
+        delta_s,
+        57900,
+        0,
+    ))
+    rows
+}
+
+priv fn p1_units_lookup(raw: str) -> Option<P1UnitSpec> {
+    let u = p1_ascii_lower_str(raw)
+    // Length (base: meter)
+    if u == "mm" || u == "millimeter" || u == "millimeters" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_LEN, factor: 0.001, temp_kind: 0, key: "mm", label: "mm" })
+    }
+    if u == "cm" || u == "centimeter" || u == "centimeters" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_LEN, factor: 0.01, temp_kind: 0, key: "cm", label: "cm" })
+    }
+    if u == "m" || u == "meter" || u == "meters" || u == "metre" || u == "metres" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_LEN, factor: 1.0, temp_kind: 0, key: "m", label: "m" })
+    }
+    if u == "km" || u == "kilometer" || u == "kilometers" || u == "kilometre" || u == "kilometres" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_LEN, factor: 1000.0, temp_kind: 0, key: "km", label: "km" })
+    }
+    if u == "in" || u == "inch" || u == "inches" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_LEN, factor: 0.0254, temp_kind: 0, key: "in", label: "in" })
+    }
+    if u == "ft" || u == "foot" || u == "feet" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_LEN, factor: 0.3048, temp_kind: 0, key: "ft", label: "ft" })
+    }
+    if u == "yd" || u == "yard" || u == "yards" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_LEN, factor: 0.9144, temp_kind: 0, key: "yd", label: "yd" })
+    }
+    if u == "mi" || u == "mile" || u == "miles" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_LEN, factor: 1609.344, temp_kind: 0, key: "mi", label: "mi" })
+    }
+    // Weight / Mass (base: gram)
+    if u == "mg" || u == "milligram" || u == "milligrams" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_MASS, factor: 0.001, temp_kind: 0, key: "mg", label: "mg" })
+    }
+    if u == "g" || u == "gram" || u == "grams" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_MASS, factor: 1.0, temp_kind: 0, key: "g", label: "g" })
+    }
+    if u == "kg" || u == "kilogram" || u == "kilograms" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_MASS, factor: 1000.0, temp_kind: 0, key: "kg", label: "kg" })
+    }
+    if u == "t" || u == "tonne" || u == "tonnes" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_MASS, factor: 1000000.0, temp_kind: 0, key: "t", label: "t" })
+    }
+    if u == "oz" || u == "ounce" || u == "ounces" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_MASS, factor: 28.349523125, temp_kind: 0, key: "oz", label: "oz" })
+    }
+    if u == "lb" || u == "lbs" || u == "pound" || u == "pounds" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_MASS, factor: 453.59237, temp_kind: 0, key: "lb", label: "lb" })
+    }
+    // Temperature (affine via Celsius)
+    if u == "c" || u == "celsius" || u == "°c" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_TEMP, factor: 1.0, temp_kind: 1, key: "c", label: "°C" })
+    }
+    if u == "f" || u == "fahrenheit" || u == "°f" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_TEMP, factor: 1.0, temp_kind: 2, key: "f", label: "°F" })
+    }
+    if u == "k" || u == "kelvin" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_TEMP, factor: 1.0, temp_kind: 3, key: "k", label: "K" })
+    }
+    // Data (base: byte)
+    if u == "b" || u == "byte" || u == "bytes" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_DATA, factor: 1.0, temp_kind: 0, key: "b", label: "B" })
+    }
+    if u == "kb" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_DATA, factor: 1000.0, temp_kind: 0, key: "kb", label: "KB" })
+    }
+    if u == "mb" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_DATA, factor: 1000000.0, temp_kind: 0, key: "mb", label: "MB" })
+    }
+    if u == "gb" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_DATA, factor: 1000000000.0, temp_kind: 0, key: "gb", label: "GB" })
+    }
+    if u == "tb" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_DATA, factor: 1000000000000.0, temp_kind: 0, key: "tb", label: "TB" })
+    }
+    if u == "kib" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_DATA, factor: 1024.0, temp_kind: 0, key: "kib", label: "KiB" })
+    }
+    if u == "mib" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_DATA, factor: 1048576.0, temp_kind: 0, key: "mib", label: "MiB" })
+    }
+    if u == "gib" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_DATA, factor: 1073741824.0, temp_kind: 0, key: "gib", label: "GiB" })
+    }
+    if u == "tib" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_DATA, factor: 1099511627776.0, temp_kind: 0, key: "tib", label: "TiB" })
+    }
+    // Time (base: second)
+    if u == "ms" || u == "millisecond" || u == "milliseconds" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_TIME, factor: 0.001, temp_kind: 0, key: "ms", label: "ms" })
+    }
+    if u == "s" || u == "sec" || u == "secs" || u == "second" || u == "seconds" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_TIME, factor: 1.0, temp_kind: 0, key: "s", label: "s" })
+    }
+    if u == "min" || u == "mins" || u == "minute" || u == "minutes" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_TIME, factor: 60.0, temp_kind: 0, key: "min", label: "min" })
+    }
+    if u == "h" || u == "hr" || u == "hrs" || u == "hour" || u == "hours" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_TIME, factor: 3600.0, temp_kind: 0, key: "h", label: "hr" })
+    }
+    if u == "d" || u == "day" || u == "days" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_TIME, factor: 86400.0, temp_kind: 0, key: "d", label: "d" })
+    }
+    if u == "wk" || u == "week" || u == "weeks" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_TIME, factor: 604800.0, temp_kind: 0, key: "wk", label: "wk" })
+    }
+    // Speed (base: m/s)
+    if u == "mps" || u == "m/s" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_SPEED, factor: 1.0, temp_kind: 0, key: "mps", label: "m/s" })
+    }
+    if u == "kph" || u == "km/h" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_SPEED, factor: 1000.0 / 3600.0, temp_kind: 0, key: "kph", label: "km/h" })
+    }
+    if u == "mph" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_SPEED, factor: 0.44704, temp_kind: 0, key: "mph", label: "mph" })
+    }
+    if u == "kn" || u == "knot" || u == "knots" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_SPEED, factor: 1852.0 / 3600.0, temp_kind: 0, key: "kn", label: "kn" })
+    }
+    // Volume (base: liter)
+    if u == "ml" || u == "milliliter" || u == "milliliters" || u == "millilitre" || u == "millilitres" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_VOL, factor: 0.001, temp_kind: 0, key: "ml", label: "mL" })
+    }
+    if u == "l" || u == "liter" || u == "liters" || u == "litre" || u == "litres" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_VOL, factor: 1.0, temp_kind: 0, key: "l", label: "L" })
+    }
+    if u == "gal" || u == "gallon" || u == "gallons" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_VOL, factor: 3.785411784, temp_kind: 0, key: "gal", label: "gal" })
+    }
+    if u == "qt" || u == "quart" || u == "quarts" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_VOL, factor: 0.946352946, temp_kind: 0, key: "qt", label: "qt" })
+    }
+    if u == "pt" || u == "pint" || u == "pints" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_VOL, factor: 0.473176473, temp_kind: 0, key: "pt", label: "pt" })
+    }
+    if u == "cup" || u == "cups" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_VOL, factor: 0.2365882365, temp_kind: 0, key: "cup", label: "cup" })
+    }
+    if u == "floz" || u == "fl-oz" {
+        return .Some(P1UnitSpec { cat: P1_UNIT_CAT_VOL, factor: 0.0295735295625, temp_kind: 0, key: "floz", label: "fl oz" })
+    }
+    .None
+}
+
+priv fn p1_units_cat_badge(cat: i32) -> str {
+    if cat == P1_UNIT_CAT_LEN { return "LENGTH" }
+    if cat == P1_UNIT_CAT_MASS { return "WEIGHT" }
+    if cat == P1_UNIT_CAT_TEMP { return "TEMP" }
+    if cat == P1_UNIT_CAT_DATA { return "DATA" }
+    if cat == P1_UNIT_CAT_TIME { return "TIME" }
+    if cat == P1_UNIT_CAT_SPEED { return "SPEED" }
+    if cat == P1_UNIT_CAT_VOL { return "VOLUME" }
+    "CONV"
+}
+
+priv fn p1_units_default_targets(cat: i32) -> Vec<str> {
+    let out: Vec<str> = []
+    if cat == P1_UNIT_CAT_LEN {
+        out.push("mi")
+        out.push("m")
+        out.push("ft")
+        out.push("cm")
+        out.push("km")
+    } else if cat == P1_UNIT_CAT_MASS {
+        out.push("kg")
+        out.push("lb")
+        out.push("g")
+        out.push("oz")
+        out.push("mg")
+    } else if cat == P1_UNIT_CAT_TEMP {
+        out.push("c")
+        out.push("f")
+        out.push("k")
+    } else if cat == P1_UNIT_CAT_DATA {
+        out.push("mb")
+        out.push("mib")
+        out.push("gb")
+        out.push("gib")
+        out.push("tb")
+    } else if cat == P1_UNIT_CAT_TIME {
+        out.push("s")
+        out.push("min")
+        out.push("h")
+        out.push("d")
+        out.push("wk")
+    } else if cat == P1_UNIT_CAT_SPEED {
+        out.push("kph")
+        out.push("mph")
+        out.push("mps")
+        out.push("kn")
+    } else if cat == P1_UNIT_CAT_VOL {
+        out.push("l")
+        out.push("ml")
+        out.push("gal")
+        out.push("cup")
+        out.push("floz")
+    }
+    out
+}
+
+priv fn p1_units_convert(val: f64, from_u: P1UnitSpec, to_u: P1UnitSpec) -> Option<f64> {
+    if from_u.cat != to_u.cat { return .None }
+    if from_u.key == to_u.key { return .Some(val) }
+    if from_u.cat == P1_UNIT_CAT_TEMP {
+        let c = if from_u.temp_kind == 1 {
+            val
+        } else if from_u.temp_kind == 2 {
+            (val - 32.0) * 5.0 / 9.0
+        } else {
+            val - 273.15
+        }
+        let res = if to_u.temp_kind == 1 {
+            c
+        } else if to_u.temp_kind == 2 {
+            c * 9.0 / 5.0 + 32.0
+        } else {
+            c + 273.15
+        }
+        if !p1_units_is_finite(res) { return .None }
+        return .Some(res)
+    }
+    let res = (val * from_u.factor) / to_u.factor
+    if !p1_units_is_finite(res) { return .None }
+    .Some(res)
+}
+
+priv fn p1_units_make_row(
+    val: f64,
+    from_u: P1UnitSpec,
+    to_u: P1UnitSpec,
+    score: i32,
+    is_hero: bool,
+) -> Option<P1Row> {
+    let .Some(res) = p1_units_convert(val, from_u, to_u) else { return .None }
+    let val_s = p1_units_fmt(val)
+    let res_s = p1_units_fmt(res)
+    let title = "${res_s} ${to_u.label}"
+    let sub = "${val_s} ${from_u.label} = ${res_s} ${to_u.label}"
+    let flags = if is_hero { P1_FLAG_CALC_HERO } else { 0 }
+    .Some(p1_copy_row(title, sub, p1_units_cat_badge(from_u.cat), res_s, score, flags))
+}
+
+priv fn p1_units_try_convert(toks: Vec<str>, is_global: bool) -> Vec<P1Row> {
+    let rows: Vec<P1Row> = []
+    let has_num = false
+    let num: f64 = 0.0
+    let from_str = ""
+    let has_to = false
+    let to_str = ""
+
+    if toks.len() == 4u64 && (toks[2] == "to" || toks[2] == "in") {
+        let .Some(n) = p1_units_parse_f64(toks[0]) else { return rows }
+        num = n
+        from_str = toks[1].clone()
+        has_num = true
+        has_to = true
+        to_str = toks[3].clone()
+    } else if toks.len() == 3u64 && (toks[1] == "to" || toks[1] == "in") {
+        let .Some(sp) = p1_units_split_num_unit(toks[0]) else { return rows }
+        num = sp.num
+        from_str = sp.unit
+        has_num = true
+        has_to = true
+        to_str = toks[2].clone()
+    } else if !is_global && toks.len() == 2u64 {
+        let .Some(n) = p1_units_parse_f64(toks[0]) else { return rows }
+        num = n
+        from_str = toks[1].clone()
+        has_num = true
+    } else if !is_global && toks.len() == 1u64 {
+        let .Some(sp) = p1_units_split_num_unit(toks[0]) else { return rows }
+        num = sp.num
+        from_str = sp.unit
+        has_num = true
+    }
+    if !has_num { return rows }
+
+    let .Some(from_u) = p1_units_lookup(from_str) else { return rows }
+    if has_to {
+        let .Some(to_u) = p1_units_lookup(to_str) else { return rows }
+        let .Some(primary) = p1_units_make_row(num, from_u, to_u, 58000, true) else { return rows }
+        rows.push(primary)
+        // Add up to 2 related conversions in the same category below the hero row.
+        let defaults = p1_units_default_targets(from_u.cat)
+        let extra: i32 = 0
+        for i in 0..defaults.len() {
+            if extra >= 2 { break }
+            let dk = defaults[i]
+            if dk == from_u.key || dk == to_u.key { continue }
+            let .Some(alt_u) = p1_units_lookup(dk) else { continue }
+            let .Some(r) = p1_units_make_row(num, from_u, alt_u, 57900 - (extra * 10), false) else { continue }
+            rows.push(r)
+            extra = extra + 1
+        }
+        return rows
+    }
+
+    // No explicit target (only reached when !is_global): show top 3-4 common units.
+    let defaults = p1_units_default_targets(from_u.cat)
+    let added: i32 = 0
+    for i in 0..defaults.len() {
+        if added >= 4 { break }
+        let dk = defaults[i]
+        if dk == from_u.key { continue }
+        let .Some(to_u) = p1_units_lookup(dk) else { continue }
+        let is_hero = added == 0
+        let score = 58000 - (added * 10)
+        let .Some(r) = p1_units_make_row(num, from_u, to_u, score, is_hero) else { continue }
+        rows.push(r)
+        added = added + 1
+    }
+    rows
+}
+
+priv fn p1_units_examples() -> Vec<P1Row> {
+    let rows: Vec<P1Row> = []
+    rows.push(p1_query_row("100 km to mi", "Convert length (kilometers to miles)", "CONV", "conv 100 km to mi", 50000))
+    rows.push(p1_query_row("72 f to c", "Convert temperature (Fahrenheit to Celsius)", "CONV", "conv 72 f to c", 49990))
+    rows.push(p1_query_row("255 to hex", "Convert decimal to hexadecimal, binary, octal", "CONV", "conv 255 to hex", 49980))
+    rows.push(p1_query_row("15% of 240", "Calculate percentage of a value", "CONV", "conv 15% of 240", 49970))
+    rows.push(p1_query_row("2.5 gb to mib", "Convert SI gigabytes to binary mebibytes", "CONV", "conv 2.5 gb to mib", 49960))
+    rows
+}
+
+pub fn p1_units_query(arg: str, is_global: bool) -> Vec<P1Row> {
+    let trimmed = arg.trim()
+    if trimmed.is_empty() {
+        if is_global {
+            let empty: Vec<P1Row> = []
+            return empty
+        }
+        return p1_units_examples()
+    }
+    let toks = p1_units_merge_tokens(p1_units_tokenize(trimmed))
+    let base_rows = p1_units_try_base(toks, trimmed, is_global)
+    if !base_rows.is_empty() {
+        return base_rows
+    }
+    let pct_rows = p1_units_try_percent(toks, trimmed)
+    if !pct_rows.is_empty() {
+        return pct_rows
+    }
+    p1_units_try_convert(toks, is_global)
+}

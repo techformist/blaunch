@@ -1,0 +1,375 @@
+namespace blaunch
+
+// Blood std.json replacements for native/json.h:
+//   - plugin.json manifest parsing (load_third_party_dir & installer)
+//   - Flow Launcher JSON-RPC 2.0 request encoding & response parsing
+//   - Context-menu JSON-RPC response parsing
+//   - Host RPC parameter extraction (Flow.Launcher.*)
+
+priv fn eq_json_key_ci(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ab.len() != bb.len() { return false }
+    for i in 0..ab.len() {
+        let ca = if ab[i] >= 65u8 && ab[i] <= 90u8 { ab[i] + 32u8 } else { ab[i] }
+        let cb = if bb[i] >= 65u8 && bb[i] <= 90u8 { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+priv fn write_utf8_to_u16(s: str, mut out: [u16]) -> u32 {
+    if out.is_empty() { return 0u32 }
+    let max_w = out.len() - 1u64
+    let pos: u64 = 0u64
+    for ch in s.chars() {
+        if ch <= 0xFFFFu32 {
+            if pos >= max_w { break }
+            out[pos] = ch.to_u16()
+            pos = pos + 1u64
+        } else {
+            if pos + 1u64 >= max_w { break }
+            let u = ch - 0x10000u32
+            out[pos] = (0xD800u32 + (u / 1024u32)).to_u16()
+            out[pos + 1u64] = (0xDC00u32 + (u % 1024u32)).to_u16()
+            pos = pos + 2u64
+        }
+    }
+    out[pos] = 0u16
+    pos.to_u32()
+}
+
+priv fn write_bytes_to_u8(src: [u8], mut out: [u8]) -> u32 {
+    if out.is_empty() { return 0u32 }
+    let n = std.num.min(src.len(), out.len() - 1u64)
+    for i in 0..n { out[i] = src[i] }
+    out[n] = 0u8
+    n.to_u32()
+}
+
+priv fn find_first_brace(src: [u8]) -> u64 {
+    for i in 0..src.len() {
+        if src[i] == 123u8 { return i }
+    }
+    src.len()
+}
+
+pub struct PluginManifest {
+    pub id: str
+    pub name: str
+    pub description: str
+    pub author: str
+    pub version: str
+    pub website: str
+    pub icon_path: str
+    pub execute_file: str
+    pub action_keyword: str
+    pub language: str
+}
+
+pub fn parse_plugin_manifest(json_utf8: [u8]) -> Option<PluginManifest> {
+    let cur = std.json.Cursor.new(json_utf8)
+    let id = ""
+    let name = ""
+    let description = ""
+    let author = ""
+    let version = ""
+    let website = ""
+    let icon_path = ""
+    let execute_file = ""
+    let action_keyword = ""
+    let action_kw_from_arr = ""
+    let language = ""
+
+    let ok = try {
+        if (cur.kind()?) != .Object { return .None }
+        let mc = cur
+        while true {
+            let entry = mc.next_field()?
+            let .Some(f) = entry else { break }
+            let fk = f.key_str()?
+            let vc = f.value
+            let vk = vc.kind()?
+            if eq_json_key_ci(fk, "ID") && vk == .Str {
+                id = vc.as_str()?
+            } else if eq_json_key_ci(fk, "Name") && vk == .Str {
+                name = vc.as_str()?
+            } else if eq_json_key_ci(fk, "Description") && vk == .Str {
+                description = vc.as_str()?
+            } else if eq_json_key_ci(fk, "Author") && vk == .Str {
+                author = vc.as_str()?
+            } else if eq_json_key_ci(fk, "Version") && vk == .Str {
+                version = vc.as_str()?
+            } else if eq_json_key_ci(fk, "Website") && vk == .Str {
+                website = vc.as_str()?
+            } else if eq_json_key_ci(fk, "IcoPath") && vk == .Str {
+                icon_path = vc.as_str()?
+            } else if eq_json_key_ci(fk, "ExecuteFileName") && vk == .Str {
+                execute_file = vc.as_str()?
+            } else if eq_json_key_ci(fk, "ActionKeyword") && vk == .Str {
+                action_keyword = vc.as_str()?
+            } else if eq_json_key_ci(fk, "ActionKeywords") && vk == .Array {
+                let ac = vc
+                if ac.next_elem()? is .Some(first) {
+                    if (first.kind()?) == .Str {
+                        action_kw_from_arr = first.as_str()?
+                    }
+                }
+            } else if eq_json_key_ci(fk, "Language") && vk == .Str {
+                language = vc.as_str()?
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok { return .None }
+
+    let kw = if !action_keyword.is_empty() {
+        action_keyword
+    } else if !action_kw_from_arr.is_empty() {
+        action_kw_from_arr
+    } else {
+        "*"
+    }
+    .Some(PluginManifest {
+        id: id
+        name: name
+        description: description
+        author: author
+        version: version
+        website: website
+        icon_path: icon_path
+        execute_file: execute_file
+        action_keyword: kw
+        language: language
+    })
+}
+
+pub fn encode_rpc_request(method: str, param: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"method\":")
+    std.json.push_str(mut b, method)
+    b.push_str(",\"parameters\":[")
+    std.json.push_str(mut b, param)
+    b.push_str("]}")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub struct RpcResultItem {
+    pub title: str
+    pub subtitle: str
+    pub autocomplete: str
+    pub context_data_raw: str
+    pub rpc_method: str
+    pub rpc_params_raw: str
+    pub score: i32
+    pub dont_hide: bool
+}
+
+priv fn parse_rpc_item_obj(vc: std.json.Cursor, fallback_score: i32) -> Option<RpcResultItem> {
+    let title = ""
+    let subtitle = ""
+    let autocomplete = ""
+    let context_data_raw = ""
+    let rpc_method = ""
+    let rpc_params_raw = ""
+    let score = fallback_score
+    let dont_hide = false
+
+    let ok = try {
+        if (vc.kind()?) != .Object { return .None }
+        let mc = vc
+        while true {
+            let entry = mc.next_field()?
+            let .Some(f) = entry else { break }
+            let fk = f.key_str()?
+            let fc = f.value
+            let fkind = fc.kind()?
+            if eq_json_key_ci(fk, "Title") && fkind == .Str {
+                title = fc.as_str()?
+            } else if eq_json_key_ci(fk, "SubTitle") && fkind == .Str {
+                subtitle = fc.as_str()?
+            } else if eq_json_key_ci(fk, "AutoCompleteText") && fkind == .Str {
+                autocomplete = fc.as_str()?
+            } else if eq_json_key_ci(fk, "Score") && fkind == .Number {
+                score = (fc.as_f64()?).to_i32()
+            } else if eq_json_key_ci(fk, "ContextData") {
+                context_data_raw = std.text.from_utf8_lossy(fc.raw()?)
+            } else if eq_json_key_ci(fk, "JsonRPCAction") && fkind == .Object {
+                let ac = fc
+                while true {
+                    let ae = ac.next_field()?
+                    let .Some(af) = ae else { break }
+                    let afk = af.key_str()?
+                    let afc = af.value
+                    let afkind = afc.kind()?
+                    if eq_json_key_ci(afk, "method") && afkind == .Str {
+                        rpc_method = afc.as_str()?
+                    } else if eq_json_key_ci(afk, "dontHideAfterAction") && afkind == .Bool {
+                        dont_hide = afc.as_bool()?
+                    } else if eq_json_key_ci(afk, "parameters") {
+                        rpc_params_raw = std.text.from_utf8_lossy(afc.raw()?)
+                    }
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok || title.is_empty() { return .None }
+    .Some(RpcResultItem {
+        title: title
+        subtitle: subtitle
+        autocomplete: autocomplete
+        context_data_raw: context_data_raw
+        rpc_method: rpc_method
+        rpc_params_raw: rpc_params_raw
+        score: score
+        dont_hide: dont_hide
+    })
+}
+
+pub fn parse_rpc_results(resp_utf8: [u8]) -> Vec<RpcResultItem> {
+    let out: Vec<RpcResultItem> = []
+    let start = find_first_brace(resp_utf8)
+    if start >= resp_utf8.len() { return out }
+    let slice = resp_utf8[start..resp_utf8.len()]
+    let cur = std.json.Cursor.new(slice)
+    let _ok = try {
+        if (cur.kind()?) != .Object { return out }
+        let mc = cur
+        while true {
+            let entry = mc.next_field()?
+            let .Some(f) = entry else { break }
+            if eq_json_key_ci(f.key_str()?, "result") && (f.value.kind()?) == .Array {
+                let arr = f.value
+                let idx: i32 = 0
+                while true {
+                    let elem = arr.next_elem()?
+                    let .Some(ec) = elem else { break }
+                    if parse_rpc_item_obj(ec, 40000 - idx) is .Some(item) {
+                        out.push(move item)
+                    }
+                    idx = idx + 1
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    out
+}
+
+pub struct HostRpcParams {
+    pub arg0: str
+    pub arg1: str
+    pub bool1: bool
+}
+
+pub fn parse_host_rpc_params(params_utf8: [u8]) -> HostRpcParams {
+    let arg0 = ""
+    let arg1 = ""
+    let bool1 = false
+    let cur = std.json.Cursor.new(params_utf8)
+    let _ok = try {
+        if (cur.kind()?) == .Array {
+            let arr = cur
+            if arr.next_elem()? is .Some(e0) {
+                if (e0.kind()?) == .Str { arg0 = e0.as_str()? }
+            }
+            if arr.next_elem()? is .Some(e1) {
+                let k1 = e1.kind()?
+                if k1 == .Str { arg1 = e1.as_str()? }
+                else if k1 == .Bool { bool1 = e1.as_bool()? }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    HostRpcParams { arg0: arg0, arg1: arg1, bool1: bool1 }
+}
+
+// Writes one manifest field (0=id, 1=name, 2=desc, 3=author, 4=version,
+// 5=website, 6=icon_path, 7=execute_file, 8=action_keyword, 9=language) to UTF-16 `out`.
+// Returns 1 if JSON was a valid manifest object, 0 otherwise.
+@export("blaunch_json_manifest_field")
+pub fn json_manifest_field_c(json_utf8: [u8], field_id: i32, mut out: [u16]) -> i32 {
+    if !out.is_empty() { out[0] = 0u16 }
+    let .Some(m) = parse_plugin_manifest(json_utf8) else { return 0 }
+    let val = if field_id == 0 { m.id }
+        else if field_id == 1 { m.name }
+        else if field_id == 2 { m.description }
+        else if field_id == 3 { m.author }
+        else if field_id == 4 { m.version }
+        else if field_id == 5 { m.website }
+        else if field_id == 6 { m.icon_path }
+        else if field_id == 7 { m.execute_file }
+        else if field_id == 8 { m.action_keyword }
+        else if field_id == 9 { m.language }
+        else { "" }
+    write_utf8_to_u16(val, mut out)
+    1
+}
+
+@export("blaunch_encode_rpc_request")
+pub fn encode_rpc_request_c(method_u8: [u8], param_u8: [u8], mut out_u8: [u8]) -> u32 {
+    let method = std.text.from_utf8_lossy(method_u8)
+    let param = std.text.from_utf8_lossy(param_u8)
+    let encoded = encode_rpc_request(method, param)
+    write_bytes_to_u8(std.bytes.of_str(encoded).view_of(), mut out_u8)
+}
+
+@export("blaunch_rpc_result_count")
+pub fn rpc_result_count_c(resp_utf8: [u8]) -> i32 {
+    parse_rpc_results(resp_utf8).len().to_i32()
+}
+
+// Writes one field of RPC result `idx`:
+// 0=title, 1=subtitle, 2=autocomplete, 3=context_data_raw, 4=rpc_method, 5=rpc_params_raw.
+// Writes [score, dont_hide] into `out_meta` (if len >= 2).
+@export("blaunch_rpc_result_field")
+pub fn rpc_result_field_c(
+    resp_utf8: [u8],
+    idx: i32,
+    field_id: i32,
+    mut out: [u16],
+    mut out_meta: [i32],
+) -> i32 {
+    if !out.is_empty() { out[0] = 0u16 }
+    let items = parse_rpc_results(resp_utf8)
+    if idx < 0 || idx.to_u64() >= items.len() { return 0 }
+    let it = items[idx.to_u64()]
+    if out_meta.len() >= 2u64 {
+        out_meta[0] = it.score
+        out_meta[1] = if it.dont_hide { 1 } else { 0 }
+    }
+    let val = if field_id == 0 { it.title }
+        else if field_id == 1 { it.subtitle }
+        else if field_id == 2 { it.autocomplete }
+        else if field_id == 3 { it.context_data_raw }
+        else if field_id == 4 { it.rpc_method }
+        else if field_id == 5 { it.rpc_params_raw }
+        else { "" }
+    write_utf8_to_u16(val, mut out)
+    1
+}
+
+@export("blaunch_parse_host_rpc_params")
+pub fn parse_host_rpc_params_c(
+    params_utf8: [u8],
+    mut arg0_out: [u16],
+    mut arg1_out: [u16],
+    mut bool1_out: [i32],
+) -> i32 {
+    let p = parse_host_rpc_params(params_utf8)
+    write_utf8_to_u16(p.arg0, mut arg0_out)
+    write_utf8_to_u16(p.arg1, mut arg1_out)
+    if !bool1_out.is_empty() {
+        bool1_out[0] = if p.bool1 { 1 } else { 0 }
+    }
+    1
+}

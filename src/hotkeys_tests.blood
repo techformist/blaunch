@@ -1,0 +1,69 @@
+namespace blaunch
+
+priv fn str_to_u16_vec_hk(s: str) -> Vec<u16> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u16> = []
+    for i in 0..b.len() { out.push(b[i].to_u16()) }
+    out
+}
+
+priv fn u16_buf_to_str_hk(buf: [u16], len: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = std.num.min(len.to_u64(), buf.len())
+    for i in 0..n { out.push_byte(buf[i].to_u8()) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "parse_hotkey handles modifiers, aliases, lowercase, punctuation, and rejects invalid combos" {
+    let out: [u32; 2] = [0u32, 0u32]
+
+    assert parse_hotkey_c(str_to_u16_vec_hk("Ctrl+Alt+E").view_of(), mut out) == 1
+    assert out[0] == (MOD_CONTROL | MOD_ALT)
+    assert out[1] == 69u32
+
+    assert parse_hotkey_c(str_to_u16_vec_hk(" Shift + Escape ").view_of(), mut out) == 1
+    assert out[0] == MOD_SHIFT
+    assert out[1] == VK_ESCAPE
+
+    assert parse_hotkey_c(str_to_u16_vec_hk("Control+tilde").view_of(), mut out) == 1
+    assert out[0] == MOD_CONTROL
+    assert out[1] == VK_OEM_3
+
+    assert parse_hotkey_c(str_to_u16_vec_hk("Win+k").view_of(), mut out) == 1
+    assert out[0] == MOD_WIN
+    assert out[1] == 75u32
+
+    assert parse_hotkey_c(str_to_u16_vec_hk("F12").view_of(), mut out) == 1
+    assert out[0] == 0u32
+    assert out[1] == VK_F12
+
+    // Invalid: bare letter, Shift+letter, duplicate modifier, Ctrl+Alt+Delete, empty, unknown
+    assert parse_hotkey_c(str_to_u16_vec_hk("A").view_of(), mut out) == 0
+    assert parse_hotkey_c(str_to_u16_vec_hk("Shift+A").view_of(), mut out) == 0
+    assert parse_hotkey_c(str_to_u16_vec_hk("Ctrl+Ctrl+A").view_of(), mut out) == 0
+    assert parse_hotkey_c(str_to_u16_vec_hk("Ctrl+Alt+Delete").view_of(), mut out) == 0
+    assert parse_hotkey_c(str_to_u16_vec_hk("").view_of(), mut out) == 0
+    assert parse_hotkey_c(str_to_u16_vec_hk("Ctrl+Nope").view_of(), mut out) == 0
+}
+
+test "format_hotkey outputs compact and spaced display forms" {
+    let buf: [u16; 64] = [0u16; 64]
+    let n1 = format_hotkey_c(MOD_CONTROL | MOD_ALT, 69u32, 0, mut buf)
+    assert u16_buf_to_str_hk(buf, n1) == "Ctrl+Alt+E"
+
+    let n2 = format_hotkey_c(MOD_SHIFT, VK_ESCAPE, 1, mut buf)
+    assert u16_buf_to_str_hk(buf, n2) == "Shift + Esc"
+
+    let n3 = format_hotkey_c(MOD_WIN, VK_PRIOR, 1, mut buf)
+    assert u16_buf_to_str_hk(buf, n3) == "Win + PgUp"
+}
+
+test "validate_hotkey populates descriptive error messages" {
+    let err: [u16; 128] = [0u16; 128]
+    assert validate_hotkey_c(0u32, VK_SHIFT, mut err) == 0
+    assert err[0] != 0u16
+    assert validate_hotkey_c(MOD_CONTROL | MOD_ALT, VK_DELETE, mut err) == 0
+    assert err[0] != 0u16
+    assert validate_hotkey_c(MOD_SHIFT, VK_F5, mut err) == 1
+    assert validate_hotkey_c(0u32, VK_ESCAPE, mut err) == 1
+}

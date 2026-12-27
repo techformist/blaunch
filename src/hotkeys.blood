@@ -1,0 +1,310 @@
+namespace blaunch
+
+// Pure hotkey parsing, validation, and formatting migrated from native/store.c.
+// Only RegisterHotKey / UnregisterHotKey and WM_HOTKEY remain in C.
+
+pub const MOD_ALT: u32 = 1u32
+pub const MOD_CONTROL: u32 = 2u32
+pub const MOD_SHIFT: u32 = 4u32
+pub const MOD_WIN: u32 = 8u32
+
+pub const VK_BACK: u32 = 0x08u32
+pub const VK_TAB: u32 = 0x09u32
+pub const VK_RETURN: u32 = 0x0Du32
+pub const VK_SHIFT: u32 = 0x10u32
+pub const VK_CONTROL: u32 = 0x11u32
+pub const VK_MENU: u32 = 0x12u32
+pub const VK_PAUSE: u32 = 0x13u32
+pub const VK_ESCAPE: u32 = 0x1Bu32
+pub const VK_SPACE: u32 = 0x20u32
+pub const VK_PRIOR: u32 = 0x21u32
+pub const VK_NEXT: u32 = 0x22u32
+pub const VK_END: u32 = 0x23u32
+pub const VK_HOME: u32 = 0x24u32
+pub const VK_LEFT: u32 = 0x25u32
+pub const VK_UP: u32 = 0x26u32
+pub const VK_RIGHT: u32 = 0x27u32
+pub const VK_DOWN: u32 = 0x28u32
+pub const VK_SNAPSHOT: u32 = 0x2Cu32
+pub const VK_INSERT: u32 = 0x2Du32
+pub const VK_DELETE: u32 = 0x2Eu32
+pub const VK_LWIN: u32 = 0x5Bu32
+pub const VK_RWIN: u32 = 0x5Cu32
+pub const VK_F1: u32 = 0x70u32
+pub const VK_F2: u32 = 0x71u32
+pub const VK_F3: u32 = 0x72u32
+pub const VK_F4: u32 = 0x73u32
+pub const VK_F5: u32 = 0x74u32
+pub const VK_F6: u32 = 0x75u32
+pub const VK_F7: u32 = 0x76u32
+pub const VK_F8: u32 = 0x77u32
+pub const VK_F9: u32 = 0x78u32
+pub const VK_F10: u32 = 0x79u32
+pub const VK_F11: u32 = 0x7Au32
+pub const VK_F12: u32 = 0x7Bu32
+pub const VK_LSHIFT: u32 = 0xA0u32
+pub const VK_RSHIFT: u32 = 0xA1u32
+pub const VK_LCONTROL: u32 = 0xA2u32
+pub const VK_RCONTROL: u32 = 0xA3u32
+pub const VK_LMENU: u32 = 0xA4u32
+pub const VK_RMENU: u32 = 0xA5u32
+pub const VK_OEM_1: u32 = 0xBAu32
+pub const VK_OEM_PLUS: u32 = 0xBBu32
+pub const VK_OEM_COMMA: u32 = 0xBCu32
+pub const VK_OEM_MINUS: u32 = 0xBDu32
+pub const VK_OEM_PERIOD: u32 = 0xBEu32
+pub const VK_OEM_2: u32 = 0xBFu32
+pub const VK_OEM_3: u32 = 0xC0u32
+pub const VK_OEM_4: u32 = 0xDBu32
+pub const VK_OEM_5: u32 = 0xDCu32
+pub const VK_OEM_6: u32 = 0xDDu32
+pub const VK_OEM_7: u32 = 0xDEu32
+
+struct NamedKeyDef {
+    vk: u32
+    name: str
+    alias: str
+    bare_safe: bool
+    shift_safe: bool
+}
+
+priv fn named_keys() -> Vec<NamedKeyDef> {
+    [
+        NamedKeyDef { vk: VK_ESCAPE, name: "Esc", alias: "Escape", bare_safe: true, shift_safe: true },
+        NamedKeyDef { vk: VK_SPACE, name: "Space", alias: "", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_TAB, name: "Tab", alias: "", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_RETURN, name: "Enter", alias: "Return", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_BACK, name: "Backspace", alias: "", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_F1, name: "F1", alias: "", bare_safe: true, shift_safe: true },
+        NamedKeyDef { vk: VK_F2, name: "F2", alias: "", bare_safe: true, shift_safe: true },
+        NamedKeyDef { vk: VK_F3, name: "F3", alias: "", bare_safe: true, shift_safe: true },
+        NamedKeyDef { vk: VK_F4, name: "F4", alias: "", bare_safe: true, shift_safe: true },
+        NamedKeyDef { vk: VK_F5, name: "F5", alias: "", bare_safe: true, shift_safe: true },
+        NamedKeyDef { vk: VK_F6, name: "F6", alias: "", bare_safe: true, shift_safe: true },
+        NamedKeyDef { vk: VK_F7, name: "F7", alias: "", bare_safe: true, shift_safe: true },
+        NamedKeyDef { vk: VK_F8, name: "F8", alias: "", bare_safe: true, shift_safe: true },
+        NamedKeyDef { vk: VK_F9, name: "F9", alias: "", bare_safe: true, shift_safe: true },
+        NamedKeyDef { vk: VK_F10, name: "F10", alias: "", bare_safe: true, shift_safe: true },
+        NamedKeyDef { vk: VK_F11, name: "F11", alias: "", bare_safe: true, shift_safe: true },
+        NamedKeyDef { vk: VK_F12, name: "F12", alias: "", bare_safe: true, shift_safe: true },
+        NamedKeyDef { vk: VK_INSERT, name: "Insert", alias: "Ins", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_DELETE, name: "Delete", alias: "Del", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_HOME, name: "Home", alias: "", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_END, name: "End", alias: "", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_PRIOR, name: "PgUp", alias: "PageUp", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_NEXT, name: "PgDn", alias: "PageDown", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_PAUSE, name: "Pause", alias: "", bare_safe: true, shift_safe: false },
+        NamedKeyDef { vk: VK_SNAPSHOT, name: "PrintScreen", alias: "PrtSc", bare_safe: true, shift_safe: false },
+        NamedKeyDef { vk: VK_UP, name: "Up", alias: "", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_DOWN, name: "Down", alias: "", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_LEFT, name: "Left", alias: "", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_RIGHT, name: "Right", alias: "", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_OEM_3, name: "`", alias: "Backquote", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_OEM_MINUS, name: "-", alias: "", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_OEM_PLUS, name: "=", alias: "", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_OEM_4, name: "[", alias: "", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_OEM_6, name: "]", alias: "", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_OEM_5, name: "\\", alias: "", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_OEM_1, name: ";", alias: "", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_OEM_7, name: "'", alias: "", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_OEM_COMMA, name: ",", alias: "", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_OEM_PERIOD, name: ".", alias: "", bare_safe: false, shift_safe: false },
+        NamedKeyDef { vk: VK_OEM_2, name: "/", alias: "", bare_safe: false, shift_safe: false },
+    ]
+}
+
+priv fn is_modifier_vk(vk: u32) -> bool {
+    vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+    vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+    vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+    vk == VK_LWIN || vk == VK_RWIN
+}
+
+priv fn find_named_key(vk: u32) -> Option<NamedKeyDef> {
+    let table = named_keys()
+    for i in 0..table.len() {
+        if table[i].vk == vk {
+            let found = table[i]
+            return .Some(NamedKeyDef {
+                vk: found.vk
+                name: found.name.clone()
+                alias: found.alias.clone()
+                bare_safe: found.bare_safe
+                shift_safe: found.shift_safe
+            })
+        }
+    }
+    .None
+}
+
+priv fn eq_u16_str_ci(a: [u16], s: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    if a.len() != sb.len() { return false }
+    for i in 0..a.len() {
+        if to_lower_ascii(a[i]) != to_lower_ascii(sb[i].to_u16()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_u16_inline(s: [u16]) -> [u16] {
+    let lo: u64 = 0u64
+    while lo < s.len() && (s[lo] == 32u16 || s[lo] == 9u16) { lo = lo + 1u64 }
+    let hi: u64 = s.len()
+    while hi > lo && (s[hi - 1u64] == 32u16 || s[hi - 1u64] == 9u16) { hi = hi - 1u64 }
+    s[lo..hi]
+}
+
+priv fn push_ascii_to_u16(mut out: [u16], pos: u64, s: str) -> u64 {
+    if out.is_empty() { return pos }
+    let max_w = out.len() - 1u64
+    let sb = std.bytes.of_str(s)
+    let w = pos
+    for i in 0..sb.len() {
+        if w >= max_w { break }
+        out[w] = sb[i].to_u16()
+        w = w + 1u64
+    }
+    w
+}
+
+@export("blaunch_validate_hotkey")
+pub fn validate_hotkey_c(mods: u32, vk: u32, mut err_out: [u16]) -> i32 {
+    if !err_out.is_empty() { err_out[0] = 0u16 }
+    if vk == 0u32 || is_modifier_vk(vk) {
+        let _w = push_ascii_to_u16(mut err_out, 0u64, "Press a non-modifier key together with a modifier (or Shift+Esc / F1-F12).")
+        if !err_out.is_empty() { err_out[_w] = 0u16 }
+        return 0
+    }
+    let is_alnum = (vk >= 65u32 && vk <= 90u32) || (vk >= 48u32 && vk <= 57u32)
+    let nk = find_named_key(vk)
+    if !is_alnum && nk.is_none() {
+        let _w = push_ascii_to_u16(mut err_out, 0u64, "That key is not supported for global shortcuts. Choose another key.")
+        if !err_out.is_empty() { err_out[_w] = 0u16 }
+        return 0
+    }
+    if mods == (MOD_CONTROL + MOD_ALT) && vk == VK_DELETE {
+        let _w = push_ascii_to_u16(mut err_out, 0u64, "Ctrl+Alt+Delete is reserved by Windows. Choose another shortcut.")
+        if !err_out.is_empty() { err_out[_w] = 0u16 }
+        return 0
+    }
+    if mods == 0u32 {
+        if nk is .Some(def) {
+            if def.bare_safe { return 1 }
+        }
+        let _w = push_ascii_to_u16(mut err_out, 0u64, "Add Ctrl, Alt, or Win -- or use Shift+Esc or F1-F12.")
+        if !err_out.is_empty() { err_out[_w] = 0u16 }
+        return 0
+    }
+    if mods == MOD_SHIFT {
+        if nk is .Some(def) {
+            if def.shift_safe { return 1 }
+        }
+        let _w = push_ascii_to_u16(mut err_out, 0u64, "Shift alone works with Esc or F1-F12. Add Ctrl, Alt, or Win for other keys.")
+        if !err_out.is_empty() { err_out[_w] = 0u16 }
+        return 0
+    }
+    if (mods & (MOD_CONTROL | MOD_ALT | MOD_WIN)) != 0u32 {
+        return 1
+    }
+    let _w = push_ascii_to_u16(mut err_out, 0u64, "Invalid modifier combination.")
+    if !err_out.is_empty() { err_out[_w] = 0u16 }
+    0
+}
+
+@export("blaunch_parse_hotkey")
+pub fn parse_hotkey_c(value: [u16], mut out_mods_vk: [u32]) -> i32 {
+    let trimmed = trim_u16_inline(value)
+    if trimmed.is_empty() { return 0 }
+    let mods: u32 = 0u32
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        if trimmed[i] == 43u16 {
+            let part = trim_u16_inline(trimmed[start..i])
+            let m: u32 = if eq_u16_str_ci(part, "Ctrl") || eq_u16_str_ci(part, "Control") {
+                MOD_CONTROL
+            } else if eq_u16_str_ci(part, "Alt") {
+                MOD_ALT
+            } else if eq_u16_str_ci(part, "Shift") {
+                MOD_SHIFT
+            } else if eq_u16_str_ci(part, "Win") {
+                MOD_WIN
+            } else {
+                0u32
+            }
+            if m == 0u32 || (mods & m) != 0u32 { return 0 }
+            mods = mods | m
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    let key_part = trim_u16_inline(trimmed[start..trimmed.len()])
+    if key_part.is_empty() { return 0 }
+
+    let vk: u32 = 0u32
+    let matched = false
+    let table = named_keys()
+    for j in 0..table.len() {
+        if eq_u16_str_ci(key_part, table[j].name) ||
+           (!table[j].alias.is_empty() && eq_u16_str_ci(key_part, table[j].alias)) {
+            vk = table[j].vk
+            matched = true
+            break
+        }
+    }
+    if !matched && eq_u16_str_ci(key_part, "Tilde") {
+        vk = VK_OEM_3
+        matched = true
+    }
+    if !matched && key_part.len() == 1u64 {
+        let c = key_part[0]
+        if c >= 97u16 && c <= 122u16 { c = c - 32u16 }
+        if (c >= 65u16 && c <= 90u16) || (c >= 48u16 && c <= 57u16) {
+            vk = c.to_u32()
+            matched = true
+        }
+    }
+    if !matched { return 0 }
+    let dummy_err: [u16; 1] = [0u16]
+    if validate_hotkey_c(mods, vk, mut dummy_err) == 0 { return 0 }
+    if out_mods_vk.len() >= 2u64 {
+        out_mods_vk[0] = mods
+        out_mods_vk[1] = vk
+    }
+    1
+}
+
+@export("blaunch_format_hotkey")
+pub fn format_hotkey_c(mods: u32, vk: u32, spaced: i32, mut out: [u16]) -> u32 {
+    if out.is_empty() { return 0u32 }
+    let sep = if spaced != 0 { " + " } else { "+" }
+    let w: u64 = 0u64
+    if (mods & MOD_CONTROL) != 0u32 {
+        w = push_ascii_to_u16(mut out, w, "Ctrl")
+        w = push_ascii_to_u16(mut out, w, sep)
+    }
+    if (mods & MOD_ALT) != 0u32 {
+        w = push_ascii_to_u16(mut out, w, "Alt")
+        w = push_ascii_to_u16(mut out, w, sep)
+    }
+    if (mods & MOD_SHIFT) != 0u32 {
+        w = push_ascii_to_u16(mut out, w, "Shift")
+        w = push_ascii_to_u16(mut out, w, sep)
+    }
+    if (mods & MOD_WIN) != 0u32 {
+        w = push_ascii_to_u16(mut out, w, "Win")
+        w = push_ascii_to_u16(mut out, w, sep)
+    }
+    if find_named_key(vk) is .Some(nk) {
+        w = push_ascii_to_u16(mut out, w, nk.name)
+    } else if (vk >= 65u32 && vk <= 90u32) || (vk >= 48u32 && vk <= 57u32) {
+        if w < out.len() - 1u64 {
+            out[w] = vk.to_u16()
+            w = w + 1u64
+        }
+    }
+    out[w] = 0u16
+    w.to_u32()
+}

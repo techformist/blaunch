@@ -1,0 +1,119 @@
+namespace blaunch
+
+test "p1_color parses #RRGGBB and builds all 6 swatch rows" {
+    let rows = p1_color_query("#3b82f6", false)
+    assert rows.len() == 6
+    assert rows[0].title == "#3B82F6"
+    assert rows[0].local_arg == "#3B82F6"
+    assert rows[0].swatch_rgb == 0x3B82F6
+    assert rows[0].flags == P1_FLAG_SWATCH
+    assert rows[0].score == 56000
+
+    assert rows[1].title == "rgb(59, 130, 246)"
+    assert rows[1].score == 55000
+    assert rows[1].swatch_rgb == 0x3B82F6
+
+    assert rows[2].title == "hsl(217, 91%, 60%)"
+    assert rows[2].score == 54000
+
+    assert rows[3].title == "rgb(0.23, 0.51, 0.96)"
+    assert rows[3].subtitle.contains("--color: #3b82f6;")
+    assert rows[3].score == 53000
+
+    assert rows[4].title.contains("3.68:1")
+    assert rows[4].title.contains("5.71:1")
+    assert rows[4].subtitle.contains("AA")
+    assert rows[4].local_arg == "5.71:1"
+    assert rows[4].score == 52000
+
+    assert rows[5].title == "#C47D09"
+    assert rows[5].local_arg == "#C47D09"
+    assert rows[5].swatch_rgb == 0xC47D09
+    assert rows[5].flags == P1_FLAG_SWATCH
+}
+
+test "p1_color parses #RGB and #RRGGBBAA" {
+    let short_rows = p1_color_query(" #f0a ", true)
+    assert short_rows.len() == 6
+    assert short_rows[0].title == "#FF00AA"
+    assert short_rows[0].swatch_rgb == 0xFF00AA
+    assert short_rows[1].title == "rgb(255, 0, 170)"
+
+    let alpha_rows = p1_color_query("#3b82f680", true)
+    assert alpha_rows.len() == 6
+    assert alpha_rows[0].title == "#3B82F6"
+    assert alpha_rows[0].subtitle.contains("alpha")
+    assert alpha_rows[1].subtitle.contains("rgba(")
+}
+
+test "p1_color parses rgb(), rgba(), and hsl()" {
+    let rgb_rows = p1_color_query("rgb(59, 130, 246)", true)
+    assert rgb_rows.len() == 6
+    assert rgb_rows[0].title == "#3B82F6"
+
+    let rgba_rows = p1_color_query("RGBA(255, 0, 0, 0.5)", true)
+    assert rgba_rows.len() == 6
+    assert rgba_rows[0].title == "#FF0000"
+    assert rgba_rows[0].subtitle.contains("alpha 0.50")
+
+    let hsl_rows = p1_color_query("hsl(0, 100%, 50%)", true)
+    assert hsl_rows.len() == 6
+    assert hsl_rows[0].title == "#FF0000"
+    assert hsl_rows[2].title == "hsl(0, 100%, 50%)"
+
+    let hsl_blue = p1_color_query("hsl(240, 100%, 50%)", false)
+    assert hsl_blue.len() == 6
+    assert hsl_blue[0].title == "#0000FF"
+
+    // Out-of-range values rejected
+    assert p1_color_query("rgb(256, 0, 0)", true).is_empty()
+    assert p1_color_query("hsl(361, 50%, 50%)", false).is_empty()
+    assert p1_color_query("rgba(10, 20, 30, 1.5)", true).is_empty()
+}
+
+test "p1_color contrast ratios for black and white" {
+    let white_rows = p1_color_query("#FFFFFF", false)
+    assert white_rows.len() == 6
+    assert white_rows[4].title.contains("1.00:1")
+    assert white_rows[4].title.contains("21.00:1")
+    assert white_rows[4].subtitle.contains("AAA")
+    assert white_rows[4].local_arg == "21.00:1"
+    assert white_rows[5].title == "#000000"
+    assert white_rows[5].swatch_rgb == 0
+
+    let black_rows = p1_color_query("#000000", false)
+    assert black_rows.len() == 6
+    assert black_rows[4].title.contains("21.00:1")
+    assert black_rows[4].local_arg == "21.00:1"
+    assert black_rows[5].title == "#FFFFFF"
+    assert black_rows[5].swatch_rgb == 0xFFFFFF
+}
+
+test "p1_color global mode ignores bare hex, named colors, and non-colors" {
+    assert p1_color_query("", true).is_empty()
+    assert p1_color_query("3b82f6", true).is_empty()
+    assert p1_color_query("123456", true).is_empty()
+    assert p1_color_query("red", true).is_empty()
+    assert p1_color_query("hello world", true).is_empty()
+    assert p1_color_query("#12345", true).is_empty()
+    assert p1_color_query("#gggggg", true).is_empty()
+}
+
+test "p1_color explicit mode handles bare hex, named colors, and empty palette" {
+    let bare = p1_color_query("3b82f6", false)
+    assert bare.len() == 6
+    assert bare[0].title == "#3B82F6"
+
+    let named = p1_color_query("Coral", false)
+    assert named.len() == 6
+    assert named[0].title == "#FF7F50"
+    assert named[0].swatch_rgb == 0xFF7F50
+
+    let empty = p1_color_query("", false)
+    assert empty.len() == 20
+    assert empty[0].flags == P1_FLAG_SWATCH
+
+    let partial = p1_color_query("crim", false)
+    assert !partial.is_empty()
+    assert partial[0].title.contains("crimson")
+}

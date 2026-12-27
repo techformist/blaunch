@@ -1,0 +1,315 @@
+namespace blaunch
+
+// Query history (history.tsv) and usage frequency/recency tracking (usage.tsv)
+// using Blood std.sys.Fs (atomic UTF-8 writes), migrated from native/store.c.
+
+pub const MAX_HISTORY_ENTRIES: u64 = 50u64
+pub const MAX_USAGE_ENTRIES: u64 = 512u64
+pub const MAX_HISTORY_QUERY_BYTES: u64 = 1024u64
+
+pub struct UsageRecord {
+    pub key: str
+    pub launches: i32
+    pub last_ts: i64
+}
+
+priv fn escape_tsv_field(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn unescape_tsv_field(s: str) -> Option<str> {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 92u8 {
+            if i + 1u64 >= bytes.len() { return .None }
+            let nx = bytes[i + 1u64]
+            if nx == 92u8 { out.push_byte(92u8) }
+            else if nx == 116u8 { out.push_byte(9u8) }
+            else if nx == 114u8 { out.push_byte(13u8) }
+            else if nx == 110u8 { out.push_byte(10u8) }
+            else { return .None }
+            i = i + 2u64
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn to_lower_str_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn eq_str_ci(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ab.len() != bb.len() { return false }
+    for i in 0..ab.len() {
+        let ca = if ab[i] >= 65u8 && ab[i] <= 90u8 { ab[i] + 32u8 } else { ab[i] }
+        let cb = if bb[i] >= 65u8 && bb[i] <= 90u8 { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+pub fn parse_history_tsv(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        if out.len() >= MAX_HISTORY_ENTRIES { break }
+        let raw = lines[i].trim()
+        if raw.is_empty() { continue }
+        let .Some(unesc) = unescape_tsv_field(raw) else { continue }
+        let item = unesc.trim()
+        if item.is_empty() || item.len() > MAX_HISTORY_QUERY_BYTES { continue }
+        let dup = for j in 0..out.len() {
+            if eq_str_ci(out[j], item) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            out.push(item)
+        }
+    }
+    out
+}
+
+pub fn format_history_tsv(items: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        out.push_str(escape_tsv_field(items[i]))
+        out.push_str("\r\n")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn add_history_entry(move items: Vec<str>, query: str) -> Vec<str> {
+    let trimmed = query.trim()
+    if trimmed.is_empty() { return items }
+    let next: Vec<str> = [trimmed.clone()]
+    for i in 0..items.len() {
+        if next.len() >= MAX_HISTORY_ENTRIES { break }
+        if !eq_str_ci(items[i], trimmed) {
+            next.push(items[i].clone())
+        }
+    }
+    next
+}
+
+pub fn parse_usage_tsv(text: str) -> Vec<UsageRecord> {
+    let out: Vec<UsageRecord> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let raw = lines[i].trim()
+        if raw.is_empty() || raw.starts_with("#") { continue }
+        let parts = raw.split("\t")
+        if parts.len() < 3u64 { continue }
+        let .Some(key_raw) = unescape_tsv_field(parts[0]) else { continue }
+        let key = to_lower_str_ascii(key_raw)
+        if key.is_empty() { continue }
+        let launches_i64 = std.num.parse_i64(parts[1]) catch {
+            std.Malformed { .. } => 0
+            std.Overflow { .. } => 2147483647
+        }
+        if launches_i64 <= 0 { continue }
+        let ts = std.num.parse_i64(parts[2]) catch {
+            std.Malformed { .. } => -1
+            std.Overflow { .. } => -1
+        }
+        if ts < 0 { continue }
+        let launches = if launches_i64 > 2147483647 { 2147483647 } else { launches_i64.to_i32() }
+        let found = for j in 0..out.len() {
+            if out[j].key == key {
+                let sum = out[j].launches.to_i64() + launches.to_i64()
+                out[j].launches = if sum > 2147483647 { 2147483647 } else { sum.to_i32() }
+                if ts > out[j].last_ts { out[j].last_ts = ts }
+                break true
+            }
+        } else {
+            false
+        }
+        if !found && out.len() < MAX_USAGE_ENTRIES {
+            out.push(UsageRecord { key: key, launches: launches, last_ts: ts })
+        }
+    }
+    out
+}
+
+pub fn format_usage_tsv(entries: [UsageRecord]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..entries.len() {
+        out.push_str(escape_tsv_field(entries[i].key))
+        out.push_byte(9u8)
+        out.push_i64(entries[i].launches.to_i64())
+        out.push_byte(9u8)
+        out.push_i64(entries[i].last_ts)
+        out.push_str("\r\n")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn record_usage_entry(move entries: Vec<UsageRecord>, key: str, now_ts: i64) -> Vec<UsageRecord> {
+    let folded = to_lower_str_ascii(key)
+    if folded.is_empty() { return entries }
+    for i in 0..entries.len() {
+        if entries[i].key == folded {
+            if entries[i].launches < 2147483647 {
+                entries[i].launches = entries[i].launches + 1
+            }
+            entries[i].last_ts = now_ts
+            return entries
+        }
+    }
+    if entries.len() >= MAX_USAGE_ENTRIES {
+        let evict: u64 = 0u64
+        for i in 1..entries.len() {
+            if entries[i].last_ts < entries[evict].last_ts ||
+               (entries[i].last_ts == entries[evict].last_ts &&
+                entries[i].launches < entries[evict].launches) {
+                evict = i
+            }
+        }
+        entries[evict] = UsageRecord { key: folded, launches: 1, last_ts: now_ts }
+    } else {
+        entries.push(UsageRecord { key: folded, launches: 1, last_ts: now_ts })
+    }
+    entries
+}
+
+priv fn read_existing_tsv(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !(std.sys.Fs.exists(path)?) { return "" }
+    std.sys.Fs.read_text(path)?
+}
+
+pub fn history_add_file(path: str, query: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || query.trim().is_empty() { return false }
+    let ok = try {
+        let existing = read_existing_tsv(path)?
+        let items = add_history_entry(move parse_history_tsv(existing), query)
+        let serialized = format_history_tsv(items.view_of())
+        let bytes = std.bytes.of_str(serialized)
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.Malformed { .. } => false
+    }
+    ok
+}
+
+pub fn history_clear_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let empty: [u8; 0] = []
+    std.sys.Fs.write_atomic(path, empty) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+pub fn usage_record_file(path: str, key: str, now_ts: i64) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || key.is_empty() { return false }
+    let ok = try {
+        let existing = read_existing_tsv(path)?
+        let entries = record_usage_entry(move parse_usage_tsv(existing), key, now_ts)
+        let serialized = format_usage_tsv(entries.view_of())
+        let bytes = std.bytes.of_str(serialized)
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.Malformed { .. } => false
+    }
+    ok
+}
+
+pub fn usage_clear_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let empty: [u8; 0] = []
+    std.sys.Fs.write_atomic(path, empty) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+@export("blaunch_history_add_file")
+pub fn history_add_file_c(path_u8: [u8], query_u8: [u8]) -> i32 {
+    let path = std.text.from_utf8_lossy(path_u8)
+    let query = std.text.from_utf8_lossy(query_u8)
+    let ok = provide { std.sys.SystemFs } { history_add_file(path, query) }
+    if ok { 1 } else { 0 }
+}
+
+@export("blaunch_history_clear_file")
+pub fn history_clear_file_c(path_u8: [u8]) -> i32 {
+    let path = std.text.from_utf8_lossy(path_u8)
+    let ok = provide { std.sys.SystemFs } { history_clear_file(path) }
+    if ok { 1 } else { 0 }
+}
+
+@export("blaunch_usage_record_file")
+pub fn usage_record_file_c(path_u8: [u8], key_u8: [u8], now_ts: i64) -> i32 {
+    let path = std.text.from_utf8_lossy(path_u8)
+    let key = std.text.from_utf8_lossy(key_u8)
+    let ok = provide { std.sys.SystemFs } { usage_record_file(path, key, now_ts) }
+    if ok { 1 } else { 0 }
+}
+
+@export("blaunch_usage_clear_file")
+pub fn usage_clear_file_c(path_u8: [u8]) -> i32 {
+    let path = std.text.from_utf8_lossy(path_u8)
+    let ok = provide { std.sys.SystemFs } { usage_clear_file(path) }
+    if ok { 1 } else { 0 }
+}
+
+@export("blaunch_parse_usage_line")
+pub fn parse_usage_line_c(line_u8: [u8], mut key_out: [u8], mut out_vals: [i64]) -> i32 {
+    let line = std.text.from_utf8_lossy(line_u8)
+    let entries = parse_usage_tsv(line)
+    if entries.is_empty() { return 0 }
+    let e = entries[0]
+    let kb = std.bytes.of_str(e.key)
+    let n = std.num.min(kb.len(), if key_out.is_empty() { 0u64 } else { key_out.len() - 1u64 })
+    for i in 0..n {
+        key_out[i] = kb[i]
+    }
+    if !key_out.is_empty() {
+        key_out[n] = 0u8
+    }
+    if out_vals.len() >= 2u64 {
+        out_vals[0] = e.launches.to_i64()
+        out_vals[1] = e.last_ts
+    }
+    n.to_i32()
+}

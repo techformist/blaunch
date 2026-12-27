@@ -1,0 +1,1969 @@
+namespace blaunch.settings_ui
+
+// Unified BLaunch Settings workspace built with Blood's pkg/ui (D3D12 + DirectWrite on Windows).
+// Left-rail 6-section layout matching manager_ui.blood and sharing blaunch.ui_theme tokens.
+// Standalone entry: `blood build blaunch.settings_ui.main -o build\BLaunch-Settings-UI.exe`.
+
+pub struct PluginEntry {
+    pub id: str
+    pub name: str
+    pub description: str
+    pub author: str
+    pub version: str
+    pub keyword: str
+    pub status: str
+    pub enabled: bool
+    pub is_third_party: bool
+}
+
+pub enum SettingsReq {
+    None
+    ApplyHotkey { pub slot: i32, pub text: str }
+    TogglePlugin { pub idx: i32, pub enabled: bool }
+    SetPluginKeyword { pub idx: i32, pub keyword: str }
+    RemovePlugin { pub idx: i32 }
+    InstallPluginZip
+    InstallPluginFolder
+    InstallPluginGithub { pub url: str }
+    UpdateAllPlugins
+    OpenPluginFolder { pub idx: i32 }
+    ClearHistory
+    ClearUsage
+    SetGameMode { pub enabled: bool }
+    OpenManager { pub tab: u64 }
+    CopyText { pub text: str }
+    Save
+    Close
+    ResetDefaults
+}
+
+@derive(Eq)
+pub enum SettingsMsg {
+    SetTab { tab: u64 }
+    SearchFilterChanged { pub q: str }
+    ClearSearchFilter
+    ToggleAutostart
+    ToggleStartHidden
+    ToggleShowTray
+    ToggleGameMode
+    ToggleTopmost
+    ToggleHideOnBlur
+    ToggleCursorMonitor
+    ToggleRememberQuery
+    SetPosition { idx: u64 }
+    SetSearchEngine { idx: u64 }
+    SetThemeKind { idx: u64 }
+    SetWidth { val: f32 }
+    SetOpacity { val: f32 }
+    SetBackdrop { idx: u64 }
+    SetCorners { idx: u64 }
+    SetMaxResults { val: f32 }
+    ToggleShowIcons
+    ToggleShowSubtitles
+    ToggleShowBadges
+    ToggleShowHints
+    ToggleShowNumbers
+    ToggleShowClock
+    SetDelayMs { val: f32 }
+    ToggleWrapSelection
+    ToggleUsageBoost
+    ToggleCalcGlobal
+    ToggleSingleClickLaunch
+    ToggleEscClearsFirst
+    ToggleCompactEmptyQuery
+    ToggleSnippetGlobalExpand
+    SetSnippetTriggerMode { idx: u64 }
+    ToggleSnippetPaletteInsert
+    ClearHistory
+    ClearUsage
+    HotkeyDraftChanged { pub slot: i32, pub text: str }
+    SetHotkeyPreset { pub slot: i32, pub text: str }
+    ApplyHotkey { pub slot: i32 }
+    ClearHotkey { pub slot: i32 }
+    OpenManager { pub tab: u64 }
+    PluginFilterChanged { pub q: str }
+    ClearPluginFilter
+    SelectPlugin { pub idx: i32 }
+    TogglePlugin { pub idx: i32 }
+    PluginKwDraftChanged { pub val: str }
+    SavePluginKeyword { pub idx: i32 }
+    PluginGhDraftChanged { pub val: str }
+    InstallPluginZip
+    InstallPluginFolder
+    InstallPluginGithub
+    UpdateAllPlugins
+    OpenPluginFolder { pub idx: i32 }
+    RequestRemovePlugin { pub idx: i32 }
+    ConfirmRemovePlugin { pub idx: i32 }
+    CancelRemovePlugin
+    CopyCliText { pub text: str }
+    ResetDefaults
+    Save
+    Close
+}
+
+pub struct SettingsUiState {
+    pub active_tab: u64 = 0u64
+    pub search_filter: str = ""
+    pub start_with_windows: bool = false
+    pub start_hidden_in_tray: bool = true
+    pub show_tray_icon: bool = true
+    pub game_mode: bool = false
+    pub always_on_top: bool = true
+    pub hide_on_blur: bool = true
+    pub open_on_cursor_monitor: bool = false
+    pub remember_last_query: bool = false
+    pub position_mode: u64 = 0u64
+    pub search_engine: u64 = 0u64
+    pub theme_idx: u64 = 0u64
+    pub window_width: f32 = 660.0
+    pub opacity: f32 = 100.0
+    pub backdrop_mode: u64 = 0u64
+    pub corner_mode: u64 = 0u64
+    pub max_results: f32 = 7.0
+    pub show_icons: bool = true
+    pub show_subtitles: bool = true
+    pub show_badges: bool = false
+    pub show_shortcut_hints: bool = true
+    pub show_result_numbers: bool = false
+    pub show_clock: bool = true
+    pub query_delay_ms: f32 = 0.0
+    pub wrap_selection: bool = true
+    pub usage_boost: bool = true
+    pub calc_global: bool = true
+    pub single_click_launch: bool = true
+    pub esc_clears_first: bool = true
+    pub compact_empty_query: bool = false
+    pub snippet_global_expand: bool = true
+    pub snippet_trigger_mode: u64 = 0u64
+    pub snippet_palette_insert: bool = true
+    pub saved_once: bool = false
+    pub hotkey_launcher: str = "Shift+Esc"
+    pub hotkey_snippets: str = "Ctrl+Alt+E"
+    pub hotkey_launcher_active: str = "Shift+Esc"
+    pub hotkey_snippets_active: str = "Ctrl+Alt+E"
+    pub hotkey_launcher_ok: bool = true
+    pub hotkey_snippets_ok: bool = true
+    pub hotkey_error: str = ""
+    pub hotkey_status: str = ""
+    pub plugins: Vec<PluginEntry> = []
+    pub plugin_filter: str = ""
+    pub plugin_selected: i32 = -1
+    pub plugin_kw_draft: str = ""
+    pub plugin_gh_draft: str = ""
+    pub plugin_op_busy: bool = false
+    pub plugin_status: str = ""
+    pub plugin_confirm_remove: bool = false
+    pub exe_path: str = "BLaunch.exe"
+    pub cli_status: str = ""
+    pub pending_req: SettingsReq = .None
+}
+
+pub fn SettingsUiState.new() -> SettingsUiState {
+    SettingsUiState {}
+}
+
+pub fn SettingsUiState.with_demo_plugins() -> SettingsUiState {
+    let s = SettingsUiState {}
+    s.plugins.push(PluginEntry {
+        id: "blaunch.calculator"
+        name: "Calculator"
+        description: "Evaluate math expressions inline using = or globally without a prefix."
+        author: "BLaunch Team"
+        version: "0.3.0"
+        keyword: "="
+        status: "Built-in"
+        enabled: true
+        is_third_party: false
+    })
+    s.plugins.push(PluginEntry {
+        id: "blaunch.websearch"
+        name: "Web Search"
+        description: "Search your default engine directly from the palette."
+        author: "BLaunch Team"
+        version: "0.3.0"
+        keyword: "w"
+        status: "Built-in"
+        enabled: true
+        is_third_party: false
+    })
+    s.plugins.push(PluginEntry {
+        id: "blaunch.system"
+        name: "System Commands"
+        description: "Lock, sleep, restart, empty recycle bin, and quick Windows actions."
+        author: "BLaunch Team"
+        version: "0.3.0"
+        keyword: "sys"
+        status: "Built-in"
+        enabled: true
+        is_third_party: false
+    })
+    s.plugins.push(PluginEntry {
+        id: "blaunch.windows"
+        name: "Window Switcher"
+        description: "Find and bring any open top-level desktop window to the foreground."
+        author: "BLaunch Team"
+        version: "0.3.0"
+        keyword: "win"
+        status: "Built-in"
+        enabled: true
+        is_third_party: false
+    })
+    s.plugins.push(PluginEntry {
+        id: "blaunch.text"
+        name: "Text & Clipboard"
+        description: "Transform text case, encode/decode, and inspect clipboard contents."
+        author: "BLaunch Team"
+        version: "0.3.0"
+        keyword: "clip"
+        status: "Built-in"
+        enabled: true
+        is_third_party: false
+    })
+    s.plugins.push(PluginEntry {
+        id: "blaunch.actions"
+        name: "BLaunch Actions"
+        description: "Open Settings, Library, reload config, rescan apps, or quit BLaunch."
+        author: "BLaunch Team"
+        version: "0.3.0"
+        keyword: "bl"
+        status: "Built-in"
+        enabled: true
+        is_third_party: false
+    })
+    s
+}
+
+priv fn ascii_contains_ci(hay: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let hb = std.bytes.of_str(hay)
+    let nb = std.bytes.of_str(needle)
+    if nb.len() > hb.len() { return false }
+    let i: u64 = 0u64
+    while i + nb.len() <= hb.len() {
+        let j: u64 = 0u64
+        while j < nb.len() {
+            let a = hb[i + j]
+            let b = nb[j]
+            let al = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+            let bl = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            if al != bl { break }
+            j = j + 1u64
+        }
+        if j == nb.len() { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn section_title(tab: u64) -> str {
+    if tab == 0u64 { "General" }
+    else if tab == 1u64 { "Appearance" }
+    else if tab == 2u64 { "Search" }
+    else if tab == 3u64 { "Shortcuts" }
+    else if tab == 4u64 { "Plugins" }
+    else { "Automation & CLI" }
+}
+
+priv fn section_subtitle(tab: u64) -> str {
+    if tab == 0u64 { "Startup, focus layering, placement, and default search engine." }
+    else if tab == 1u64 { "Theme palette, window chrome, backdrop, and live preview." }
+    else if tab == 2u64 { "Ranking behavior, query latency, interaction, and cache controls." }
+    else if tab == 3u64 { "Global hotkeys and built-in palette keyboard shortcuts." }
+    else if tab == 4u64 { "Manage first-party Blood plugins and isolated third-party extensions." }
+    else { "Drive BLaunch from Stream Deck, AutoHotkey, shortcuts, or scripts." }
+}
+
+priv fn settings_card<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    subtitle: str,
+    t: blaunch.ui_theme.PaletteTokens,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.xy(16.0, 13.0)
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: st }) { mut v =>
+        if !title.is_empty() || !subtitle.is_empty() {
+            v.col("header", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                if !title.is_empty() {
+                    let ts = v.style(ui.Style { font: blaunch.ui_theme.font_card_title(), color: .Some(t.text) })
+                    v.text("title", title, ts)
+                }
+                if !subtitle.is_empty() {
+                    let ss = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+                    v.text("subtitle", subtitle, ss)
+                }
+            }
+        }
+        body(mut v)
+    }
+}
+
+priv fn field_style<Msg>(mut v: ui.View<Msg>, t: blaunch.ui_theme.PaletteTokens, mono: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(t.canvas)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        font: if mono { blaunch.ui_theme.font_mono() } else { blaunch.ui_theme.font_body() }
+        color: .Some(t.text)
+    })
+}
+
+priv fn tag_pill<Msg>(mut v: ui.View<Msg>, key: str, label: str, bg: ui.Color, fg: ui.Color, border: ui.Color) {
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 5.0
+        pad: ui.Insets.xy(6.0, 2.0)
+        font: blaunch.ui_theme.font_keycap()
+        color: .Some(fg)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
+        v.text("lbl", label, st)
+    }
+}
+
+priv fn disabled_pill<Msg>(mut v: ui.View<Msg>, key: str, label: str, t: blaunch.ui_theme.PaletteTokens) {
+    let st = v.style(ui.Style {
+        bg: .Some(t.surface_elevated)
+        border: .Some(t.border_subtle)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(11.0, 6.0)
+        font: blaunch.ui_theme.font_sub()
+        color: .Some(t.text_muted)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
+        v.text("lbl", label, st)
+    }
+}
+
+priv struct ToggleCopy {
+    label: str
+    desc: str
+    badge: str = ""
+}
+
+priv struct SearchQuerySpec {
+    title: str
+    desc: str
+    section: str
+    keywords: str
+}
+
+priv fn matches_setting(q: str, spec: SearchQuerySpec) -> bool {
+    ascii_contains_ci(spec.title, q)
+        || ascii_contains_ci(spec.desc, q)
+        || ascii_contains_ci(spec.section, q)
+        || ascii_contains_ci(spec.keywords, q)
+}
+
+priv fn search_item_head<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    spec: SearchQuerySpec,
+    t: blaunch.ui_theme.PaletteTokens,
+) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        v.row("trow", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+            let ts = v.style(ui.Style { font: blaunch.ui_theme.font_body(), color: .Some(t.text) })
+            v.text("t", spec.title, ts)
+            tag_pill(mut v, "sec", spec.section, t.surface_elevated, t.text_muted, t.border_subtle)
+        }
+        let ds = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+        v.text("d", spec.desc, ds)
+    }
+}
+
+priv fn switch_row<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    checked: bool,
+    copy: ToggleCopy,
+    move msg: Msg,
+    t: blaunch.ui_theme.PaletteTokens,
+) {
+    let size = ui.kit.COMPACT_SWITCH
+    let on_color = t.accent
+    let off_color = t.text_muted.with_alpha(0.35)
+    let thumb_color = ui.Color.from_rgb(0xffffffu32, 1.0)
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: 46.0 } }) { mut v =>
+        let owner = v.scope_id().child("action")
+        let hit_st = v.style(ui.Style {
+            pad: ui.Insets { left: 6.0, top: 5.0, right: size.w + 38.0, bottom: 5.0 }
+            radius: 6.0
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(t.hover)
+            pressed_bg: .Some(t.selected)
+            color: .Some(t.text)
+        })
+        v.button_box("action", "", ui.Sizing.Fill, ui.Sizing.Fill, hit_st, move msg)
+        v.describe_switch(checked)
+        let overlay_st = v.style(ui.Style {
+            pad: ui.Insets.xy(6.0, 5.0)
+        })
+        v.row("overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0, style: overlay_st }) { mut v =>
+            v.decorative()
+            v.col("copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                let lbl_st = v.style(ui.Style { font: blaunch.ui_theme.font_body(), color: .Some(t.text) })
+                if !copy.badge.is_empty() {
+                    v.row("lbl_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                        v.text("lbl", copy.label, lbl_st)
+                        tag_pill(mut v, "sec", copy.badge, t.surface_elevated, t.text_muted, t.border_subtle)
+                    }
+                } else {
+                    v.text("lbl", copy.label, lbl_st)
+                }
+                let desc_st = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+                v.text("desc", copy.desc, desc_st)
+            }
+            v.row("rhs", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                let state_st = v.style(ui.Style {
+                    font: blaunch.ui_theme.font_sub()
+                    color: .Some(if checked { t.text_secondary } else { t.text_muted })
+                })
+                v.text("state", if checked { "On" } else { "Off" }, state_st)
+                let track_st = v.style(ui.Style { corners: .Capsule, bg: .Some(off_color), focus_for: owner })
+                v.stack("track", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, style: track_st }) { mut v =>
+                    let accent_st = v.style(ui.Style {
+                        corners: .Capsule
+                        bg: .Some(on_color)
+                        opacity: if checked { 1.0 } else { 0.0 }
+                    })
+                    v.col("accent", ui.Box { w: .Fill, h: .Fill, style: accent_st }) { mut _v => {} }
+                    let knob = size.thumb(if checked { 1.0 } else { 0.0 }, 0.0)
+                    let rail_st = v.style(ui.Style {
+                        pad: ui.Insets { left: knob.x, top: knob.y, right: size.w - knob.w - knob.x, bottom: knob.y }
+                    })
+                    v.col("rail", ui.Box { w: .Fill, h: .Fill, style: rail_st }) { mut v =>
+                        let thumb_st = v.style(ui.Style {
+                            corners: .Capsule
+                            bg: .Some(thumb_color)
+                            shadow_blur: 2.0
+                            shadow_dy: 0.5
+                            shadow_alpha: 0.24
+                        })
+                        v.col("thumb", ui.Box { w: .Fixed { pt: knob.w }, h: .Fixed { pt: knob.h }, style: thumb_st }) { mut _v => {} }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn pill_switch<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    checked: bool,
+    move msg: Msg,
+    t: blaunch.ui_theme.PaletteTokens,
+) {
+    let size = ui.kit.COMPACT_SWITCH
+    let on_color = t.accent
+    let off_color = t.text_muted.with_alpha(0.35)
+    let thumb_color = ui.Color.from_rgb(0xffffffu32, 1.0)
+    v.stack(key, ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
+        let owner = v.scope_id().child("hit")
+        let hit_st = v.style(ui.Style {
+            corners: .Capsule
+            bg: .Some(off_color)
+        })
+        v.button_box("hit", "", ui.Sizing.Fill, ui.Sizing.Fill, hit_st, move msg)
+        v.describe_switch(checked)
+        v.row("ov", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            let track_st = v.style(ui.Style { corners: .Capsule, bg: .Some(off_color), focus_for: owner })
+            v.stack("track", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, style: track_st }) { mut v =>
+                let accent_st = v.style(ui.Style {
+                    corners: .Capsule
+                    bg: .Some(on_color)
+                    opacity: if checked { 1.0 } else { 0.0 }
+                })
+                v.col("accent", ui.Box { w: .Fill, h: .Fill, style: accent_st }) { mut _v => {} }
+                let knob = size.thumb(if checked { 1.0 } else { 0.0 }, 0.0)
+                let rail_st = v.style(ui.Style {
+                    pad: ui.Insets { left: knob.x, top: knob.y, right: size.w - knob.w - knob.x, bottom: knob.y }
+                })
+                v.col("rail", ui.Box { w: .Fill, h: .Fill, style: rail_st }) { mut v =>
+                    let thumb_st = v.style(ui.Style {
+                        corners: .Capsule
+                        bg: .Some(thumb_color)
+                        shadow_blur: 2.0
+                        shadow_dy: 0.5
+                        shadow_alpha: 0.24
+                    })
+                    v.col("thumb", ui.Box { w: .Fixed { pt: knob.w }, h: .Fixed { pt: knob.h }, style: thumb_st }) { mut _v => {} }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_general_tab(s: SettingsUiState, t: blaunch.ui_theme.PaletteTokens, mut v: ui.View<SettingsMsg>) {
+    settings_card(mut v, "gen_startup", "Startup & System", "Launch behavior, notification area integration, and Game Mode.", t) { mut v =>
+        switch_row(mut v, "sw_auto", s.start_with_windows, ToggleCopy {
+            label: "Start with Windows at sign-in"
+            desc: "Launch BLaunch automatically when you sign in to Windows"
+        }, .ToggleAutostart, t)
+        switch_row(mut v, "sw_hid", s.start_hidden_in_tray, ToggleCopy {
+            label: "Start hidden in the system tray"
+            desc: "Keep the launcher window hidden on startup until summoned"
+        }, .ToggleStartHidden, t)
+        switch_row(mut v, "sw_tray", s.show_tray_icon, ToggleCopy {
+            label: "Show system tray icon"
+            desc: "Display the BLaunch icon in the Windows notification area"
+        }, .ToggleShowTray, t)
+        blaunch.ui_theme.hairline(mut v, "gen_gm_div", t)
+        switch_row(mut v, "sw_game", s.game_mode, ToggleCopy {
+            label: "Game Mode (pause hotkeys)"
+            desc: "Temporarily suspend global launcher and text expander shortcuts"
+        }, .ToggleGameMode, t)
+    }
+    settings_card(mut v, "gen_win", "Window Behavior", "Focus, topmost layering, and multi-monitor targeting.", t) { mut v =>
+        switch_row(mut v, "sw_top", s.always_on_top, ToggleCopy {
+            label: "Always keep palette on top"
+            desc: "Float the launcher above other open desktop windows"
+        }, .ToggleTopmost, t)
+        switch_row(mut v, "sw_blur", s.hide_on_blur, ToggleCopy {
+            label: "Hide palette when losing focus"
+            desc: "Dismiss the palette automatically when clicking outside"
+        }, .ToggleHideOnBlur, t)
+        switch_row(mut v, "sw_esc", s.esc_clears_first, ToggleCopy {
+            label: "Escape clears query before hiding"
+            desc: "Press Esc once to clear text, and again to close"
+        }, .ToggleEscClearsFirst, t)
+        switch_row(mut v, "sw_mon", s.open_on_cursor_monitor, ToggleCopy {
+            label: "Open on cursor monitor"
+            desc: "Appear on the display where your mouse pointer is located"
+        }, .ToggleCursorMonitor, t)
+        switch_row(mut v, "sw_rem", s.remember_last_query, ToggleCopy {
+            label: "Remember last query on reopen"
+            desc: "Keep your previous search text when summoning the palette"
+        }, .ToggleRememberQuery, t)
+    }
+    settings_card(mut v, "gen_pos", "Position & Default Web Search", "Placement when opening and engine used by the w keyword.", t) { mut v =>
+        let pos_labels: [str; 3] = ["Upper quarter", "Center", "Remember"]
+        v.col("pos_grp", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            blaunch.ui_theme.section_label(mut v, "pos_lbl", "LAUNCHER POSITION", t)
+            ui.kit.segments(mut v, "seg_pos", pos_labels, s.position_mode, 340.0, t.ui_theme) { i => SettingsMsg.SetPosition { idx: i } }
+        }
+        blaunch.ui_theme.hairline(mut v, "pos_div", t)
+        let eng_labels: [str; 4] = ["Google", "DuckDuckGo", "Bing", "GitHub"]
+        v.col("eng_grp", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            blaunch.ui_theme.section_label(mut v, "eng_lbl", "WEB SEARCH ENGINE", t)
+            ui.kit.segments(mut v, "seg_eng", eng_labels, s.search_engine, 380.0, t.ui_theme) { i => SettingsMsg.SetSearchEngine { idx: i } }
+        }
+    }
+}
+
+priv fn draw_mini_preview(s: SettingsUiState, t: blaunch.ui_theme.PaletteTokens, mut v: ui.View<SettingsMsg>) {
+    let preview_st = v.style(ui.Style {
+        bg: .Some(t.canvas)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: if s.corner_mode == 2u64 { 0.0 } else if s.corner_mode == 1u64 { 4.0 } else { 10.0 }
+        pad: ui.Insets.all(12.0)
+        opacity: std.num.clamp(s.opacity.to_i32(), 60, 100).to_f32() / 100.0
+    })
+    let sel_st = v.style(ui.Style {
+        bg: .Some(t.selected)
+        border: .Some(t.selected_border)
+        border_w: 1.0
+        radius: 7.0
+        pad: ui.Insets.xy(10.0, 8.0)
+    })
+    let search_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 7.0)
+    })
+    v.col("mini_prev", ui.Box { w: .Fill, gap: 8.0, style: preview_st }) { mut v =>
+        v.row("mp_search", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0, style: search_st }) { mut v =>
+            v.row("mp_s_l", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                let gl_st = v.style(ui.Style { font: blaunch.ui_theme.font_body(), color: .Some(t.accent_text) })
+                let q_st = v.style(ui.Style { font: blaunch.ui_theme.font_body(), color: .Some(t.text_muted) })
+                v.text("mp_gl", ">", gl_st)
+                v.text("mp_q", "Search apps and commands...", q_st)
+            }
+            if s.show_clock {
+                let clk_st = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+                v.text("mp_clk", "05:52 AM", clk_st)
+            }
+        }
+        v.row("mp_row1", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0, style: sel_st }) { mut v =>
+            v.row("mp_r1_left", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                if s.show_icons {
+                    blaunch.ui_theme.icon_tile(mut v, "mp_ic", "T", 0, false, 0u32, t)
+                }
+                v.col("mp_r1_txt", ui.Box { w: .Hug, gap: 1.0 }) { mut v =>
+                    let t_st = v.style(ui.Style { font: blaunch.ui_theme.font_card_title(), color: .Some(t.text) })
+                    v.text("mp_r1_t", "Windows Terminal", t_st)
+                    if s.show_subtitles {
+                        let sub_st = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_secondary) })
+                        v.text("mp_r1_s", "Command-line & PowerShell", sub_st)
+                    }
+                }
+            }
+            v.row("mp_r1_right", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                if s.show_badges {
+                    tag_pill(mut v, "mp_bdg", "App", t.accent_soft, t.accent_text, t.accent.with_alpha(0.30))
+                }
+                if s.show_result_numbers {
+                    blaunch.ui_theme.keycap(mut v, "mp_n1", "Alt+1", t)
+                }
+            }
+        }
+        if s.show_shortcut_hints {
+            blaunch.ui_theme.hairline(mut v, "mp_div", t)
+            v.row("mp_foot", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                let hint_st = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+                v.text("mp_sn", blaunch.ui_theme.theme_name(s.theme_idx), hint_st)
+                v.row("mp_f_r", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    blaunch.ui_theme.keycap(mut v, "mp_fk1", "Enter", t)
+                    v.text("mp_ft1", "Open", hint_st)
+                    blaunch.ui_theme.keycap(mut v, "mp_fk3", "Ctrl+K", t)
+                    v.text("mp_ft3", "Actions", hint_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn theme_swatch_pill(mut v: ui.View<SettingsMsg>, idx: u64, active: bool, t: blaunch.ui_theme.PaletteTokens) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { t.accent_soft } else { t.surface_elevated })
+        hover_bg: .Some(if active { t.accent_soft } else { t.hover })
+        pressed_bg: .Some(t.selected)
+        border: .Some(if active { t.accent } else { t.border })
+        border_w: if active { 1.5 } else { 1.0 }
+        radius: 8.0
+        pad: ui.Insets.xy(11.0, 8.0)
+    })
+    let dot_st = v.style(ui.Style {
+        bg: .Some(blaunch.ui_theme.theme_swatch(idx))
+        border: .Some(if active { t.accent } else { t.selected_border })
+        border_w: 1.0
+        radius: 99.0
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+        color: .Some(if active { t.text } else { t.text_secondary })
+    })
+    v.row_ix(idx, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0, style: st }) { mut v =>
+        v.row("l", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+            v.rect("dot", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: dot_st })
+            v.text("nm", blaunch.ui_theme.theme_name(idx), lbl_st)
+        }
+        if active {
+            tag_pill(mut v, "act", "Active", t.surface, t.accent_text, t.accent.with_alpha(0.35))
+        }
+    }
+    v.on_click(SettingsMsg.SetThemeKind { idx: idx })
+}
+
+priv struct SliderCopy {
+    label: str
+    value: str
+}
+
+priv fn labeled_slider(
+    mut v: ui.View<SettingsMsg>,
+    key: str,
+    copy: SliderCopy,
+    value: f32,
+    spec: ui.kit.SliderSpec,
+    t: blaunch.ui_theme.PaletteTokens,
+    send: |f32| -> SettingsMsg,
+) {
+    v.col(key, ui.Box { w: .Fixed { pt: spec.width }, h: .Hug, gap: 4.0 }) { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            blaunch.ui_theme.section_label(mut v, "lbl", copy.label, t)
+            let vs = v.style(ui.Style {
+                font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                color: .Some(t.text)
+            })
+            v.text("val", copy.value, vs)
+        }
+        ui.kit.slider(mut v, "sl", "", value, spec, t.ui_theme) { val => send(val) }
+    }
+}
+
+priv fn draw_appearance_tab(s: SettingsUiState, t: blaunch.ui_theme.PaletteTokens, mut v: ui.View<SettingsMsg>) {
+    settings_card(mut v, "app_preview", "Live Preview", "Reflects the active theme palette, corners, opacity, and row chrome.", t) { mut v =>
+        draw_mini_preview(s, t, mut v)
+    }
+    settings_card(mut v, "app_theme", "Color Theme", "Applied across Palette, Settings, and Library.", t) { mut v =>
+        v.row("th_r0", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            theme_swatch_pill(mut v, 0u64, s.theme_idx == 0u64, t)
+            theme_swatch_pill(mut v, 1u64, s.theme_idx == 1u64, t)
+        }
+        v.row("th_r1", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            theme_swatch_pill(mut v, 2u64, s.theme_idx == 2u64, t)
+            theme_swatch_pill(mut v, 3u64, s.theme_idx == 3u64, t)
+        }
+    }
+    settings_card(mut v, "app_style", "Window Geometry & Backdrop", "DWM Mica and Acrylic require Windows 11 shell backdrop support.", t) { mut v =>
+        v.row("geom_row", ui.Box { w: .Fill, gap: 18.0, align: .Center }) { mut v =>
+            let w_spec = ui.kit.SliderSpec { min: 520.0, max: 920.0, step: 20.0, width: 210.0 }
+            labeled_slider(mut v, "sl_width", SliderCopy { label: "WIDTH", value: "${s.window_width.to_i32()} px" }, s.window_width, w_spec, t) { val => SettingsMsg.SetWidth { val: val } }
+            let op_spec = ui.kit.SliderSpec { min: 60.0, max: 100.0, step: 5.0, width: 210.0 }
+            labeled_slider(mut v, "sl_op", SliderCopy { label: "OPACITY", value: "${s.opacity.to_i32()}%" }, s.opacity, op_spec, t) { val => SettingsMsg.SetOpacity { val: val } }
+        }
+        blaunch.ui_theme.hairline(mut v, "st_d1", t)
+        let bd_labels: [str; 4] = ["None", "Mica", "Acrylic", "Tabbed"]
+        v.col("bd_grp", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            blaunch.ui_theme.section_label(mut v, "bd_lbl", "BACKDROP (WINDOWS 11 DWM)", t)
+            ui.kit.segments(mut v, "seg_bd", bd_labels, s.backdrop_mode, 340.0, t.ui_theme) { i => SettingsMsg.SetBackdrop { idx: i } }
+        }
+        let cr_labels: [str; 3] = ["Rounded", "Small", "Square"]
+        v.col("cr_grp", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            blaunch.ui_theme.section_label(mut v, "cr_lbl", "CORNERS", t)
+            ui.kit.segments(mut v, "seg_cr", cr_labels, s.corner_mode, 260.0, t.ui_theme) { i => SettingsMsg.SetCorners { idx: i } }
+        }
+        let max_spec = ui.kit.SliderSpec { min: 5.0, max: 12.0, step: 1.0, width: 210.0 }
+        labeled_slider(mut v, "sl_max", SliderCopy { label: "MAX VISIBLE RESULTS", value: "${s.max_results.to_i32()}" }, s.max_results, max_spec, t) { val => SettingsMsg.SetMaxResults { val: val } }
+    }
+    settings_card(mut v, "app_chrome", "Result Row Chrome", "Switch between a rich launcher list and a minimal palette.", t) { mut v =>
+        switch_row(mut v, "sw_ic", s.show_icons, ToggleCopy {
+            label: "Show item icons"
+            desc: "Display app, command, and plugin icons beside each result"
+        }, .ToggleShowIcons, t)
+        switch_row(mut v, "sw_sub", s.show_subtitles, ToggleCopy {
+            label: "Show subtitles and paths"
+            desc: "Reveal target paths, URLs, and descriptions under titles"
+        }, .ToggleShowSubtitles, t)
+        switch_row(mut v, "sw_bdg", s.show_badges, ToggleCopy {
+            label: "Show item kind badges"
+            desc: "Tag rows with App, Command, Snippet, or Plugin labels"
+        }, .ToggleShowBadges, t)
+        switch_row(mut v, "sw_hnt", s.show_shortcut_hints, ToggleCopy {
+            label: "Show shortcut hints footer"
+            desc: "Display keycap hints along the bottom of the palette"
+        }, .ToggleShowHints, t)
+        switch_row(mut v, "sw_num", s.show_result_numbers, ToggleCopy {
+            label: "Show result numbers (Alt+1..9)"
+            desc: "Show quick-launch Alt+number keycaps on visible rows"
+        }, .ToggleShowNumbers, t)
+        switch_row(mut v, "sw_clk", s.show_clock, ToggleCopy {
+            label: "Show clock when query is empty"
+            desc: "Displays the current time in the search bar and hides as you type"
+        }, .ToggleShowClock, t)
+    }
+}
+
+priv fn draw_search_tab(s: SettingsUiState, t: blaunch.ui_theme.PaletteTokens, mut v: ui.View<SettingsMsg>) {
+    settings_card(mut v, "sch_rank", "Query & Ranking", "Local search runs immediately; delay applies only to async 3P plugins.", t) { mut v =>
+        let d_spec = ui.kit.SliderSpec { min: 0.0, max: 300.0, step: 25.0, width: 230.0 }
+        labeled_slider(mut v, "sl_delay", SliderCopy { label: "3P QUERY DELAY", value: "${s.query_delay_ms.to_i32()} ms" }, s.query_delay_ms, d_spec, t) { val => SettingsMsg.SetDelayMs { val: val } }
+        switch_row(mut v, "sw_wrap", s.wrap_selection, ToggleCopy {
+            label: "Wrap keyboard selection from bottom to top"
+            desc: "Loop arrow-key navigation past the first and last rows"
+        }, .ToggleWrapSelection, t)
+        switch_row(mut v, "sw_boost", s.usage_boost, ToggleCopy {
+            label: "Boost frequently and recently used items"
+            desc: "Prioritize results you open often using frecency ranking"
+        }, .ToggleUsageBoost, t)
+        switch_row(mut v, "sw_calc", s.calc_global, ToggleCopy {
+            label: "Evaluate math expressions globally without ="
+            desc: "Compute inline calculations automatically as you type"
+        }, .ToggleCalcGlobal, t)
+    }
+    settings_card(mut v, "sch_interact", "Interaction", "Pointer launching and empty-query palette behavior.", t) { mut v =>
+        switch_row(mut v, "sw_click", s.single_click_launch, ToggleCopy {
+            label: "Single-click to open result"
+            desc: "Launch on single click instead of requiring double click"
+        }, .ToggleSingleClickLaunch, t)
+        switch_row(mut v, "sw_compact", s.compact_empty_query, ToggleCopy {
+            label: "Keep palette compact when query is empty"
+            desc: "Hide default suggestions until you start typing"
+        }, .ToggleCompactEmptyQuery, t)
+    }
+    settings_card(mut v, "sch_cache", "Data & Ranking Cache", "Reset stored query suggestions or frecency boost history.", t) { mut v =>
+        v.row("cache_r1", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+            v.col("c1_t", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                let ts = v.style(ui.Style { font: blaunch.ui_theme.font_body(), color: .Some(t.text) })
+                let ss = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+                v.text("t", "Query History", ts)
+                v.text("s", "Clear recent queries recalled in the palette.", ss)
+            }
+            blaunch.ui_theme.subtle_button(mut v, "btn_clr_hist", "Clear Query History", t, .ClearHistory)
+        }
+        blaunch.ui_theme.hairline(mut v, "cache_d", t)
+        v.row("cache_r2", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+            v.col("c2_t", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                let ts = v.style(ui.Style { font: blaunch.ui_theme.font_body(), color: .Some(t.text) })
+                let ss = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+                v.text("t", "Usage Ranking Stats", ts)
+                v.text("s", "Reset frequency and recency scores across all items.", ss)
+            }
+            blaunch.ui_theme.danger_button(mut v, "btn_clr_usage", "Clear Usage Stats", t, .ClearUsage)
+        }
+    }
+}
+
+priv fn preset_pill(mut v: ui.View<SettingsMsg>, key: str, slot: i32, preset: str, active: bool, t: blaunch.ui_theme.PaletteTokens) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { t.accent_soft } else { t.surface_elevated })
+        hover_bg: .Some(if active { t.accent_soft } else { t.hover })
+        pressed_bg: .Some(t.selected)
+        border: .Some(if active { t.accent } else { t.border })
+        border_w: 1.0
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: blaunch.ui_theme.font_keycap()
+        color: .Some(if active { t.accent_text } else { t.text_secondary })
+    })
+    v.button_styled(key, preset, st, SettingsMsg.SetHotkeyPreset { slot: slot, text: preset.clone() })
+}
+
+priv fn hotkey_card(
+    mut v: ui.View<SettingsMsg>,
+    key: str,
+    title: str,
+    desc: str,
+    slot: i32,
+    draft: str,
+    active: str,
+    is_ok: bool,
+    game_mode: bool,
+    p0: str,
+    p1: str,
+    p2: str,
+    t: blaunch.ui_theme.PaletteTokens,
+) {
+    settings_card(mut v, key, title, desc, t) { mut v =>
+        v.row("hk_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+            let lbl_st = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+            v.text("lbl", "Current active binding", lbl_st)
+            v.row("hk_badges", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                if game_mode && !active.is_empty() {
+                    tag_pill(mut v, "st_gm", "Paused (Game Mode)", t.warn_soft, t.warn, t.warn.with_alpha(0.35))
+                } else if !active.is_empty() && !is_ok {
+                    tag_pill(mut v, "st_err", "Not registered", ui.Color.over_srgb(t.surface, t.danger, 0.12), t.danger, t.danger.with_alpha(0.35))
+                }
+                if draft != active {
+                    tag_pill(mut v, "st_dr", "Unapplied — click Apply", t.accent_soft, t.accent_text, t.accent.with_alpha(0.35))
+                }
+                blaunch.ui_theme.keycap(mut v, "cap", if active.is_empty() { "Unset" } else { active }, t)
+            }
+        }
+        v.row("hk_edit", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            let f_st = field_style(mut v, t, true)
+            v.field("fld", "e.g. Alt+Space", draft, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: f_st }) { move val =>
+                SettingsMsg.HotkeyDraftChanged { slot: slot, text: val }
+            }
+            blaunch.ui_theme.primary_button(mut v, "apply", "Apply", t, SettingsMsg.ApplyHotkey { slot: slot })
+            if slot == 1 {
+                blaunch.ui_theme.subtle_button(mut v, "clr_hk", "Clear", t, SettingsMsg.ClearHotkey { slot: slot })
+            }
+        }
+        v.row("hk_presets", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+            let pl = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+            v.text("pl", "Presets:", pl)
+            preset_pill(mut v, "pr0", slot, p0, draft == p0, t)
+            preset_pill(mut v, "pr1", slot, p1, draft == p1, t)
+            preset_pill(mut v, "pr2", slot, p2, draft == p2, t)
+        }
+    }
+}
+
+struct ShortcutRef {
+    keys: str
+    desc: str
+}
+
+priv fn shortcut_ref_pair(
+    mut v: ui.View<SettingsMsg>,
+    key: str,
+    left: ShortcutRef,
+    right: ShortcutRef,
+    t: blaunch.ui_theme.PaletteTokens,
+) {
+    let ds = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_secondary) })
+    v.row(key, ui.Box { w: .Fill, align: .Center, gap: 14.0 }) { mut v =>
+        v.row("l", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.text("ld", left.desc, ds)
+            blaunch.ui_theme.keycap(mut v, "lk", left.keys, t)
+        }
+        v.row("r", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.text("rd", right.desc, ds)
+            blaunch.ui_theme.keycap(mut v, "rk", right.keys, t)
+        }
+    }
+}
+
+priv fn draw_shortcuts_tab(s: SettingsUiState, t: blaunch.ui_theme.PaletteTokens, mut v: ui.View<SettingsMsg>) {
+    hotkey_card(
+        mut v,
+        "hk_launcher",
+        "App Launcher",
+        "Summon or toggle the command palette from any Windows app. Text Expander runs automatically as part of BLaunch.",
+        0,
+        s.hotkey_launcher,
+        s.hotkey_launcher_active,
+        s.hotkey_launcher_ok,
+        s.game_mode,
+        "Shift+Esc",
+        "Alt+Space",
+        "Ctrl+Space",
+        t,
+    )
+    if !s.hotkey_error.is_empty() {
+        let e_st = v.style(ui.Style {
+            bg: .Some(ui.Color.over_srgb(t.surface, t.danger, 0.12))
+            border: .Some(t.danger.with_alpha(0.35))
+            border_w: 1.0
+            radius: 7.0
+            pad: ui.Insets.xy(12.0, 8.0)
+            font: blaunch.ui_theme.font_sub()
+            color: .Some(t.danger)
+        })
+        v.row("hk_err_box", ui.Box { w: .Fill, style: e_st }) { mut v =>
+            v.text("hk_err", s.hotkey_error, e_st)
+        }
+    } else if !s.hotkey_status.is_empty() {
+        let ok_st = v.style(ui.Style {
+            bg: .Some(t.surface_elevated)
+            border: .Some(t.border)
+            border_w: 1.0
+            radius: 7.0
+            pad: ui.Insets.xy(12.0, 8.0)
+            font: blaunch.ui_theme.font_sub()
+            color: .Some(t.text_secondary)
+        })
+        v.row("hk_ok_box", ui.Box { w: .Fill, style: ok_st }) { mut v =>
+            v.text("hk_ok", s.hotkey_status, ok_st)
+        }
+    }
+    settings_card(mut v, "exp_card", "Text Expander Behavior", "Expand ;trigger snippets globally as you type across Windows apps (paused in Game Mode).", t) { mut v =>
+        switch_row(mut v, "sw_exp_global", s.snippet_global_expand, ToggleCopy {
+            label: "Enable global text expansion"
+            desc: "Automatically expand saved ;triggers (e.g. ;brb) in Notepad, browsers, and other apps"
+            badge: "Global"
+        }, .ToggleSnippetGlobalExpand, t)
+        blaunch.ui_theme.hairline(mut v, "exp_d1", t)
+        v.col("exp_trig", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+            let lbl_st = v.style(ui.Style { font: blaunch.ui_theme.font_row_title(), color: .Some(t.text) })
+            let sub_st = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+            v.text("et_lbl", "Expand Trigger", lbl_st)
+            v.text("et_sub", "When to replace a typed ;trigger. Tab consumes Tab; Space/Enter keep the trailing key.", sub_st)
+            let trig_labels: [str; 5] = ["Immediate", "Tab", "Space", "Enter", "Space / Tab"]
+            ui.kit.segments(mut v, "seg_trig", trig_labels, s.snippet_trigger_mode, 470.0, t.ui_theme) { i => SettingsMsg.SetSnippetTriggerMode { idx: i } }
+        }
+        blaunch.ui_theme.hairline(mut v, "exp_d2", t)
+        switch_row(mut v, "sw_exp_pal", s.snippet_palette_insert, ToggleCopy {
+            label: "Auto-type snippets from palette"
+            desc: "Restore the previous window and insert via SendInput (falls back to clipboard if blocked)"
+            badge: ""
+        }, .ToggleSnippetPaletteInsert, t)
+        let tip_st = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+        v.text("exp_tip", "Tokens supported: {date}, {time}, {clipboard}, {cursor}. Changes apply when you click Save.", tip_st)
+    }
+    settings_card(mut v, "hk_ref", "Built-in Palette Shortcuts", "Always available when the launcher palette is focused.", t) { mut v =>
+        shortcut_ref_pair(mut v, "sr1", ShortcutRef { keys: "Enter", desc: "Open selected item" }, ShortcutRef { keys: "Alt+Enter", desc: "Run as admin (or Ctrl+Shift+Enter)" }, t)
+        blaunch.ui_theme.hairline(mut v, "sd1", t)
+        shortcut_ref_pair(mut v, "sr2", ShortcutRef { keys: "Ctrl+K / Ctrl+O", desc: "Open actions menu" }, ShortcutRef { keys: "F1", desc: "Toggle preview pane" }, t)
+        blaunch.ui_theme.hairline(mut v, "sd2", t)
+        shortcut_ref_pair(mut v, "sr3", ShortcutRef { keys: "Tab", desc: "Autocomplete keyword" }, ShortcutRef { keys: "Alt+1..9", desc: "Quick launch result" }, t)
+        blaunch.ui_theme.hairline(mut v, "sd3", t)
+        shortcut_ref_pair(mut v, "sr4", ShortcutRef { keys: "Ctrl+Shift+Space", desc: "Switch launcher / snippet mode" }, ShortcutRef { keys: "Esc", desc: "Clear query or hide" }, t)
+    }
+}
+
+priv fn draw_plugin_row(
+    s: SettingsUiState,
+    idx: i32,
+    p: PluginEntry,
+    t: blaunch.ui_theme.PaletteTokens,
+    mut v: ui.View<SettingsMsg>,
+) {
+    let selected = s.plugin_selected == idx
+    let card_st = v.style(ui.Style {
+        bg: .Some(if selected { t.selected } else { t.surface })
+        border: .Some(if selected { t.selected_border } else { t.border })
+        border_w: 1.0
+        radius: 9.0
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+    v.col_ix(idx.to_u64(), ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+            let info_st = v.style(ui.Style {
+                hover_bg: .Some(t.hover)
+                radius: 6.0
+                pad: ui.Insets.xy(4.0, 2.0)
+            })
+            v.col("info", ui.Box { w: .Fill, gap: 3.0, style: info_st }) { mut v =>
+                v.row("head", ui.Box { w: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+                    if p.is_third_party {
+                        tag_pill(mut v, "bdg", "3P Isolated", t.warn_soft, t.warn, t.warn.with_alpha(0.35))
+                    } else {
+                        tag_pill(mut v, "bdg", "1P Blood", t.accent_soft, t.accent_text, t.accent.with_alpha(0.35))
+                    }
+                    let ns = v.style(ui.Style { font: blaunch.ui_theme.font_card_title(), color: .Some(t.text) })
+                    v.text("nm", p.name, ns)
+                    if !p.version.is_empty() || !p.author.is_empty() {
+                        let ms = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+                        let meta = if !p.version.is_empty() && !p.author.is_empty() {
+                            "v${p.version} · ${p.author}"
+                        } else if !p.version.is_empty() {
+                            "v${p.version}"
+                        } else {
+                            p.author
+                        }
+                        v.text("meta", meta, ms)
+                    }
+                    if !p.keyword.is_empty() {
+                        tag_pill(mut v, "kw", p.keyword, t.keycap_bg, t.text_secondary, t.keycap_border)
+                    }
+                }
+                if !p.description.is_empty() {
+                    let ds = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_secondary) })
+                    v.text("desc", p.description, ds)
+                }
+            }
+            v.on_click(SettingsMsg.SelectPlugin { idx: idx })
+            v.row("rhs", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                if !p.status.is_empty() {
+                    let sts = v.style(ui.Style { font: blaunch.ui_theme.font_keycap(), color: .Some(t.text_muted) })
+                    v.text("st", p.status, sts)
+                }
+                pill_switch(mut v, "sw", p.enabled, SettingsMsg.TogglePlugin { idx: idx }, t)
+            }
+        }
+        if selected {
+            blaunch.ui_theme.hairline(mut v, "det_div", t)
+            v.row("detail", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                v.row("kw_grp", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                    let kl = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+                    v.text("kl", "Action keyword", kl)
+                    let f_st = field_style(mut v, t, true)
+                    v.field("kw_in", "e.g. =", s.plugin_kw_draft, ui.FieldSpec { w: .Fixed { pt: 110.0 }, h: .Fixed { pt: 30.0 }, style: f_st }) { move val =>
+                        SettingsMsg.PluginKwDraftChanged { val: val }
+                    }
+                    blaunch.ui_theme.subtle_button(mut v, "kw_save", "Save Keyword", t, SettingsMsg.SavePluginKeyword { idx: idx })
+                }
+                v.row("act_grp", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    if p.is_third_party {
+                        blaunch.ui_theme.subtle_button(mut v, "op_dir", "Folder", t, SettingsMsg.OpenPluginFolder { idx: idx })
+                        if s.plugin_confirm_remove {
+                            blaunch.ui_theme.danger_button(mut v, "rm_yes", "Confirm Remove", t, SettingsMsg.ConfirmRemovePlugin { idx: idx })
+                            blaunch.ui_theme.subtle_button(mut v, "rm_no", "Cancel", t, .CancelRemovePlugin)
+                        } else {
+                            blaunch.ui_theme.danger_button(mut v, "rm", "Remove", t, SettingsMsg.RequestRemovePlugin { idx: idx })
+                        }
+                    } else {
+                        blaunch.ui_theme.subtle_button(mut v, "op_dir", "Plugins Folder", t, SettingsMsg.OpenPluginFolder { idx: -1 })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_plugins_tab(s: SettingsUiState, t: blaunch.ui_theme.PaletteTokens, mut v: ui.View<SettingsMsg>) {
+    // Calm amber isolation note
+    let warn_st = v.style(ui.Style {
+        bg: .Some(t.warn_soft)
+        border: .Some(t.warn.with_alpha(0.35))
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 9.0)
+        font: blaunch.ui_theme.font_sub()
+        color: .Some(t.warn)
+    })
+    v.row("plg_note", ui.Box { w: .Fill, style: warn_st }) { mut v =>
+        v.text(
+            "plg_note_t",
+            "1P plugins are compiled in Blood and officially supported. 3P plugins run out-of-process with Job Object isolation and are user-managed.",
+            warn_st,
+        )
+    }
+
+    // Filter + 3P management controls
+    settings_card(mut v, "plg_mgmt", "", "", t) { mut v =>
+        v.row("mgmt_filter", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            let f_st = field_style(mut v, t, false)
+            v.field("pf_in", "Filter plugins by name, keyword, or description...", s.plugin_filter, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: f_st }) { move val =>
+                SettingsMsg.PluginFilterChanged { q: val }
+            }
+            if !s.plugin_filter.is_empty() {
+                blaunch.ui_theme.subtle_button(mut v, "pf_clr", "Clear", t, .ClearPluginFilter)
+            }
+        }
+        v.row("mgmt_btns", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+            if s.plugin_op_busy {
+                disabled_pill(mut v, "b_zip_d", "Install Zip...", t)
+                disabled_pill(mut v, "b_fld_d", "Install Folder...", t)
+                disabled_pill(mut v, "b_upd_d", "Update 3P", t)
+            } else {
+                blaunch.ui_theme.subtle_button(mut v, "b_zip", "Install Zip...", t, .InstallPluginZip)
+                blaunch.ui_theme.subtle_button(mut v, "b_fld", "Install Folder...", t, .InstallPluginFolder)
+                blaunch.ui_theme.subtle_button(mut v, "b_upd", "Update 3P", t, .UpdateAllPlugins)
+            }
+            blaunch.ui_theme.subtle_button(mut v, "b_dir", "Plugins Folder", t, SettingsMsg.OpenPluginFolder { idx: -1 })
+        }
+        v.row("mgmt_gh", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            let f_st = field_style(mut v, t, true)
+            v.field("gh_in", "owner/repo or GitHub URL", s.plugin_gh_draft, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: f_st }) { move val =>
+                SettingsMsg.PluginGhDraftChanged { val: val }
+            }
+            if s.plugin_op_busy {
+                disabled_pill(mut v, "b_gh_busy", "Working...", t)
+            } else {
+                blaunch.ui_theme.primary_button(mut v, "b_gh", "Install", t, .InstallPluginGithub)
+            }
+        }
+        if !s.plugin_status.is_empty() {
+            let st_s = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_secondary) })
+            v.text("plg_status", s.plugin_status, st_s)
+        }
+    }
+
+    // Filtered plugin list
+    let shown: i32 = 0
+    let i = 0
+    while i < s.plugins.len().to_i32() {
+        let p = s.plugins[i.to_u64()]
+        if ascii_contains_ci(p.name, s.plugin_filter)
+            || ascii_contains_ci(p.keyword, s.plugin_filter)
+            || ascii_contains_ci(p.description, s.plugin_filter)
+        {
+            shown = shown + 1
+            draw_plugin_row(s, i, p, t, mut v)
+        }
+        i = i + 1
+    }
+    if shown == 0 {
+        settings_card(mut v, "plg_empty", "", "", t) { mut v =>
+            v.col("pe_box", ui.Box { w: .Fill, h: .Fixed { pt: 80.0 }, align: .Center, justify: .Center, gap: 4.0 }) { mut v =>
+                let et = v.style(ui.Style { font: blaunch.ui_theme.font_card_title(), color: .Some(t.text_secondary) })
+                let es = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+                v.text("et", if s.plugins.is_empty() { "No plugins loaded" } else { "No matching plugins" }, et)
+                v.text("es", if s.plugins.is_empty() { "Install a plugin package above or relaunch from the main app." } else { "Try a different filter term or click Clear." }, es)
+            }
+        }
+    }
+}
+
+struct CliRowSpec {
+    key: str
+    label: str
+    flag: str
+    arg: str = ""
+}
+
+priv fn draw_cli_row(
+    mut v: ui.View<SettingsMsg>,
+    exe: str,
+    spec: CliRowSpec,
+    t: blaunch.ui_theme.PaletteTokens,
+) {
+    let cmd = blaunch.cli_cmd.format_cli_example(exe, spec.flag, spec.arg)
+    let row_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(14.0, 10.0)
+    })
+    let cmd_box_st = v.style(ui.Style {
+        bg: .Some(t.canvas)
+        border: .Some(t.border_subtle)
+        border_w: 1.0
+        radius: 5.0
+        pad: ui.Insets.xy(9.0, 5.0)
+    })
+    v.col(spec.key, ui.Box { w: .Fill, gap: 6.0, style: row_st }) { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            let ls = v.style(ui.Style { font: blaunch.ui_theme.font_body(), color: .Some(t.text) })
+            v.text("lbl", spec.label, ls)
+            blaunch.ui_theme.subtle_button(mut v, "cp", "Copy", t, SettingsMsg.CopyCliText { text: cmd.clone() })
+        }
+        v.row("code", ui.Box { w: .Fill, align: .Center, style: cmd_box_st }) { mut v =>
+            let cs = v.style(ui.Style { font: blaunch.ui_theme.font_mono(), color: .Some(t.accent_text) })
+            v.text("txt", cmd, cs)
+        }
+    }
+}
+
+priv fn draw_automation_tab(s: SettingsUiState, t: blaunch.ui_theme.PaletteTokens, mut v: ui.View<SettingsMsg>) {
+    let intro_st = v.style(ui.Style {
+        bg: .Some(t.surface_elevated)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(14.0, 10.0)
+        font: blaunch.ui_theme.font_sub()
+        color: .Some(t.text_secondary)
+    })
+    v.row("cli_intro", ui.Box { w: .Fill, style: intro_st }) { mut v =>
+        v.text(
+            "cli_intro_t",
+            "Trigger BLaunch from Stream Deck, AutoHotkey, Windows Shortcuts, or scripts — any running instance receives commands instantly over local IPC.",
+            intro_st,
+        )
+    }
+    if !s.cli_status.is_empty() {
+        let ok_st = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.success) })
+        v.text("cli_status", s.cli_status, ok_st)
+    }
+    draw_cli_row(mut v, s.exe_path, CliRowSpec { key: "cli_open", label: "Open Launcher", flag: "--open" }, t)
+    draw_cli_row(mut v, s.exe_path, CliRowSpec { key: "cli_toggle", label: "Toggle Launcher", flag: "--toggle" }, t)
+    draw_cli_row(mut v, s.exe_path, CliRowSpec { key: "cli_snip", label: "Open Text Expander", flag: "--snippets" }, t)
+    draw_cli_row(mut v, s.exe_path, CliRowSpec { key: "cli_calc", label: "Open with Search Query", flag: "--query", arg: "= 2 + 2" }, t)
+    draw_cli_row(mut v, s.exe_path, CliRowSpec { key: "cli_dir", label: "Open Plugin Directory", flag: "--query", arg: "?" }, t)
+    draw_cli_row(mut v, s.exe_path, CliRowSpec { key: "cli_plg", label: "Open Plugins Settings", flag: "--plugins" }, t)
+    draw_cli_row(mut v, s.exe_path, CliRowSpec { key: "cli_rel", label: "Reload & Rescan", flag: "--reload" }, t)
+    draw_cli_row(mut v, s.exe_path, CliRowSpec { key: "cli_run", label: "Run Named Command", flag: "--run", arg: "GitHub" }, t)
+    draw_cli_row(mut v, s.exe_path, CliRowSpec { key: "cli_exp", label: "Copy/Expand Snippet", flag: "--expand", arg: ";thanks" }, t)
+}
+
+priv fn draw_search_results(s: SettingsUiState, t: blaunch.ui_theme.PaletteTokens, mut v: ui.View<SettingsMsg>) {
+    let q = s.search_filter
+    let matched: i32 = 0
+    settings_card(mut v, "srch_results", "Matching Settings", "Live controls across General, Appearance, Search, Shortcuts, Plugins, and Automation & CLI.", t) { mut v =>
+        // General
+        if matches_setting(q, SearchQuerySpec { title: "Start with Windows at sign-in", desc: "Launch BLaunch automatically when you sign in to Windows", section: "General", keywords: "startup autostart boot login" }) {
+            matched = matched + 1
+            switch_row(mut v, "qr_auto", s.start_with_windows, ToggleCopy {
+                label: "Start with Windows at sign-in"
+                desc: "Launch BLaunch automatically when you sign in to Windows"
+                badge: "General"
+            }, .ToggleAutostart, t)
+        }
+        if matches_setting(q, SearchQuerySpec { title: "Start hidden in the system tray", desc: "Keep the launcher window hidden on startup until summoned", section: "General", keywords: "startup tray background minimize" }) {
+            matched = matched + 1
+            switch_row(mut v, "qr_hid", s.start_hidden_in_tray, ToggleCopy {
+                label: "Start hidden in the system tray"
+                desc: "Keep the launcher window hidden on startup until summoned"
+                badge: "General"
+            }, .ToggleStartHidden, t)
+        }
+        if matches_setting(q, SearchQuerySpec { title: "Show system tray icon", desc: "Display the BLaunch icon in the Windows notification area", section: "General", keywords: "tray notification icon taskbar" }) {
+            matched = matched + 1
+            switch_row(mut v, "qr_tray", s.show_tray_icon, ToggleCopy {
+                label: "Show system tray icon"
+                desc: "Display the BLaunch icon in the Windows notification area"
+                badge: "General"
+            }, .ToggleShowTray, t)
+        }
+        if matches_setting(q, SearchQuerySpec { title: "Game Mode (pause hotkeys)", desc: "Temporarily suspend global launcher and text expander shortcuts", section: "General", keywords: "game pause suspend hotkey shortcut disable" }) {
+            matched = matched + 1
+            switch_row(mut v, "qr_game", s.game_mode, ToggleCopy {
+                label: "Game Mode (pause hotkeys)"
+                desc: "Temporarily suspend global launcher and text expander shortcuts"
+                badge: "General"
+            }, .ToggleGameMode, t)
+        }
+        if matches_setting(q, SearchQuerySpec { title: "Always keep palette on top", desc: "Float the launcher above other open desktop windows", section: "General", keywords: "topmost layer window focus float" }) {
+            matched = matched + 1
+            switch_row(mut v, "qr_top", s.always_on_top, ToggleCopy {
+                label: "Always keep palette on top"
+                desc: "Float the launcher above other open desktop windows"
+                badge: "General"
+            }, .ToggleTopmost, t)
+        }
+        if matches_setting(q, SearchQuerySpec { title: "Hide palette when losing focus", desc: "Dismiss the palette automatically when clicking outside", section: "General", keywords: "blur focus dismiss auto hide" }) {
+            matched = matched + 1
+            switch_row(mut v, "qr_blur", s.hide_on_blur, ToggleCopy {
+                label: "Hide palette when losing focus"
+                desc: "Dismiss the palette automatically when clicking outside"
+                badge: "General"
+            }, .ToggleHideOnBlur, t)
+        }
+        if matches_setting(q, SearchQuerySpec { title: "Escape clears query before hiding", desc: "Press Esc once to clear text, and again to close", section: "General", keywords: "esc escape clear hide dismiss" }) {
+            matched = matched + 1
+            switch_row(mut v, "qr_esc", s.esc_clears_first, ToggleCopy {
+                label: "Escape clears query before hiding"
+                desc: "Press Esc once to clear text, and again to close"
+                badge: "General"
+            }, .ToggleEscClearsFirst, t)
+        }
+        if matches_setting(q, SearchQuerySpec { title: "Open on cursor monitor", desc: "Appear on the display where your mouse pointer is located", section: "General", keywords: "monitor display screen cursor multi-monitor" }) {
+            matched = matched + 1
+            switch_row(mut v, "qr_mon", s.open_on_cursor_monitor, ToggleCopy {
+                label: "Open on cursor monitor"
+                desc: "Appear on the display where your mouse pointer is located"
+                badge: "General"
+            }, .ToggleCursorMonitor, t)
+        }
+        if matches_setting(q, SearchQuerySpec { title: "Remember last query on reopen", desc: "Keep your previous search text when summoning the palette", section: "General", keywords: "remember last query restore reopen" }) {
+            matched = matched + 1
+            switch_row(mut v, "qr_rem", s.remember_last_query, ToggleCopy {
+                label: "Remember last query on reopen"
+                desc: "Keep your previous search text when summoning the palette"
+                badge: "General"
+            }, .ToggleRememberQuery, t)
+        }
+        let pos_spec = SearchQuerySpec { title: "Launcher Position", desc: "Placement when opening the palette.", section: "General", keywords: "position placement upper quarter center remember" }
+        if matches_setting(q, pos_spec) {
+            matched = matched + 1
+            blaunch.ui_theme.hairline(mut v, "qr_d_pos", t)
+            v.col("qr_pos", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                search_item_head(mut v, "h", pos_spec, t)
+                let pos_labels: [str; 3] = ["Upper quarter", "Center", "Remember"]
+                ui.kit.segments(mut v, "seg_pos", pos_labels, s.position_mode, 340.0, t.ui_theme) { i => SettingsMsg.SetPosition { idx: i } }
+            }
+        }
+        let eng_spec = SearchQuerySpec { title: "Default Web Search Engine", desc: "Search engine used by the w keyword.", section: "General", keywords: "web search engine google duckduckgo bing github" }
+        if matches_setting(q, eng_spec) {
+            matched = matched + 1
+            blaunch.ui_theme.hairline(mut v, "qr_d_eng", t)
+            v.col("qr_eng", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                search_item_head(mut v, "h", eng_spec, t)
+                let eng_labels: [str; 4] = ["Google", "DuckDuckGo", "Bing", "GitHub"]
+                ui.kit.segments(mut v, "seg_eng", eng_labels, s.search_engine, 380.0, t.ui_theme) { i => SettingsMsg.SetSearchEngine { idx: i } }
+            }
+        }
+
+        // Appearance
+        let th_spec = SearchQuerySpec { title: "Color Theme", desc: "Applied across Palette, Settings, and Library.", section: "Appearance", keywords: "theme color obsidian crimson graphite slate midnight oled paper light dark" }
+        if matches_setting(q, th_spec) {
+            matched = matched + 1
+            blaunch.ui_theme.hairline(mut v, "qr_d_th", t)
+            v.col("qr_th", ui.Box { w: .Fill, gap: 7.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                search_item_head(mut v, "h", th_spec, t)
+                v.row("th_r0", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                    theme_swatch_pill(mut v, 0u64, s.theme_idx == 0u64, t)
+                    theme_swatch_pill(mut v, 1u64, s.theme_idx == 1u64, t)
+                }
+                v.row("th_r1", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                    theme_swatch_pill(mut v, 2u64, s.theme_idx == 2u64, t)
+                    theme_swatch_pill(mut v, 3u64, s.theme_idx == 3u64, t)
+                }
+            }
+        }
+        let w_spec_q = SearchQuerySpec { title: "Window Width", desc: "Palette width in logical pixels (520 to 920 px).", section: "Appearance", keywords: "width size geometry px" }
+        if matches_setting(q, w_spec_q) {
+            matched = matched + 1
+            blaunch.ui_theme.hairline(mut v, "qr_d_w", t)
+            v.col("qr_w", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                search_item_head(mut v, "h", w_spec_q, t)
+                let w_spec = ui.kit.SliderSpec { min: 520.0, max: 920.0, step: 20.0, width: 240.0 }
+                labeled_slider(mut v, "sl_width", SliderCopy { label: "WIDTH", value: "${s.window_width.to_i32()} px" }, s.window_width, w_spec, t) { val => SettingsMsg.SetWidth { val: val } }
+            }
+        }
+        let op_spec_q = SearchQuerySpec { title: "Window Opacity", desc: "Surface transparency for the launcher palette (60% to 100%).", section: "Appearance", keywords: "opacity transparency alpha blur" }
+        if matches_setting(q, op_spec_q) {
+            matched = matched + 1
+            blaunch.ui_theme.hairline(mut v, "qr_d_op", t)
+            v.col("qr_op", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                search_item_head(mut v, "h", op_spec_q, t)
+                let op_spec = ui.kit.SliderSpec { min: 60.0, max: 100.0, step: 5.0, width: 240.0 }
+                labeled_slider(mut v, "sl_op", SliderCopy { label: "OPACITY", value: "${s.opacity.to_i32()}%" }, s.opacity, op_spec, t) { val => SettingsMsg.SetOpacity { val: val } }
+            }
+        }
+        let bd_spec_q = SearchQuerySpec { title: "Backdrop (Windows 11 DWM)", desc: "Mica, Acrylic, or Tabbed shell backdrop material.", section: "Appearance", keywords: "backdrop mica acrylic tabbed blur dwm windows 11" }
+        if matches_setting(q, bd_spec_q) {
+            matched = matched + 1
+            blaunch.ui_theme.hairline(mut v, "qr_d_bd", t)
+            v.col("qr_bd", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                search_item_head(mut v, "h", bd_spec_q, t)
+                let bd_labels: [str; 4] = ["None", "Mica", "Acrylic", "Tabbed"]
+                ui.kit.segments(mut v, "seg_bd", bd_labels, s.backdrop_mode, 340.0, t.ui_theme) { i => SettingsMsg.SetBackdrop { idx: i } }
+            }
+        }
+        let cr_spec_q = SearchQuerySpec { title: "Window Corners", desc: "Rounded, small, or square corner geometry.", section: "Appearance", keywords: "corner rounded small square radius" }
+        if matches_setting(q, cr_spec_q) {
+            matched = matched + 1
+            blaunch.ui_theme.hairline(mut v, "qr_d_cr", t)
+            v.col("qr_cr", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                search_item_head(mut v, "h", cr_spec_q, t)
+                let cr_labels: [str; 3] = ["Rounded", "Small", "Square"]
+                ui.kit.segments(mut v, "seg_cr", cr_labels, s.corner_mode, 260.0, t.ui_theme) { i => SettingsMsg.SetCorners { idx: i } }
+            }
+        }
+        let max_spec_q = SearchQuerySpec { title: "Max Visible Results", desc: "Number of rows shown before scrolling (5 to 12).", section: "Appearance", keywords: "max visible results rows count height" }
+        if matches_setting(q, max_spec_q) {
+            matched = matched + 1
+            blaunch.ui_theme.hairline(mut v, "qr_d_max", t)
+            v.col("qr_max", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                search_item_head(mut v, "h", max_spec_q, t)
+                let max_spec = ui.kit.SliderSpec { min: 5.0, max: 12.0, step: 1.0, width: 240.0 }
+                labeled_slider(mut v, "sl_max", SliderCopy { label: "MAX VISIBLE RESULTS", value: "${s.max_results.to_i32()}" }, s.max_results, max_spec, t) { val => SettingsMsg.SetMaxResults { val: val } }
+            }
+        }
+        if matches_setting(q, SearchQuerySpec { title: "Show item icons", desc: "Display app, command, and plugin icons beside each result", section: "Appearance", keywords: "icon chrome image" }) {
+            matched = matched + 1
+            switch_row(mut v, "qr_ic", s.show_icons, ToggleCopy {
+                label: "Show item icons"
+                desc: "Display app, command, and plugin icons beside each result"
+                badge: "Appearance"
+            }, .ToggleShowIcons, t)
+        }
+        if matches_setting(q, SearchQuerySpec { title: "Show subtitles and paths", desc: "Reveal target paths, URLs, and descriptions under titles", section: "Appearance", keywords: "subtitle path description chrome" }) {
+            matched = matched + 1
+            switch_row(mut v, "qr_sub", s.show_subtitles, ToggleCopy {
+                label: "Show subtitles and paths"
+                desc: "Reveal target paths, URLs, and descriptions under titles"
+                badge: "Appearance"
+            }, .ToggleShowSubtitles, t)
+        }
+        if matches_setting(q, SearchQuerySpec { title: "Show item kind badges", desc: "Tag rows with App, Command, Snippet, or Plugin labels", section: "Appearance", keywords: "badge pill tag kind chrome" }) {
+            matched = matched + 1
+            switch_row(mut v, "qr_bdg", s.show_badges, ToggleCopy {
+                label: "Show item kind badges"
+                desc: "Tag rows with App, Command, Snippet, or Plugin labels"
+                badge: "Appearance"
+            }, .ToggleShowBadges, t)
+        }
+        if matches_setting(q, SearchQuerySpec { title: "Show shortcut hints footer", desc: "Display keycap hints along the bottom of the palette", section: "Appearance", keywords: "hint footer keycap shortcut chrome" }) {
+            matched = matched + 1
+            switch_row(mut v, "qr_hnt", s.show_shortcut_hints, ToggleCopy {
+                label: "Show shortcut hints footer"
+                desc: "Display keycap hints along the bottom of the palette"
+                badge: "Appearance"
+            }, .ToggleShowHints, t)
+        }
+        if matches_setting(q, SearchQuerySpec { title: "Show result numbers (Alt+1..9)", desc: "Show quick-launch Alt+number keycaps on visible rows", section: "Appearance", keywords: "number alt index quick launch chrome" }) {
+            matched = matched + 1
+            switch_row(mut v, "qr_num", s.show_result_numbers, ToggleCopy {
+                label: "Show result numbers (Alt+1..9)"
+                desc: "Show quick-launch Alt+number keycaps on visible rows"
+                badge: "Appearance"
+            }, .ToggleShowNumbers, t)
+        }
+        if matches_setting(q, SearchQuerySpec { title: "Show clock when query is empty", desc: "Displays the current time in the search bar and hides as you type", section: "Appearance", keywords: "clock time watch hour preview" }) {
+            matched = matched + 1
+            switch_row(mut v, "qr_clk", s.show_clock, ToggleCopy {
+                label: "Show clock when query is empty"
+                desc: "Displays the current time in the search bar and hides as you type"
+                badge: "Appearance"
+            }, .ToggleShowClock, t)
+        }
+
+        // Search
+        let d_spec_q = SearchQuerySpec { title: "3P Query Delay", desc: "Debounce latency applied only to async third-party plugins.", section: "Search", keywords: "delay latency debounce plugin 3p ms" }
+        if matches_setting(q, d_spec_q) {
+            matched = matched + 1
+            blaunch.ui_theme.hairline(mut v, "qr_d_del", t)
+            v.col("qr_del", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                search_item_head(mut v, "h", d_spec_q, t)
+                let d_spec = ui.kit.SliderSpec { min: 0.0, max: 300.0, step: 25.0, width: 240.0 }
+                labeled_slider(mut v, "sl_delay", SliderCopy { label: "3P QUERY DELAY", value: "${s.query_delay_ms.to_i32()} ms" }, s.query_delay_ms, d_spec, t) { val => SettingsMsg.SetDelayMs { val: val } }
+            }
+        }
+        if matches_setting(q, SearchQuerySpec { title: "Wrap keyboard selection from bottom to top", desc: "Loop arrow-key navigation past the first and last rows", section: "Search", keywords: "wrap loop arrow keyboard navigation" }) {
+            matched = matched + 1
+            switch_row(mut v, "qr_wrap", s.wrap_selection, ToggleCopy {
+                label: "Wrap keyboard selection from bottom to top"
+                desc: "Loop arrow-key navigation past the first and last rows"
+                badge: "Search"
+            }, .ToggleWrapSelection, t)
+        }
+        if matches_setting(q, SearchQuerySpec { title: "Boost frequently and recently used items", desc: "Prioritize results you open often using frecency ranking", section: "Search", keywords: "boost frecency ranking recent frequent usage" }) {
+            matched = matched + 1
+            switch_row(mut v, "qr_boost", s.usage_boost, ToggleCopy {
+                label: "Boost frequently and recently used items"
+                desc: "Prioritize results you open often using frecency ranking"
+                badge: "Search"
+            }, .ToggleUsageBoost, t)
+        }
+        if matches_setting(q, SearchQuerySpec { title: "Evaluate math expressions globally without =", desc: "Compute inline calculations automatically as you type", section: "Search", keywords: "calc calculator math expression global =" }) {
+            matched = matched + 1
+            switch_row(mut v, "qr_calc", s.calc_global, ToggleCopy {
+                label: "Evaluate math expressions globally without ="
+                desc: "Compute inline calculations automatically as you type"
+                badge: "Search"
+            }, .ToggleCalcGlobal, t)
+        }
+        if matches_setting(q, SearchQuerySpec { title: "Single-click to open result", desc: "Launch on single click instead of requiring double click", section: "Search", keywords: "click single double mouse pointer launch" }) {
+            matched = matched + 1
+            switch_row(mut v, "qr_click", s.single_click_launch, ToggleCopy {
+                label: "Single-click to open result"
+                desc: "Launch on single click instead of requiring double click"
+                badge: "Search"
+            }, .ToggleSingleClickLaunch, t)
+        }
+        if matches_setting(q, SearchQuerySpec { title: "Keep palette compact when query is empty", desc: "Hide default suggestions until you start typing", section: "Search", keywords: "compact empty query hide suggestions minimal" }) {
+            matched = matched + 1
+            switch_row(mut v, "qr_compact", s.compact_empty_query, ToggleCopy {
+                label: "Keep palette compact when query is empty"
+                desc: "Hide default suggestions until you start typing"
+                badge: "Search"
+            }, .ToggleCompactEmptyQuery, t)
+        }
+        let ch_spec = SearchQuerySpec { title: "Query History", desc: "Clear recent queries recalled in the palette.", section: "Search", keywords: "clear history cache recent queries" }
+        if matches_setting(q, ch_spec) {
+            matched = matched + 1
+            blaunch.ui_theme.hairline(mut v, "qr_d_ch", t)
+            v.row("qr_ch", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                search_item_head(mut v, "h", ch_spec, t)
+                blaunch.ui_theme.subtle_button(mut v, "btn_clr_hist", "Clear Query History", t, .ClearHistory)
+            }
+        }
+        let cu_spec = SearchQuerySpec { title: "Usage Ranking Stats", desc: "Reset frequency and recency scores across all items.", section: "Search", keywords: "clear usage stats frecency ranking reset boost" }
+        if matches_setting(q, cu_spec) {
+            matched = matched + 1
+            blaunch.ui_theme.hairline(mut v, "qr_d_cu", t)
+            v.row("qr_cu", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                search_item_head(mut v, "h", cu_spec, t)
+                blaunch.ui_theme.danger_button(mut v, "btn_clr_usage", "Clear Usage Stats", t, .ClearUsage)
+            }
+        }
+
+        // Shortcuts
+        let hkl_spec = SearchQuerySpec { title: "App Launcher Hotkey", desc: "Summon or toggle the command palette from any Windows app.", section: "Shortcuts", keywords: "hotkey shortcut launcher shift esc alt space ctrl" }
+        if matches_setting(q, hkl_spec) {
+            matched = matched + 1
+            blaunch.ui_theme.hairline(mut v, "qr_d_hkl", t)
+            v.col("qr_hkl", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                search_item_head(mut v, "h", hkl_spec, t)
+                v.row("ed", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    let f_st = field_style(mut v, t, true)
+                    v.field("fld", "e.g. Alt+Space", s.hotkey_launcher, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: f_st }) { move val =>
+                        SettingsMsg.HotkeyDraftChanged { slot: 0, text: val }
+                    }
+                    blaunch.ui_theme.primary_button(mut v, "apply", "Apply", t, SettingsMsg.ApplyHotkey { slot: 0 })
+                }
+            }
+        }
+        let hkr_spec = SearchQuerySpec { title: "Built-in Palette Shortcuts", desc: "Enter, Alt+Enter, Ctrl+K, F1, Tab, Alt+1..9, and Esc.", section: "Shortcuts", keywords: "shortcut keycap enter esc ctrl k f1 tab" }
+        if matches_setting(q, hkr_spec) {
+            matched = matched + 1
+            blaunch.ui_theme.hairline(mut v, "qr_d_hkr", t)
+            v.row("qr_hkr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                search_item_head(mut v, "h", hkr_spec, t)
+                blaunch.ui_theme.subtle_button(mut v, "go_hk", "Open Shortcuts", t, SettingsMsg.SetTab { tab: 3u64 })
+            }
+        }
+
+        // Plugins
+        let plg_idx = 0
+        while plg_idx < s.plugins.len().to_i32() {
+            let p = s.plugins[plg_idx.to_u64()]
+            if ascii_contains_ci("Plugins", q)
+                || ascii_contains_ci(p.name, q)
+                || ascii_contains_ci(p.description, q)
+                || ascii_contains_ci(p.keyword, q)
+                || ascii_contains_ci("plugin extension 1p 3p", q)
+            {
+                matched = matched + 1
+                v.col_ix(100u64 + plg_idx.to_u64(), ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+                    switch_row(mut v, "sw", p.enabled, ToggleCopy {
+                        label: p.name.clone()
+                        desc: p.description.clone()
+                        badge: "Plugins"
+                    }, SettingsMsg.TogglePlugin { idx: plg_idx }, t)
+                }
+            }
+            plg_idx = plg_idx + 1
+        }
+        let plg_mgr_spec = SearchQuerySpec { title: "Manage & Install Plugins", desc: "Install zip, folder, or GitHub third-party plugins and edit keywords.", section: "Plugins", keywords: "plugin install zip folder github update keyword 3p" }
+        if matches_setting(q, plg_mgr_spec) {
+            matched = matched + 1
+            blaunch.ui_theme.hairline(mut v, "qr_d_plg", t)
+            v.row("qr_plg_mgr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                search_item_head(mut v, "h", plg_mgr_spec, t)
+                blaunch.ui_theme.subtle_button(mut v, "go_plg", "Open Plugins", t, SettingsMsg.SetTab { tab: 4u64 })
+            }
+        }
+
+        // Automation & CLI
+        let cli_open_spec = SearchQuerySpec { title: "CLI: Open & Toggle Launcher", desc: "Control BLaunch from Stream Deck, AutoHotkey, or scripts.", section: "Automation & CLI", keywords: "cli automation ipc open toggle stream deck autohotkey script" }
+        if matches_setting(q, cli_open_spec) {
+            matched = matched + 1
+            blaunch.ui_theme.hairline(mut v, "qr_d_cli1", t)
+            v.row("qr_cli_open", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                search_item_head(mut v, "h", cli_open_spec, t)
+                blaunch.ui_theme.subtle_button(mut v, "cp_open", "Copy --open", t, SettingsMsg.CopyCliText { text: blaunch.cli_cmd.format_cli_example(s.exe_path, "--open", "") })
+            }
+        }
+        let cli_plg_spec = SearchQuerySpec { title: "CLI: Open Plugins & Reload", desc: "Open Plugins settings or reload and rescan via local IPC.", section: "Automation & CLI", keywords: "cli automation ipc plugin plugins reload rescan" }
+        if matches_setting(q, cli_plg_spec) {
+            matched = matched + 1
+            blaunch.ui_theme.hairline(mut v, "qr_d_cli2", t)
+            v.row("qr_cli_plg", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                search_item_head(mut v, "h", cli_plg_spec, t)
+                blaunch.ui_theme.subtle_button(mut v, "go_cli", "Open CLI", t, SettingsMsg.SetTab { tab: 5u64 })
+            }
+        }
+    }
+    if matched == 0 {
+        settings_card(mut v, "srch_empty", "", "", t) { mut v =>
+            v.col("se_box", ui.Box { w: .Fill, h: .Fixed { pt: 120.0 }, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+                let et = v.style(ui.Style { font: blaunch.ui_theme.font_card_title(), color: .Some(t.text_secondary) })
+                let es = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+                v.text("et", "No settings match \"${s.search_filter}\"", et)
+                v.text("es", "Try terms like theme, mica, clock, game, hotkey, plugin, or cli.", es)
+                blaunch.ui_theme.subtle_button(mut v, "se_clr", "Clear Search", t, .ClearSearchFilter)
+            }
+        }
+    }
+}
+
+pub fn draw_settings_pane(s: SettingsUiState, mut v: ui.View<SettingsMsg>) {
+    let t = blaunch.ui_theme.tokens_for(s.theme_idx)
+    let right_st = v.style(ui.Style { bg: .Some(t.canvas), color: .Some(t.text) })
+    let foot_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        pad: ui.Insets.xy(20.0, 12.0)
+    })
+
+    v.col("set_right", ui.Box { w: .Fill, h: .Fill, style: right_st }) { mut v =>
+        v.col("set_main", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(20.0, 18.0), gap: 12.0 }) { mut v =>
+            v.col("hdr_titles", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                let ts = v.style(ui.Style { font: blaunch.ui_theme.font_title(), color: .Some(t.text) })
+                let ss = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+                let filtering = !s.search_filter.is_empty()
+                v.text("hdr_t", if filtering { "Search Settings" } else { section_title(s.active_tab) }, ts)
+                v.text("hdr_s", if filtering { "Matching controls across all sections — changes apply live." } else { section_subtitle(s.active_tab) }, ss)
+            }
+
+            v.row("set_search", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                let sf_st = field_style(mut v, t, false)
+                v.field("sf_in", "Search settings...", s.search_filter, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: sf_st }) { move val =>
+                    SettingsMsg.SearchFilterChanged { q: val }
+                }
+                if !s.search_filter.is_empty() {
+                    blaunch.ui_theme.subtle_button(mut v, "sf_clr", "Clear", t, .ClearSearchFilter)
+                }
+            }
+
+            v.scroll("tab_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                if !s.search_filter.is_empty() {
+                    draw_search_results(s, t, mut v)
+                } else if s.active_tab == 0u64 {
+                    draw_general_tab(s, t, mut v)
+                } else if s.active_tab == 1u64 {
+                    draw_appearance_tab(s, t, mut v)
+                } else if s.active_tab == 2u64 {
+                    draw_search_tab(s, t, mut v)
+                } else if s.active_tab == 3u64 {
+                    draw_shortcuts_tab(s, t, mut v)
+                } else if s.active_tab == 4u64 {
+                    draw_plugins_tab(s, t, mut v)
+                } else {
+                    draw_automation_tab(s, t, mut v)
+                }
+            }
+        }
+
+        blaunch.ui_theme.hairline(mut v, "foot_div", t)
+        v.row("footer", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, style: foot_st }) { mut v =>
+            v.row("foot_status", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                if !s.hotkey_error.is_empty() && s.active_tab == 3u64 {
+                    let es = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.danger) })
+                    v.text("fs_err", "Shortcut needs attention", es)
+                } else if s.saved_once {
+                    tag_pill(mut v, "fs_saved", "Saved", ui.Color.over_srgb(t.surface, t.success, 0.14), t.success, t.success.with_alpha(0.35))
+                } else {
+                    let hs = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+                    v.text("fs_idle", "Changes apply on Save", hs)
+                }
+            }
+            v.row("foot_right", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                blaunch.ui_theme.subtle_button(mut v, "btn_cancel", "Cancel", t, .Close)
+                blaunch.ui_theme.primary_button(mut v, "btn_save", "Save", t, .Save)
+            }
+        }
+    }
+}
+
+pub fn draw_settings_ui(s: SettingsUiState, mut v: ui.View<SettingsMsg>) {
+    let t = blaunch.ui_theme.tokens_for(s.theme_idx)
+    let root_st = v.style(ui.Style { bg: .Some(t.canvas), color: .Some(t.text) })
+    let side_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(14.0) })
+    let vdiv_st = v.style(ui.Style { bg: .Some(t.border_subtle) })
+
+    v.row("settings_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        // Left navigation rail matching Library / manager_ui.blood
+        v.col("set_side", ui.Box { w: .Fixed { pt: 204.0 }, h: .Fill, justify: .SpaceBetween, style: side_st }) { mut v =>
+            v.col("ss_top", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+                v.col("ss_brand", ui.Box { gap: 2.0, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
+                    let bt = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+                    let bs = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+                    v.text("sb_t", "Settings", bt)
+                    v.text("sb_s", "BLaunch 0.3", bs)
+                }
+                v.col("ss_nav", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    blaunch.ui_theme.nav_item(mut v, "n_gen", "General", s.active_tab == 0u64, t, SettingsMsg.SetTab { tab: 0u64 })
+                    blaunch.ui_theme.nav_item(mut v, "n_app", "Appearance", s.active_tab == 1u64, t, SettingsMsg.SetTab { tab: 1u64 })
+                    blaunch.ui_theme.nav_item(mut v, "n_sch", "Search", s.active_tab == 2u64, t, SettingsMsg.SetTab { tab: 2u64 })
+                    blaunch.ui_theme.nav_item(mut v, "n_hk", "Shortcuts", s.active_tab == 3u64, t, SettingsMsg.SetTab { tab: 3u64 })
+                    blaunch.ui_theme.nav_item(mut v, "n_plg", "Plugins", s.active_tab == 4u64, t, SettingsMsg.SetTab { tab: 4u64 })
+                    blaunch.ui_theme.nav_item(mut v, "n_cli", "Automation & CLI", s.active_tab == 5u64, t, SettingsMsg.SetTab { tab: 5u64 })
+                }
+            }
+            v.col("ss_bot", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                blaunch.ui_theme.hairline(mut v, "ss_bdiv", t)
+                blaunch.ui_theme.sidebar_button(mut v, "btn_mgr_snip", "Snippets", t, SettingsMsg.OpenManager { tab: 1u64 })
+                blaunch.ui_theme.sidebar_button(mut v, "btn_mgr_cmd", "Commands", t, SettingsMsg.OpenManager { tab: 0u64 })
+                blaunch.ui_theme.sidebar_button(mut v, "btn_reset", "Reset Defaults", t, .ResetDefaults)
+            }
+        }
+        v.rect("set_vdiv", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: vdiv_st })
+
+        // Right main pane
+        draw_settings_pane(s, mut v)
+    }
+}
+
+pub fn on_settings_msg(mut s: SettingsUiState, move msg: SettingsMsg, mut cmds: ui.Cmds<SettingsMsg>) {
+    match move msg {
+        .SetTab { tab } => {
+            s.active_tab = if tab > 5u64 { 5u64 } else { tab }
+            s.search_filter = ""
+            s.plugin_confirm_remove = false
+        }
+        .SearchFilterChanged { q } => {
+            s.search_filter = q
+        }
+        .ClearSearchFilter => {
+            s.search_filter = ""
+        }
+        .ToggleAutostart => s.start_with_windows = !s.start_with_windows
+        .ToggleStartHidden => s.start_hidden_in_tray = !s.start_hidden_in_tray
+        .ToggleShowTray => s.show_tray_icon = !s.show_tray_icon
+        .ToggleGameMode => {
+            let next = !s.game_mode
+            s.game_mode = next
+            s.pending_req = SettingsReq.SetGameMode { enabled: next }
+        }
+        .ToggleTopmost => s.always_on_top = !s.always_on_top
+        .ToggleHideOnBlur => s.hide_on_blur = !s.hide_on_blur
+        .ToggleCursorMonitor => s.open_on_cursor_monitor = !s.open_on_cursor_monitor
+        .ToggleRememberQuery => s.remember_last_query = !s.remember_last_query
+        .SetPosition { idx } => s.position_mode = idx
+        .SetSearchEngine { idx } => s.search_engine = idx
+        .SetThemeKind { idx } => s.theme_idx = if idx >= blaunch.ui_theme.theme_count() { 0u64 } else { idx }
+        .SetWidth { val } => s.window_width = val
+        .SetOpacity { val } => s.opacity = val
+        .SetBackdrop { idx } => s.backdrop_mode = idx
+        .SetCorners { idx } => s.corner_mode = idx
+        .SetMaxResults { val } => s.max_results = val
+        .ToggleShowIcons => s.show_icons = !s.show_icons
+        .ToggleShowSubtitles => s.show_subtitles = !s.show_subtitles
+        .ToggleShowBadges => s.show_badges = !s.show_badges
+        .ToggleShowHints => s.show_shortcut_hints = !s.show_shortcut_hints
+        .ToggleShowNumbers => s.show_result_numbers = !s.show_result_numbers
+        .ToggleShowClock => s.show_clock = !s.show_clock
+        .SetDelayMs { val } => s.query_delay_ms = val
+        .ToggleWrapSelection => s.wrap_selection = !s.wrap_selection
+        .ToggleUsageBoost => s.usage_boost = !s.usage_boost
+        .ToggleCalcGlobal => s.calc_global = !s.calc_global
+        .ToggleSingleClickLaunch => s.single_click_launch = !s.single_click_launch
+        .ToggleEscClearsFirst => s.esc_clears_first = !s.esc_clears_first
+        .ToggleCompactEmptyQuery => s.compact_empty_query = !s.compact_empty_query
+        .ToggleSnippetGlobalExpand => s.snippet_global_expand = !s.snippet_global_expand
+        .SetSnippetTriggerMode { idx } => s.snippet_trigger_mode = if idx > 4u64 { 0u64 } else { idx }
+        .ToggleSnippetPaletteInsert => s.snippet_palette_insert = !s.snippet_palette_insert
+        .ClearHistory => s.pending_req = SettingsReq.ClearHistory
+        .ClearUsage => s.pending_req = SettingsReq.ClearUsage
+        .HotkeyDraftChanged { slot, text } => {
+            if slot == 0 {
+                s.hotkey_launcher = text
+            } else {
+                s.hotkey_snippets = text
+            }
+            s.hotkey_error = ""
+        }
+        .SetHotkeyPreset { slot, text } => {
+            if slot == 0 {
+                s.hotkey_launcher = text
+            } else {
+                s.hotkey_snippets = text
+            }
+            s.hotkey_error = ""
+            s.hotkey_status = "Preset selected — click Apply to register."
+        }
+        .ApplyHotkey { slot } => {
+            let txt = if slot == 0 { s.hotkey_launcher.clone() } else { s.hotkey_snippets.clone() }
+            if txt.is_empty() {
+                if slot == 1 {
+                    s.hotkey_error = ""
+                    s.hotkey_status = "Clearing shortcut..."
+                    s.pending_req = SettingsReq.ApplyHotkey { slot: 1, text: "" }
+                } else {
+                    s.hotkey_error = "Enter a shortcut combination before applying."
+                    s.hotkey_status = ""
+                }
+            } else {
+                s.hotkey_error = ""
+                s.hotkey_status = "Applying shortcut..."
+                s.pending_req = SettingsReq.ApplyHotkey { slot: slot, text: txt }
+            }
+        }
+        .ClearHotkey { slot } => {
+            if slot == 1 {
+                s.hotkey_snippets = ""
+                s.hotkey_error = ""
+                s.hotkey_status = "Clearing shortcut..."
+                s.pending_req = SettingsReq.ApplyHotkey { slot: 1, text: "" }
+            }
+        }
+        .OpenManager { tab } => {
+            s.pending_req = SettingsReq.OpenManager { tab: tab }
+        }
+        .PluginFilterChanged { q } => {
+            s.plugin_filter = q
+            s.plugin_confirm_remove = false
+        }
+        .ClearPluginFilter => {
+            s.plugin_filter = ""
+            s.plugin_confirm_remove = false
+        }
+        .SelectPlugin { idx } => {
+            s.plugin_confirm_remove = false
+            if s.plugin_selected == idx {
+                s.plugin_selected = -1
+                s.plugin_kw_draft = ""
+            } else if idx >= 0 && idx < s.plugins.len().to_i32() {
+                s.plugin_selected = idx
+                s.plugin_kw_draft = s.plugins[idx.to_u64()].keyword.clone()
+            }
+        }
+        .TogglePlugin { idx } => {
+            if idx >= 0 && idx < s.plugins.len().to_i32() {
+                let next = !s.plugins[idx.to_u64()].enabled
+                s.plugins[idx.to_u64()].enabled = next
+                s.pending_req = SettingsReq.TogglePlugin { idx: idx, enabled: next }
+            }
+        }
+        .PluginKwDraftChanged { val } => {
+            s.plugin_kw_draft = val
+        }
+        .SavePluginKeyword { idx } => {
+            if idx >= 0 && idx < s.plugins.len().to_i32() {
+                let kw = s.plugin_kw_draft.clone()
+                s.plugins[idx.to_u64()].keyword = kw.clone()
+                s.plugin_status = "Action keyword updated."
+                s.pending_req = SettingsReq.SetPluginKeyword { idx: idx, keyword: kw }
+            }
+        }
+        .PluginGhDraftChanged { val } => {
+            s.plugin_gh_draft = val
+        }
+        .InstallPluginZip => {
+            if !s.plugin_op_busy {
+                s.plugin_status = "Opening plugin archive picker..."
+                s.pending_req = SettingsReq.InstallPluginZip
+            }
+        }
+        .InstallPluginFolder => {
+            if !s.plugin_op_busy {
+                s.plugin_status = "Opening plugin folder picker..."
+                s.pending_req = SettingsReq.InstallPluginFolder
+            }
+        }
+        .InstallPluginGithub => {
+            if !s.plugin_op_busy {
+                let url = s.plugin_gh_draft.clone()
+                if url.is_empty() {
+                    s.plugin_status = "Enter a GitHub owner/repo or URL first."
+                } else {
+                    s.plugin_status = "Installing plugin from GitHub..."
+                    s.pending_req = SettingsReq.InstallPluginGithub { url: url }
+                }
+            }
+        }
+        .UpdateAllPlugins => {
+            if !s.plugin_op_busy {
+                s.plugin_status = "Checking third-party plugins for updates..."
+                s.pending_req = SettingsReq.UpdateAllPlugins
+            }
+        }
+        .OpenPluginFolder { idx } => {
+            s.pending_req = SettingsReq.OpenPluginFolder { idx: idx }
+        }
+        .RequestRemovePlugin { idx } => {
+            if idx >= 0 && idx < s.plugins.len().to_i32() && s.plugins[idx.to_u64()].is_third_party {
+                s.plugin_selected = idx
+                s.plugin_confirm_remove = true
+            }
+        }
+        .ConfirmRemovePlugin { idx } => {
+            s.plugin_confirm_remove = false
+            if idx >= 0 && idx < s.plugins.len().to_i32() && s.plugins[idx.to_u64()].is_third_party {
+                s.plugin_status = "Removing plugin..."
+                s.pending_req = SettingsReq.RemovePlugin { idx: idx }
+            }
+        }
+        .CancelRemovePlugin => {
+            s.plugin_confirm_remove = false
+        }
+        .CopyCliText { text } => {
+            s.cli_status = "Copied command to clipboard."
+            s.pending_req = SettingsReq.CopyText { text: text }
+        }
+        .ResetDefaults => {
+            s.search_filter = ""
+            s.start_with_windows = false
+            s.start_hidden_in_tray = true
+            s.show_tray_icon = true
+            s.game_mode = false
+            s.always_on_top = true
+            s.hide_on_blur = true
+            s.open_on_cursor_monitor = false
+            s.remember_last_query = false
+            s.position_mode = 0u64
+            s.search_engine = 0u64
+            s.theme_idx = 0u64
+            s.window_width = 660.0
+            s.opacity = 100.0
+            s.backdrop_mode = 0u64
+            s.corner_mode = 0u64
+            s.max_results = 7.0
+            s.show_icons = true
+            s.show_subtitles = true
+            s.show_badges = false
+            s.show_shortcut_hints = true
+            s.show_result_numbers = false
+            s.show_clock = true
+            s.query_delay_ms = 0.0
+            s.wrap_selection = true
+            s.usage_boost = true
+            s.calc_global = true
+            s.single_click_launch = true
+            s.esc_clears_first = true
+            s.compact_empty_query = false
+            s.snippet_global_expand = true
+            s.snippet_trigger_mode = 0u64
+            s.snippet_palette_insert = true
+            s.saved_once = false
+            s.hotkey_launcher = "Shift+Esc"
+            s.hotkey_snippets = "Ctrl+Alt+E"
+            s.hotkey_launcher_active = "Shift+Esc"
+            s.hotkey_snippets_active = "Ctrl+Alt+E"
+            s.hotkey_launcher_ok = true
+            s.hotkey_snippets_ok = true
+            s.hotkey_error = ""
+            s.hotkey_status = ""
+            s.plugin_confirm_remove = false
+            s.pending_req = SettingsReq.ResetDefaults
+        }
+        .Save => {
+            s.saved_once = true
+            s.pending_req = SettingsReq.Save
+        }
+        .Close => {
+            s.pending_req = SettingsReq.Close
+            cmds.quit()
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        ui.app.run(
+            "BLaunch Settings",
+            860.0,
+            640.0,
+            SettingsUiState.with_demo_plugins(),
+            draw_settings_ui,
+            on_settings_msg,
+        )
+    }
+}

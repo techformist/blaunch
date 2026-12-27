@@ -1,0 +1,79 @@
+namespace blaunch
+
+priv fn p1_emoji_test_contains_arg(rows: [P1Row], glyph: str) -> bool {
+    for i in 0..rows.len() {
+        if rows[i].local_arg == glyph {
+            return true
+        }
+    }
+    false
+}
+
+test "p1_emoji_query keyword search matches fire, check, and arrow" {
+    let fire = p1_emoji_query("fire", false)
+    assert fire.len() >= 1u64
+    assert fire[0].local_arg == "🔥"
+    assert fire[0].local_action == "clip_copy"
+    assert fire[0].badge == "Emoji"
+    assert fire[0].title == "🔥  Fire"
+    assert fire[0].subtitle.contains("Enter to copy")
+
+    let check = p1_emoji_query("check", false)
+    assert check.len() >= 2u64
+    assert p1_emoji_test_contains_arg(check.view_of(), "✓")
+    assert p1_emoji_test_contains_arg(check.view_of(), "✅")
+    assert check[0].local_arg == "✓"
+
+    let arrow = p1_emoji_query("arrow", false)
+    assert arrow.len() >= 8u64
+    assert arrow.len() <= 24u64
+    assert p1_emoji_test_contains_arg(arrow.view_of(), "→")
+    assert p1_emoji_test_contains_arg(arrow.view_of(), "←")
+    assert p1_emoji_test_contains_arg(arrow.view_of(), "⇒")
+    assert arrow[0].badge == "Sym"
+}
+
+test "p1_emoji_query returns top popular defaults when arg is empty" {
+    let defaults = p1_emoji_query("", false)
+    assert defaults.len() == 20u64
+    assert defaults[0].local_arg == "🔥"
+    assert defaults[0].local_action == "clip_copy"
+    assert p1_emoji_test_contains_arg(defaults.view_of(), "🚀")
+    assert p1_emoji_test_contains_arg(defaults.view_of(), "👍")
+
+    let ws_defaults = p1_emoji_query("   ", false)
+    assert ws_defaults.len() == 20u64
+    assert ws_defaults[0].local_arg == defaults[0].local_arg
+}
+
+test "p1_emoji_query global mode requires leading colon and no spaces" {
+    let hit = p1_emoji_query(":fire", true)
+    assert hit.len() >= 1u64
+    assert hit[0].local_arg == "🔥"
+
+    let trimmed_hit = p1_emoji_query("  :arrow  ", true)
+    assert trimmed_hit.len() >= 4u64
+    assert p1_emoji_test_contains_arg(trimmed_hit.view_of(), "→")
+
+    assert p1_emoji_query("fire", true).is_empty()
+    assert p1_emoji_query(":", true).is_empty()
+    assert p1_emoji_query(":   ", true).is_empty()
+    assert p1_emoji_query(":fire work", true).is_empty()
+    assert p1_emoji_query("", true).is_empty()
+}
+
+test "p1_emoji_query caps results and copies only the bare glyph" {
+    let many = p1_emoji_query("a", false)
+    assert many.len() <= 24u64
+    assert many.len() > 0u64
+    for i in 0..many.len() {
+        assert many[i].local_action == "clip_copy"
+        assert many[i].local_arg.len() > 0u64
+        assert !many[i].local_arg.contains(" ")
+        assert many[i].badge == "Emoji" || many[i].badge == "Sym"
+        assert many[i].title.starts_with(many[i].local_arg)
+    }
+
+    let miss = p1_emoji_query("zzqqxxwwvv", false)
+    assert miss.is_empty()
+}

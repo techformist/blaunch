@@ -1,0 +1,636 @@
+namespace blaunch.manager_ui
+
+// Unified Commands, Snippets, and Windows Apps Library + inline Editors
+// built in Blood pkg/ui matching the obsidian/zinc language of Settings & Palette.
+
+pub struct CatalogEntry {
+    pub name: str
+    pub value: str
+    pub args: str
+    pub icon_id: ui.ImageId = ui.ImageId.none()
+}
+
+pub enum ManagerReq {
+    None
+    ReloadCatalog
+    RefreshApps
+    OpenConfigDir
+    SaveCommand { old_name: str, name: str, target: str, args: str }
+    DeleteCommand { name: str }
+    SaveSnippet { old_trigger: str, trigger: str, expansion: str }
+    DeleteSnippet { trigger: str }
+    LaunchCommand { idx: i32 }
+    LaunchApp { idx: i32 }
+    PickFile
+    CopyText { pub text: str }
+}
+
+pub struct ManagerState {
+    pub tab: u64 = 0u64 // 0=Commands, 1=Snippets, 2=Apps
+    pub filter: str = ""
+    pub commands: Vec<CatalogEntry> = []
+    pub snippets: Vec<CatalogEntry> = []
+    pub apps: Vec<CatalogEntry> = []
+    pub editing: bool = false
+    pub edit_is_snippet: bool = false
+    pub edit_old_key: str = ""
+    pub edit_name: str = ""
+    pub edit_value: str = ""
+    pub edit_args: str = ""
+    pub edit_error: str = ""
+    pub confirm_delete_idx: i32 = -1
+    pub exe_path: str = "BLaunch.exe"
+    pub status: str = ""
+    pub theme_idx: u64 = 0u64
+    pub pending_req: ManagerReq = .None
+}
+
+@derive(Eq)
+pub enum ManagerMsg {
+    SetTab { pub tab: u64 }
+    FilterChanged { pub q: str }
+    ClearFilter
+    NewItem
+    EditCommand { pub idx: i32 }
+    EditSnippet { pub idx: i32 }
+    RunCommand { pub idx: i32 }
+    RunApp { pub idx: i32 }
+    CopyCliCommand { pub idx: i32 }
+    CopyCliSnippet { pub idx: i32 }
+    AskDelete { pub idx: i32 }
+    CancelDelete
+    DeleteCommand { pub idx: i32 }
+    DeleteSnippet { pub idx: i32 }
+    EditNameChanged { pub val: str }
+    EditValueChanged { pub val: str }
+    EditArgsChanged { pub val: str }
+    BrowseFile
+    SaveEditor
+    CancelEditor
+    RefreshApps
+    OpenConfigDir
+}
+
+pub fn ManagerState.new() -> ManagerState {
+    ManagerState {}
+}
+
+pub fn update_manager(mut s: ManagerState, move msg: ManagerMsg) {
+    match move msg {
+        ManagerMsg.SetTab { tab } => {
+            s.tab = tab
+            s.editing = false
+            s.edit_error = ""
+            s.confirm_delete_idx = -1
+        }
+        ManagerMsg.FilterChanged { q } => {
+            s.filter = q
+            s.confirm_delete_idx = -1
+        }
+        ManagerMsg.ClearFilter => {
+            s.filter = ""
+            s.confirm_delete_idx = -1
+        }
+        ManagerMsg.NewItem => {
+            if s.tab == 2u64 || s.editing { return }
+            s.editing = true
+            s.edit_is_snippet = s.tab == 1u64
+            s.edit_old_key = ""
+            s.edit_name = if s.edit_is_snippet { ";" } else { "" }
+            s.edit_value = ""
+            s.edit_args = ""
+            s.edit_error = ""
+            s.confirm_delete_idx = -1
+        }
+        ManagerMsg.EditCommand { idx } => {
+            if idx >= 0 && idx < s.commands.len().to_i32() {
+                let e = s.commands[idx.to_u64()]
+                s.editing = true
+                s.edit_is_snippet = false
+                s.edit_old_key = e.name.clone()
+                s.edit_name = e.name.clone()
+                s.edit_value = e.value.clone()
+                s.edit_args = e.args.clone()
+                s.edit_error = ""
+                s.confirm_delete_idx = -1
+            }
+        }
+        ManagerMsg.EditSnippet { idx } => {
+            if idx >= 0 && idx < s.snippets.len().to_i32() {
+                let e = s.snippets[idx.to_u64()]
+                s.editing = true
+                s.edit_is_snippet = true
+                s.edit_old_key = e.name.clone()
+                s.edit_name = e.name.clone()
+                s.edit_value = e.value.clone()
+                s.edit_args = ""
+                s.edit_error = ""
+                s.confirm_delete_idx = -1
+            }
+        }
+        ManagerMsg.RunCommand { idx } => {
+            s.confirm_delete_idx = -1
+            s.pending_req = ManagerReq.LaunchCommand { idx: idx }
+        }
+        ManagerMsg.RunApp { idx } => {
+            s.confirm_delete_idx = -1
+            s.pending_req = ManagerReq.LaunchApp { idx: idx }
+        }
+        ManagerMsg.CopyCliCommand { idx } => {
+            if idx >= 0 && idx < s.commands.len().to_i32() {
+                let e = s.commands[idx.to_u64()]
+                let cli = blaunch.cli_cmd.format_cli_example(s.exe_path, "--run", e.name)
+                s.confirm_delete_idx = -1
+                s.pending_req = ManagerReq.CopyText { text: cli }
+                s.status = "Copied CLI trigger to clipboard."
+            }
+        }
+        ManagerMsg.CopyCliSnippet { idx } => {
+            if idx >= 0 && idx < s.snippets.len().to_i32() {
+                let e = s.snippets[idx.to_u64()]
+                let cli = blaunch.cli_cmd.format_cli_example(s.exe_path, "--expand", e.name)
+                s.confirm_delete_idx = -1
+                s.pending_req = ManagerReq.CopyText { text: cli }
+                s.status = "Copied CLI trigger to clipboard."
+            }
+        }
+        ManagerMsg.AskDelete { idx } => {
+            if idx >= 0 {
+                s.confirm_delete_idx = idx
+            }
+        }
+        ManagerMsg.CancelDelete => {
+            s.confirm_delete_idx = -1
+        }
+        ManagerMsg.DeleteCommand { idx } => {
+            s.confirm_delete_idx = -1
+            if idx >= 0 && idx < s.commands.len().to_i32() {
+                s.pending_req = ManagerReq.DeleteCommand { name: s.commands[idx.to_u64()].name.clone() }
+            }
+        }
+        ManagerMsg.DeleteSnippet { idx } => {
+            s.confirm_delete_idx = -1
+            if idx >= 0 && idx < s.snippets.len().to_i32() {
+                s.pending_req = ManagerReq.DeleteSnippet { trigger: s.snippets[idx.to_u64()].name.clone() }
+            }
+        }
+        ManagerMsg.EditNameChanged { val } => {
+            s.edit_name = val
+            s.edit_error = ""
+        }
+        ManagerMsg.EditValueChanged { val } => {
+            s.edit_value = val
+            s.edit_error = ""
+        }
+        ManagerMsg.EditArgsChanged { val } => {
+            s.edit_args = val
+            s.edit_error = ""
+        }
+        ManagerMsg.BrowseFile => { s.pending_req = ManagerReq.PickFile }
+        ManagerMsg.SaveEditor => {
+            if s.edit_is_snippet {
+                if s.edit_name.len() < 2u64 {
+                    s.edit_error = "Trigger must start with ';' followed by letters, digits, '-' or '_'."
+                } else if s.edit_value.is_empty() {
+                    s.edit_error = "Expansion text cannot be empty."
+                } else {
+                    s.pending_req = ManagerReq.SaveSnippet {
+                        old_trigger: s.edit_old_key.clone()
+                        trigger: s.edit_name.clone()
+                        expansion: s.edit_value.clone()
+                    }
+                }
+            } else {
+                if s.edit_name.is_empty() {
+                    s.edit_error = "Command name cannot be empty."
+                } else if s.edit_value.is_empty() {
+                    s.edit_error = "Target path or URL cannot be empty."
+                } else {
+                    s.pending_req = ManagerReq.SaveCommand {
+                        old_name: s.edit_old_key.clone()
+                        name: s.edit_name.clone()
+                        target: s.edit_value.clone()
+                        args: s.edit_args.clone()
+                    }
+                }
+            }
+        }
+        ManagerMsg.CancelEditor => {
+            s.editing = false
+            s.edit_error = ""
+            s.confirm_delete_idx = -1
+        }
+        ManagerMsg.RefreshApps => {
+            s.confirm_delete_idx = -1
+            s.pending_req = ManagerReq.RefreshApps
+            s.status = "Rescanning Windows apps (filtering uninstallers & docs)..."
+        }
+        ManagerMsg.OpenConfigDir => {
+            s.confirm_delete_idx = -1
+            s.pending_req = ManagerReq.OpenConfigDir
+        }
+    }
+}
+
+priv fn ascii_contains_ci(hay: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let hb = std.bytes.of_str(hay)
+    let nb = std.bytes.of_str(needle)
+    if nb.len() > hb.len() { return false }
+    let i: u64 = 0u64
+    while i + nb.len() <= hb.len() {
+        let j: u64 = 0u64
+        while j < nb.len() {
+            let a = hb[i + j]
+            let b = nb[j]
+            let al = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+            let bl = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            if al != bl { break }
+            j = j + 1u64
+        }
+        if j == nb.len() { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn command_subtitle(e: CatalogEntry) -> str {
+    if e.args.is_empty() { e.value.clone() } else { "${e.value} ${e.args}" }
+}
+
+priv fn draw_editor(s: ManagerState, t: blaunch.ui_theme.PaletteTokens, mut v: ui.View<ManagerMsg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.all(18.0)
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(t.canvas)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        font: blaunch.ui_theme.font_body()
+        color: .Some(t.text)
+    })
+    let mono_field_st = v.style(ui.Style {
+        bg: .Some(t.canvas)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        font: blaunch.ui_theme.font_mono()
+        color: .Some(t.text)
+    })
+    let cli_box_st = v.style(ui.Style {
+        bg: .Some(t.canvas)
+        border: .Some(t.border_subtle)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+
+    v.col("editor_card", ui.Box { w: .Fill, gap: 14.0, style: card_st }) { mut v =>
+        let title_st = v.style(ui.Style { font: blaunch.ui_theme.font_card_title(), color: .Some(t.text) })
+        let title_txt = if s.edit_is_snippet {
+            if s.edit_old_key.is_empty() { "New Snippet" } else { "Edit Snippet" }
+        } else {
+            if s.edit_old_key.is_empty() { "New Command" } else { "Edit Command" }
+        }
+        v.text("ed_title", title_txt, title_st)
+
+        v.col("ed_f1", ui.Box { gap: 5.0 }) { mut v =>
+            blaunch.ui_theme.section_label(mut v, "ed_l1", if s.edit_is_snippet { "TRIGGER" } else { "NAME" }, t)
+            let name_spec = if s.edit_is_snippet {
+                ui.FieldSpec { font: .Some(blaunch.ui_theme.font_mono()), style: mono_field_st }
+            } else {
+                ui.FieldSpec { style: field_st }
+            }
+            v.field("ed_name", if s.edit_is_snippet { ";thanks" } else { "Open Notes" }, s.edit_name, name_spec) { move val =>
+                ManagerMsg.EditNameChanged { val: val }
+            }
+            v.on_key(.Escape, ui.Mods {}, ManagerMsg.CancelEditor)
+        }
+
+        v.col("ed_f2", ui.Box { gap: 5.0 }) { mut v =>
+            blaunch.ui_theme.section_label(mut v, "ed_l2", if s.edit_is_snippet { "EXPANSION  ({date} {time} {clipboard} {cursor})" } else { "TARGET (PATH OR URL)" }, t)
+            v.row("ed_f2_r", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                let val_spec = if s.edit_is_snippet {
+                    ui.FieldSpec { w: .Fill, font: .Some(blaunch.ui_theme.font_mono()), style: mono_field_st }
+                } else {
+                    ui.FieldSpec { w: .Fill, style: field_st }
+                }
+                v.field("ed_val", if s.edit_is_snippet { "Thanks — sent on {date}!" } else { "C:\\... or https://..." }, s.edit_value, val_spec) { move val =>
+                    ManagerMsg.EditValueChanged { val: val }
+                }
+                v.on_key(.Escape, ui.Mods {}, ManagerMsg.CancelEditor)
+                if !s.edit_is_snippet {
+                    blaunch.ui_theme.subtle_button(mut v, "ed_browse", "Browse...", t, ManagerMsg.BrowseFile)
+                }
+            }
+        }
+
+        if !s.edit_is_snippet {
+            v.col("ed_f3", ui.Box { gap: 5.0 }) { mut v =>
+                blaunch.ui_theme.section_label(mut v, "ed_l3", "ARGUMENTS (OPTIONAL)", t)
+                v.field("ed_args", "--flag value", s.edit_args, ui.FieldSpec { font: .Some(blaunch.ui_theme.font_mono()), style: mono_field_st }) { move val =>
+                    ManagerMsg.EditArgsChanged { val: val }
+                }
+                v.on_key(.Escape, ui.Mods {}, ManagerMsg.CancelEditor)
+            }
+        }
+
+        let cli_flag = if s.edit_is_snippet { "--expand" } else { "--run" }
+        let cli_arg = if s.edit_name.is_empty() {
+            if s.edit_is_snippet { ";trigger" } else { "Name" }
+        } else {
+            s.edit_name
+        }
+        let cli_preview = blaunch.cli_cmd.format_cli_example(s.exe_path, cli_flag, cli_arg)
+        v.row("ed_cli_hint", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: cli_box_st }) { mut v =>
+            let lbl_st = v.style(ui.Style { font: blaunch.ui_theme.font_keycap(), color: .Some(t.text_muted) })
+            let cmd_st = v.style(ui.Style { font: blaunch.ui_theme.font_mono_sm(), color: .Some(t.text_secondary) })
+            v.text("ed_cli_lbl", "CLI", lbl_st)
+            v.text("ed_cli_cmd", cli_preview, cmd_st)
+        }
+
+        if !s.edit_error.is_empty() {
+            let err_st = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.danger) })
+            v.text("ed_err", s.edit_error, err_st)
+        }
+
+        v.row("ed_actions", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            blaunch.ui_theme.keycap_hint(mut v, "ed_esc_hint", "Esc", "Cancel", t)
+            v.row("ed_act_btns", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                blaunch.ui_theme.subtle_button(mut v, "ed_cancel", "Cancel", t, ManagerMsg.CancelEditor)
+                blaunch.ui_theme.primary_button(mut v, "ed_save", "Save", t, ManagerMsg.SaveEditor)
+            }
+        }
+    }
+}
+
+pub fn draw_manager_pane(s: ManagerState, mut v: ui.View<ManagerMsg>) {
+    let t = blaunch.ui_theme.tokens_for(s.theme_idx)
+
+    // Main content pane
+    v.col("mgr_main", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(20.0), gap: 14.0 }) { mut v =>
+        v.row("mm_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            let hdr_st = v.style(ui.Style { font: blaunch.ui_theme.font_title(), color: .Some(t.text) })
+            let hdr_lbl = if s.tab == 0u64 { "Custom Commands" } else if s.tab == 1u64 { "Snippets" } else { "Windows Apps" }
+            v.text("mm_title", hdr_lbl, hdr_st)
+            if s.tab != 2u64 && !s.editing {
+                v.row("mm_hdr_r", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    blaunch.ui_theme.keycap(mut v, "mm_new_k", "Ctrl+N", t)
+                    blaunch.ui_theme.primary_button(mut v, "mm_new", if s.tab == 1u64 { "New Snippet" } else { "New Command" }, t, ManagerMsg.NewItem)
+                }
+            }
+        }
+
+        if s.editing {
+            draw_editor(s, t, mut v)
+        } else {
+            let f_st = v.style(ui.Style {
+                bg: .Some(t.surface)
+                border: .Some(t.border)
+                border_w: 1.0
+                radius: 7.0
+                pad: ui.Insets.xy(10.0, 6.0)
+                font: blaunch.ui_theme.font_body()
+                color: .Some(t.text)
+            })
+            let filter_ph = if s.tab == 0u64 { "Filter commands..." } else if s.tab == 1u64 { "Filter snippets..." } else { "Filter Windows apps..." }
+            v.row("mm_filter_row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                v.field("mm_filter", filter_ph, s.filter, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: f_st }) { move val =>
+                    ManagerMsg.FilterChanged { q: val }
+                }
+                if s.confirm_delete_idx >= 0 {
+                    v.on_key(.Escape, ui.Mods {}, ManagerMsg.CancelDelete)
+                } else if !s.filter.is_empty() {
+                    v.on_key(.Escape, ui.Mods {}, ManagerMsg.ClearFilter)
+                }
+                if !s.filter.is_empty() {
+                    blaunch.ui_theme.subtle_button(mut v, "mm_clr", "Clear", t, ManagerMsg.ClearFilter)
+                }
+            }
+
+            let list_card_st = v.style(ui.Style {
+                bg: .Some(t.surface)
+                border: .Some(t.border)
+                border_w: 1.0
+                radius: 10.0
+                pad: ui.Insets.all(6.0)
+            })
+            v.scroll("mm_list", ui.Box { w: .Fill, h: .Fill, gap: 2.0, style: list_card_st }) { mut v =>
+                let shown: i32 = 0
+                if s.tab == 0u64 {
+                    let i = 0
+                    while i < s.commands.len().to_i32() {
+                        let e = s.commands[i.to_u64()]
+                        if ascii_contains_ci(e.name, s.filter) || ascii_contains_ci(e.value, s.filter) || ascii_contains_ci(e.args, s.filter) {
+                            shown = shown + 1
+                            let armed = s.confirm_delete_idx == i
+                            let rst = if armed {
+                                v.style(ui.Style {
+                                    bg: .Some(t.warn_soft)
+                                    border: .Some(t.warn.with_alpha(0.35))
+                                    border_w: 1.0
+                                    radius: 7.0
+                                    pad: ui.Insets.xy(10.0, 8.0)
+                                })
+                            } else {
+                                v.style(ui.Style { hover_bg: .Some(t.hover), radius: 7.0, pad: ui.Insets.xy(10.0, 8.0) })
+                            }
+                            v.row_ix(i.to_u64(), ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0, style: rst }) { mut v =>
+                                v.row("l", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                                    blaunch.ui_theme.icon_tile(mut v, "ic", ">", 1, false, 0u32, t)
+                                    v.col("tx", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                                        let ts = v.style(ui.Style { font: blaunch.ui_theme.font_row_title(), color: .Some(t.text) })
+                                        let ss = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_secondary) })
+                                        v.text("n", e.name, ts)
+                                        v.text("v", command_subtitle(e), ss)
+                                    }
+                                }
+                                v.row("r", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                                    if armed {
+                                        blaunch.ui_theme.danger_button(mut v, "cf", "Confirm", t, ManagerMsg.DeleteCommand { idx: i })
+                                        blaunch.ui_theme.subtle_button(mut v, "cx", "Cancel", t, ManagerMsg.CancelDelete)
+                                    } else {
+                                        blaunch.ui_theme.subtle_button(mut v, "cli", "CLI", t, ManagerMsg.CopyCliCommand { idx: i })
+                                        blaunch.ui_theme.subtle_button(mut v, "run", "Run", t, ManagerMsg.RunCommand { idx: i })
+                                        blaunch.ui_theme.subtle_button(mut v, "ed", "Edit", t, ManagerMsg.EditCommand { idx: i })
+                                        blaunch.ui_theme.warn_button(mut v, "dl", "Delete", t, ManagerMsg.AskDelete { idx: i })
+                                    }
+                                }
+                            }
+                        }
+                        i = i + 1
+                    }
+                } else if s.tab == 1u64 {
+                    let i = 0
+                    while i < s.snippets.len().to_i32() {
+                        let e = s.snippets[i.to_u64()]
+                        if ascii_contains_ci(e.name, s.filter) || ascii_contains_ci(e.value, s.filter) {
+                            shown = shown + 1
+                            let armed = s.confirm_delete_idx == i
+                            let rst = if armed {
+                                v.style(ui.Style {
+                                    bg: .Some(t.warn_soft)
+                                    border: .Some(t.warn.with_alpha(0.35))
+                                    border_w: 1.0
+                                    radius: 7.0
+                                    pad: ui.Insets.xy(10.0, 8.0)
+                                })
+                            } else {
+                                v.style(ui.Style { hover_bg: .Some(t.hover), radius: 7.0, pad: ui.Insets.xy(10.0, 8.0) })
+                            }
+                            v.row_ix(i.to_u64(), ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0, style: rst }) { mut v =>
+                                v.row("l", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                                    blaunch.ui_theme.icon_tile(mut v, "ic", ";", 2, false, 0u32, t)
+                                    v.col("tx", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                                        let ts = v.style(ui.Style { font: blaunch.ui_theme.font_row_title(), color: .Some(t.text) })
+                                        let ss = v.style(ui.Style { font: blaunch.ui_theme.font_mono_sm(), color: .Some(t.text_secondary) })
+                                        v.text("n", e.name, ts)
+                                        v.text("v", e.value, ss)
+                                    }
+                                }
+                                v.row("r", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                                    if armed {
+                                        blaunch.ui_theme.danger_button(mut v, "cf", "Confirm", t, ManagerMsg.DeleteSnippet { idx: i })
+                                        blaunch.ui_theme.subtle_button(mut v, "cx", "Cancel", t, ManagerMsg.CancelDelete)
+                                    } else {
+                                        blaunch.ui_theme.subtle_button(mut v, "cli", "CLI", t, ManagerMsg.CopyCliSnippet { idx: i })
+                                        blaunch.ui_theme.subtle_button(mut v, "ed", "Edit", t, ManagerMsg.EditSnippet { idx: i })
+                                        blaunch.ui_theme.warn_button(mut v, "dl", "Delete", t, ManagerMsg.AskDelete { idx: i })
+                                    }
+                                }
+                            }
+                        }
+                        i = i + 1
+                    }
+                } else {
+                    let i = 0
+                    while i < s.apps.len().to_i32() {
+                        let e = s.apps[i.to_u64()]
+                        if ascii_contains_ci(e.name, s.filter) {
+                            shown = shown + 1
+                            let rst = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 7.0, pad: ui.Insets.xy(10.0, 6.0) })
+                            v.row_ix(i.to_u64(), ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0, style: rst }) { mut v =>
+                                v.row("l", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                                    blaunch.ui_theme.app_icon_tile(mut v, "ic", e.icon_id, t)
+                                    let ts = v.style(ui.Style { font: blaunch.ui_theme.font_row_title(), color: .Some(t.text) })
+                                    v.text("n", e.name, ts)
+                                }
+                                blaunch.ui_theme.subtle_button(mut v, "open", "Launch", t, ManagerMsg.RunApp { idx: i })
+                            }
+                        }
+                        i = i + 1
+                    }
+                }
+                if shown == 0 {
+                    v.col("mm_empty", ui.Box { w: .Fill, h: .Fixed { pt: 140.0 }, align: .Center, justify: .Center, gap: 4.0 }) { mut v =>
+                        let et = v.style(ui.Style { font: blaunch.ui_theme.font_row_title(), color: .Some(t.text_secondary) })
+                        let es = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+                        let empty_title = if !s.filter.is_empty() {
+                            "No matching items"
+                        } else if s.tab == 2u64 {
+                            "No Windows apps found"
+                        } else {
+                            "No entries yet"
+                        }
+                        let empty_sub = if !s.filter.is_empty() {
+                            "Press Esc or Clear to show all entries."
+                        } else if s.tab == 2u64 {
+                            "Uninstallers, help files, and READMEs are filtered out automatically."
+                        } else {
+                            "Press Ctrl+N or click the button above to create your first entry."
+                        }
+                        v.text("et", empty_title, et)
+                        v.text("es", empty_sub, es)
+                    }
+                }
+            }
+        }
+
+        if !s.status.is_empty() {
+            let st_s = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+            v.text("mm_status", s.status, st_s)
+        }
+    }
+}
+
+pub fn draw_manager(s: ManagerState, mut v: ui.View<ManagerMsg>) {
+    let t = blaunch.ui_theme.tokens_for(s.theme_idx)
+    let root_st = v.style(ui.Style { bg: .Some(t.canvas), color: .Some(t.text) })
+    let side_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(14.0) })
+    let vdiv_st = v.style(ui.Style { bg: .Some(t.border_subtle) })
+
+    // Keyboard shortcuts (Windows maps Ctrl -> cmd)
+    if s.tab != 2u64 && !s.editing {
+        v.key(.Char { ch: 110u32 }, ui.Mods { cmd: true }, ManagerMsg.NewItem)
+    }
+    if s.editing {
+        v.key(.Escape, ui.Mods {}, ManagerMsg.CancelEditor)
+    } else if s.confirm_delete_idx >= 0 {
+        v.key(.Escape, ui.Mods {}, ManagerMsg.CancelDelete)
+    } else if !s.filter.is_empty() {
+        v.key(.Escape, ui.Mods {}, ManagerMsg.ClearFilter)
+    }
+
+    v.row("mgr_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        // Left navigation rail matching Settings
+        v.col("mgr_side", ui.Box { w: .Fixed { pt: 204.0 }, h: .Fill, justify: .SpaceBetween, style: side_st }) { mut v =>
+            v.col("ms_top", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+                v.col("ms_brand", ui.Box { gap: 2.0, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
+                    let bt = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+                    let bs = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
+                    v.text("mb_t", "Library", bt)
+                    v.text("mb_s", "Commands, snippets & apps", bs)
+                }
+                v.col("ms_nav", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    blaunch.ui_theme.nav_item(mut v, "n_cmd", "Commands (${s.commands.len()})", s.tab == 0u64, t, ManagerMsg.SetTab { tab: 0u64 })
+                    blaunch.ui_theme.nav_item(mut v, "n_snp", "Snippets (${s.snippets.len()})", s.tab == 1u64, t, ManagerMsg.SetTab { tab: 1u64 })
+                    blaunch.ui_theme.nav_item(mut v, "n_app", "Windows Apps (${s.apps.len()})", s.tab == 2u64, t, ManagerMsg.SetTab { tab: 2u64 })
+                }
+            }
+            v.col("ms_bot", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                blaunch.ui_theme.sidebar_button(mut v, "ms_sync", "Refresh Apps", t, ManagerMsg.RefreshApps)
+                let quiet_st = v.style(ui.Style {
+                    hover_bg: .Some(t.hover)
+                    pressed_bg: .Some(t.selected)
+                    radius: 6.0
+                    pad: ui.Insets.xy(11.0, 6.0)
+                    font: blaunch.ui_theme.font_sub()
+                    color: .Some(t.text_muted)
+                })
+                v.row("ms_cfg", ui.Box { w: .Fill, justify: .Center, style: quiet_st }) { mut v =>
+                    v.text("lbl", "Data Folder", quiet_st)
+                }
+                v.on_click(ManagerMsg.OpenConfigDir)
+            }
+        }
+        v.rect("mgr_vdiv", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: vdiv_st })
+
+        draw_manager_pane(s, mut v)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        let s = ManagerState.new()
+        s.commands.push(CatalogEntry { name: "GitHub", value: "https://github.com", args: "" })
+        s.commands.push(CatalogEntry { name: "Dotfiles", value: "C:\\dev\\dotfiles", args: "" })
+        s.snippets.push(CatalogEntry { name: ";thanks", value: "Thanks — sent on {date}!", args: "" })
+        s.apps.push(CatalogEntry { name: "Windows Terminal", value: "", args: "" })
+        s.apps.push(CatalogEntry { name: "Visual Studio Code", value: "", args: "" })
+        ui.app.run(
+            "BLaunch Library",
+            820.0,
+            520.0,
+            s,
+            draw_manager,
+            |mut st, move m, mut _c| { update_manager(mut st, move m) },
+        )
+    }
+}

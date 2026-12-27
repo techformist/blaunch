@@ -1,0 +1,32 @@
+namespace blaunch
+
+priv fn str_to_u16_vec_sio(s: str) -> Vec<u16> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u16> = []
+    for i in 0..b.len() { out.push(b[i].to_u16()) }
+    out
+}
+
+priv fn u16_buf_to_str_sio(buf: [u16], len: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = std.num.min(len.to_u64(), buf.len())
+    for i in 0..n { out.push_byte(buf[i].to_u8()) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "escape_tsv and unescape_tsv round-trip special chars and reject bad escapes" {
+    let esc: [u16; 128] = [0u16; 128]
+    let n = escape_tsv_c(str_to_u16_vec_sio("a\r\nb\tc\\d\re").view_of(), mut esc)
+    assert u16_buf_to_str_sio(esc, n) == "a\\nb\\tc\\\\d\\ne"
+
+    let dec: [u16; 128] = [0u16; 128]
+    assert unescape_tsv_c(esc[0..n.to_u64()], 0, 128, mut dec) == 1
+    assert u16_buf_to_str_sio(dec, 9u32) == "a\nb\tc\\d\ne"
+
+    // Bad escape & empty rejection
+    assert unescape_tsv_c(str_to_u16_vec_sio("a\\x").view_of(), 1, 64, mut dec) == 0
+    assert unescape_tsv_c(str_to_u16_vec_sio("a\\").view_of(), 1, 64, mut dec) == 0
+    assert unescape_tsv_c([], 0, 64, mut dec) == 0
+    assert unescape_tsv_c([], 1, 64, mut dec) == 1
+    assert unescape_tsv_c(str_to_u16_vec_sio("abcdef").view_of(), 0, 3, mut dec) == 0
+}

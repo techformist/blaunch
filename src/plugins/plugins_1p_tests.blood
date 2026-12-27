@@ -1,0 +1,63 @@
+namespace blaunch
+
+priv fn str_to_u16_vec_p1(s: str) -> Vec<u16> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u16> = []
+    for i in 0..b.len() { out.push(b[i].to_u16()) }
+    out
+}
+
+priv fn u16_buf_to_str_p1(buf: [u16], len: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = std.num.min(len.to_u64(), buf.len())
+    for i in 0..n { out.push_byte(buf[i].to_u8()) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "url_encode_utf8 encodes reserved chars and UTF-8 bytes" {
+    let buf: [u16; 128] = [0u16; 128]
+    let n1 = url_encode_utf8_c(str_to_u16_vec_p1("hello world&a=b").view_of(), mut buf)
+    assert u16_buf_to_str_p1(buf, n1) == "hello%20world%26a%3Db"
+
+    let n2 = url_encode_utf8_c(str_to_u16_vec_p1("safe-_.~123").view_of(), mut buf)
+    assert u16_buf_to_str_p1(buf, n2) == "safe-_.~123"
+
+    // UTF-8 'é' (U+00E9 -> %C3%A9)
+    let e_acute: [u16; 1] = [0x00E9u16]
+    let n3 = url_encode_utf8_c(e_acute, mut buf)
+    assert u16_buf_to_str_p1(buf, n3) == "%C3%A9"
+}
+
+test "format_calc_number trims trailing zeros and handles special values" {
+    assert format_calc_number_str(0.0) == "0"
+    assert format_calc_number_str(42.0) == "42"
+    assert format_calc_number_str(-7.5) == "-7.5"
+    assert format_calc_number_str(1.25) == "1.25"
+    assert format_calc_number_str(1.0 / 0.0) == "Cannot divide by zero"
+}
+
+test "format_preview and count_words handle whitespace cleanly" {
+    let buf: [u16; 64] = [0u16; 64]
+    let n = format_preview_c(str_to_u16_vec_p1("a\r\nb\tc").view_of(), mut buf)
+    assert u16_buf_to_str_p1(buf, n) == "a  b c"
+    assert count_words_c(str_to_u16_vec_p1("  one   two\tthree\nfour ").view_of()) == 4u32
+    assert count_words_c(str_to_u16_vec_p1("   ").view_of()) == 0u32
+}
+
+test "transform_text covers upper, lower, title, trim, urlencode, and count" {
+    let buf: [u16; 128] = [0u16; 128]
+    let nu = transform_text_c(str_to_u16_vec_p1("Hello World").view_of(), str_to_u16_vec_p1("upper").view_of(), mut buf)
+    assert u16_buf_to_str_p1(buf, nu) == "HELLO WORLD"
+
+    let nl = transform_text_c(str_to_u16_vec_p1("Hello World").view_of(), str_to_u16_vec_p1("lower").view_of(), mut buf)
+    assert u16_buf_to_str_p1(buf, nl) == "hello world"
+
+    let nt = transform_text_c(str_to_u16_vec_p1("hello_world foo-BAR").view_of(), str_to_u16_vec_p1("title").view_of(), mut buf)
+    assert u16_buf_to_str_p1(buf, nt) == "Hello_World Foo-Bar"
+
+    let nm = transform_text_c(str_to_u16_vec_p1("  hi  ").view_of(), str_to_u16_vec_p1("trim").view_of(), mut buf)
+    assert u16_buf_to_str_p1(buf, nm) == "hi"
+
+    let nc = transform_text_c(str_to_u16_vec_p1("one two").view_of(), str_to_u16_vec_p1("count").view_of(), mut buf)
+    assert u16_buf_to_str_p1(buf, nc) == "7 chars, 2 words"
+}

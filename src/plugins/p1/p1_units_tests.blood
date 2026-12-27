@@ -1,0 +1,170 @@
+namespace blaunch
+
+priv fn p1_units_assert_close(actual_s: str, expected: f64, eps: f64) {
+    let parsed = std.num.parse_f64(actual_s) catch {
+        std.Malformed { .. } => {
+            assert false
+            return
+        }
+    }
+    let diff = parsed - expected
+    let ad = if diff < 0.0 { -diff } else { diff }
+    assert ad <= eps
+}
+
+test "p1_units returns 5 clickable examples when empty and not global" {
+    let rows = p1_units_query("", false)
+    assert rows.len() == 5u64
+    assert rows[0].local_action == "change_query"
+    assert rows[0].local_arg == "conv 100 km to mi"
+    assert rows[1].local_arg == "conv 72 f to c"
+    assert rows[2].local_arg == "conv 255 to hex"
+    assert rows[3].local_arg == "conv 15% of 240"
+    assert rows[4].local_arg == "conv 2.5 gb to mib"
+    assert p1_units_query("", true).is_empty()
+}
+
+test "p1_units converts length units including compact form and 'in' separator" {
+    let rows = p1_units_query("100 km to mi", true)
+    assert !rows.is_empty()
+    assert rows[0].score == 58000
+    assert (rows[0].flags & P1_FLAG_CALC_HERO) != 0
+    assert rows[0].badge == "LENGTH"
+    p1_units_assert_close(rows[0].local_arg, 62.1371192237, 0.0001)
+
+    let in_rows = p1_units_query("100 km in mi", true)
+    assert !in_rows.is_empty()
+    p1_units_assert_close(in_rows[0].local_arg, 62.1371192237, 0.0001)
+
+    let inch_rows = p1_units_query("12 in to cm", true)
+    assert !inch_rows.is_empty()
+    assert inch_rows[0].local_arg == "30.48"
+
+    let to_inch = p1_units_query("30.48 cm in in", true)
+    assert !to_inch.is_empty()
+    p1_units_assert_close(to_inch[0].local_arg, 12.0, 0.0001)
+
+    let compact = p1_units_query("5ft to m", false)
+    assert !compact.is_empty()
+    p1_units_assert_close(compact[0].local_arg, 1.524, 0.0001)
+}
+
+test "p1_units converts temperature between C, F, and K" {
+    let f2c = p1_units_query("72 f to c", true)
+    assert !f2c.is_empty()
+    assert f2c[0].badge == "TEMP"
+    assert (f2c[0].flags & P1_FLAG_CALC_HERO) != 0
+    p1_units_assert_close(f2c[0].local_arg, 22.2222222222, 0.0001)
+
+    let c2f = p1_units_query("0 celsius to fahrenheit", false)
+    assert !c2f.is_empty()
+    assert c2f[0].local_arg == "32"
+
+    let c2k = p1_units_query("100 c to k", true)
+    assert !c2k.is_empty()
+    p1_units_assert_close(c2k[0].local_arg, 373.15, 0.0001)
+
+    let k2c = p1_units_query("273.15 k to c", false)
+    assert !k2c.is_empty()
+    p1_units_assert_close(k2c[0].local_arg, 0.0, 0.0001)
+}
+
+test "p1_units converts weight, data, time, speed, and volume" {
+    let wt = p1_units_query("10 kg to lbs", true)
+    assert !wt.is_empty()
+    assert wt[0].badge == "WEIGHT"
+    p1_units_assert_close(wt[0].local_arg, 22.0462262185, 0.0001)
+
+    let data = p1_units_query("2.5 gb to mib", true)
+    assert !data.is_empty()
+    assert data[0].badge == "DATA"
+    p1_units_assert_close(data[0].local_arg, 2384.185791, 0.001)
+
+    let time = p1_units_query("2 wk to hours", true)
+    assert !time.is_empty()
+    assert time[0].badge == "TIME"
+    assert time[0].local_arg == "336"
+
+    let spd = p1_units_query("100 kph to mph", true)
+    assert !spd.is_empty()
+    assert spd[0].badge == "SPEED"
+    p1_units_assert_close(spd[0].local_arg, 62.1371192237, 0.0001)
+
+    let vol = p1_units_query("1 gal to l", true)
+    assert !vol.is_empty()
+    assert vol[0].badge == "VOLUME"
+    p1_units_assert_close(vol[0].local_arg, 3.785411784, 0.0001)
+
+    let fl = p1_units_query("8 fl oz to cup", true)
+    assert !fl.is_empty()
+    p1_units_assert_close(fl[0].local_arg, 1.0, 0.0001)
+}
+
+test "p1_units omits target in explicit mode and returns top 3-4 units" {
+    let rows = p1_units_query("100 km", false)
+    assert rows.len() >= 3u64 && rows.len() <= 4u64
+    assert rows[0].score == 58000
+    assert (rows[0].flags & P1_FLAG_CALC_HERO) != 0
+
+    let temp_rows = p1_units_query("20 c", false)
+    assert temp_rows.len() == 2u64
+}
+
+test "p1_units handles percentage helpers" {
+    let of_rows = p1_units_query("15% of 240", true)
+    assert !of_rows.is_empty()
+    assert of_rows[0].score == 58000
+    assert (of_rows[0].flags & P1_FLAG_CALC_HERO) != 0
+    assert of_rows[0].local_arg == "36"
+
+    let add_rows = p1_units_query("100 + 18%", true)
+    assert !add_rows.is_empty()
+    assert add_rows[0].local_arg == "118"
+
+    let sub_rows = p1_units_query("200 - 25%", true)
+    assert !sub_rows.is_empty()
+    assert sub_rows[0].local_arg == "150"
+
+    let tight = p1_units_query("200-25%", false)
+    assert !tight.is_empty()
+    assert tight[0].local_arg == "150"
+}
+
+test "p1_units converts number bases and handles bare global hex/bin literals" {
+    let h = p1_units_query("255 to hex", true)
+    assert h.len() == 4u64
+    assert h[0].score == 58000
+    assert (h[0].flags & P1_FLAG_CALC_HERO) != 0
+    assert h[0].local_arg == "0xFF"
+
+    let b = p1_units_query("0xFF to bin", false)
+    assert b.len() == 4u64
+    assert b[0].local_arg == "0b11111111"
+
+    let o = p1_units_query("0o77 to dec", false)
+    assert o.len() == 4u64
+    assert o[0].local_arg == "63"
+
+    let bare_hex = p1_units_query("0xFF", true)
+    assert bare_hex.len() == 4u64
+    assert bare_hex[0].local_arg == "255"
+    assert bare_hex[0].badge == "DEC"
+
+    let bare_bin = p1_units_query("0b1010", true)
+    assert bare_bin.len() == 4u64
+    assert bare_bin[0].local_arg == "10"
+}
+
+test "p1_units strictly returns empty on global non-matches" {
+    assert p1_units_query("chrome", true).is_empty()
+    assert p1_units_query("notepad", true).is_empty()
+    assert p1_units_query("100 km", true).is_empty()
+    assert p1_units_query("0xF", true).is_empty()
+    assert p1_units_query("0b1", true).is_empty()
+    assert p1_units_query("0o77", true).is_empty()
+    assert p1_units_query("100 km to kg", true).is_empty()
+    assert p1_units_query("100 foo to bar", true).is_empty()
+    assert p1_units_query("100 in 200", true).is_empty()
+    assert p1_units_query("50%", true).is_empty()
+    assert p1_units_query("2024", true).is_empty()
+}

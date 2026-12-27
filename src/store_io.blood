@@ -1,0 +1,106 @@
+namespace blaunch
+
+// Blood std.sys.Fs atomic persistence and pure TSV/INI escaping & formatting.
+// Replaces write_utf8_file_atomic, unescape_text, and wbuf_append_escaped in native/store.c.
+
+@export("blaunch_write_file_atomic")
+pub fn write_file_atomic_c(path_u8: [u8], content_u8: [u8]) -> i32 {
+    let path = std.text.from_utf8_lossy(path_u8)
+    if path.is_empty() { return 0 }
+    let ok = provide { std.sys.SystemFs } {
+        std.sys.Fs.write_atomic(path, content_u8) catch {
+            std.sys.IoError { .. } => return 0
+        }
+        true
+    }
+    if ok { 1 } else { 0 }
+}
+
+@export("blaunch_ensure_dir")
+pub fn ensure_dir_c(path_u8: [u8]) -> i32 {
+    let path = std.text.from_utf8_lossy(path_u8)
+    if path.is_empty() { return 0 }
+    let ok = provide { std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all(path) catch {
+            std.sys.IoError { .. } => return 0
+        }
+        true
+    }
+    if ok { 1 } else { 0 }
+}
+
+// Escapes CR, LF, TAB, and backslash for single-line TSV storage.
+// Writes NUL-terminated UTF-16 into `out` and returns written length.
+@export("blaunch_escape_tsv")
+pub fn escape_tsv_c(src: [u16], mut out: [u16]) -> u32 {
+    if out.is_empty() { return 0u32 }
+    let max_w = out.len() - 1u64
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    while i < src.len() {
+        let c = src[i]
+        if c == 13u16 {
+            if i + 1u64 >= src.len() || src[i + 1u64] != 10u16 {
+                if w + 2u64 > max_w { break }
+                out[w] = 92u16
+                out[w + 1u64] = 110u16
+                w = w + 2u64
+            }
+        } else if c == 10u16 {
+            if w + 2u64 > max_w { break }
+            out[w] = 92u16
+            out[w + 1u64] = 110u16
+            w = w + 2u64
+        } else if c == 9u16 {
+            if w + 2u64 > max_w { break }
+            out[w] = 92u16
+            out[w + 1u64] = 116u16
+            w = w + 2u64
+        } else if c == 92u16 {
+            if w + 2u64 > max_w { break }
+            out[w] = 92u16
+            out[w + 1u64] = 92u16
+            w = w + 2u64
+        } else {
+            if w >= max_w { break }
+            out[w] = c
+            w = w + 1u64
+        }
+        i = i + 1u64
+    }
+    out[w] = 0u16
+    w.to_u32()
+}
+
+// Unescapes \\, \n, \t inside a UTF-16 TSV field.
+// Returns 1 on success (valid escape sequences and length bounds), 0 otherwise.
+@export("blaunch_unescape_tsv")
+pub fn unescape_tsv_c(src: [u16], allow_empty: i32, max_len: i32, mut out: [u16]) -> i32 {
+    if out.is_empty() { return 0 }
+    let max_w = std.num.min(out.len() - 1u64, std.num.max(max_len, 0).to_u64())
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    while i < src.len() {
+        let c = src[i]
+        if c == 92u16 {
+            if i + 1u64 >= src.len() { return 0 }
+            let nx = src[i + 1u64]
+            let decoded: u16 = if nx == 92u16 { 92u16 }
+                else if nx == 110u16 { 10u16 }
+                else if nx == 116u16 { 9u16 }
+                else { return 0 }
+            if w >= max_w { return 0 }
+            out[w] = decoded
+            w = w + 1u64
+            i = i + 2u64
+        } else {
+            if w >= max_w { return 0 }
+            out[w] = c
+            w = w + 1u64
+            i = i + 1u64
+        }
+    }
+    out[w] = 0u16
+    if allow_empty == 0 && w == 0u64 { return 0 }
+    1
+}

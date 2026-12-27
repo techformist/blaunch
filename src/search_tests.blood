@@ -1,0 +1,433 @@
+namespace blaunch
+
+test "exact, prefix, word, substring, then fuzzy matches" {
+    let query: [u16; 2] = [110, 111]
+    let exact = rank(query, [110, 111])
+    let prefix = rank(query, [110, 111, 116, 101])
+    let word = rank(query, [109, 121, 32, 110, 111, 116, 101])
+    let inside = rank(query, [111, 110, 110, 111])
+    let fuzzy = rank(query, [110, 46, 111, 116, 101])
+    assert exact > prefix
+    assert prefix > word
+    assert word > inside
+    assert inside > fuzzy
+    assert fuzzy > 0
+}
+
+test "empty query lists entries and mismatches are excluded" {
+    assert rank([], [110, 111]) > 0
+    assert rank([111, 110], [110, 111]) == 0
+    assert rank([110, 111], [110]) == 0
+    assert rank([233], [233, 110]) > 0
+}
+
+test "snippet triggers require a semicolon and a portable name" {
+    assert valid_trigger([59, 66, 114, 98, 45, 49, 95]) == 1
+    assert valid_trigger([59]) == 0
+    assert valid_trigger([66, 114, 98]) == 0
+    assert valid_trigger([59, 32, 98]) == 0
+    assert valid_trigger([59, 233]) == 0
+}
+
+test "command names reject empty, blank, and control characters" {
+    assert valid_command_name([77, 97, 105, 108]) == 1
+    assert valid_command_name([71, 105, 116, 32, 66, 97, 115, 104]) == 1
+    assert valid_command_name([]) == 0
+    assert valid_command_name([32, 32]) == 0
+    assert valid_command_name([65, 9, 66]) == 0
+    assert valid_command_name([65, 10, 66]) == 0
+}
+
+test "ad-hoc input detects commands, paths, and URIs but not plain searches" {
+    // ">cmd"
+    assert is_adhoc_input([62, 99, 109, 100]) == 1
+    assert is_adhoc_input([62, 32, 32]) == 0
+    // "C:\a"
+    assert is_adhoc_input([67, 58, 92, 97]) == 1
+    // "\\srv\s"
+    assert is_adhoc_input([92, 92, 115]) == 1
+    // "https://x"
+    assert is_adhoc_input([104, 116, 116, 112, 115, 58, 47, 47, 120]) == 1
+    // "mailto:a"
+    assert is_adhoc_input([109, 97, 105, 108, 116, 111, 58, 97]) == 1
+    // "ms-settings:x"
+    assert is_adhoc_input([109, 115, 45, 115, 58, 120]) == 1
+    // Plain searches must not be treated as ad-hoc commands
+    assert is_adhoc_input([]) == 0
+    assert is_adhoc_input([122, 122, 113, 120, 122, 113, 120]) == 0
+    assert is_adhoc_input([110, 111, 116, 101, 112, 97, 100]) == 0
+    assert is_adhoc_input([97, 58, 98]) == 0
+}
+
+priv fn approx_eq(a: f64, b: f64) -> bool {
+    let d = a - b
+    d > -0.0001 && d < 0.0001
+}
+
+test "eval_math evaluates arithmetic precedence, parens, unary, decimals, power, and modulo" {
+    let out: [f64; 1] = [0.0]
+
+    // "2+2" = 4
+    assert eval_math([50, 43, 50], mut out) == 1
+    assert approx_eq(out[0], 4.0)
+
+    // "2+3*4" = 14 (precedence)
+    assert eval_math([50, 43, 51, 42, 52], mut out) == 1
+    assert approx_eq(out[0], 14.0)
+
+    // "100*1.18" = 118
+    assert eval_math([49, 48, 48, 42, 49, 46, 49, 56], mut out) == 1
+    assert approx_eq(out[0], 118.0)
+
+    // "(15+25)/4" = 10
+    assert eval_math([40, 49, 53, 43, 50, 53, 41, 47, 52], mut out) == 1
+    assert approx_eq(out[0], 10.0)
+
+    // "2^10" = 1024
+    assert eval_math([50, 94, 49, 48], mut out) == 1
+    assert approx_eq(out[0], 1024.0)
+
+    // "2^3^2" = 512 (right-associative)
+    assert eval_math([50, 94, 51, 94, 50], mut out) == 1
+    assert approx_eq(out[0], 512.0)
+
+    // "9^0.5" = 3 (fractional exponent)
+    assert eval_math([57, 94, 48, 46, 53], mut out) == 1
+    assert approx_eq(out[0], 3.0)
+
+    // "2^-2" = 0.25 (negative exponent)
+    assert eval_math([50, 94, 45, 50], mut out) == 1
+    assert approx_eq(out[0], 0.25)
+
+    // "-2^2" = -4 (unary after power)
+    assert eval_math([45, 50, 94, 50], mut out) == 1
+    assert approx_eq(out[0], -4.0)
+
+    // "(-2)^2" = 4
+    assert eval_math([40, 45, 50, 41, 94, 50], mut out) == 1
+    assert approx_eq(out[0], 4.0)
+
+    // "10%3" = 1
+    assert eval_math([49, 48, 37, 51], mut out) == 1
+    assert approx_eq(out[0], 1.0)
+
+    // "-5+3.5" = -1.5
+    assert eval_math([45, 53, 43, 51, 46, 53], mut out) == 1
+    assert approx_eq(out[0], -1.5)
+
+    // " 10 - 3 - 2 " = 5 (left-associative with spaces)
+    assert eval_math([32, 49, 48, 32, 45, 32, 51, 32, 45, 32, 50, 32], mut out) == 1
+    assert approx_eq(out[0], 5.0)
+}
+
+test "eval_math reports math errors and rejects non-math inputs" {
+    let out: [f64; 1] = [0.0]
+
+    // Division and modulo by zero -> -1
+    assert eval_math([49, 47, 48], mut out) == -1
+    assert eval_math([49, 48, 37, 48], mut out) == -1
+    // Overflow & invalid negative fractional power -> -1
+    assert eval_math([50, 94, 49, 48, 48, 48, 48], mut out) == -1
+    assert eval_math([40, 45, 52, 41, 94, 48, 46, 53], mut out) == -1
+    // 0^-1 -> -1
+    assert eval_math([48, 94, 45, 49], mut out) == -1
+
+    // Empty, whitespace, bare numbers, parens-only, invalid syntax -> 0
+    assert eval_math([], mut out) == 0
+    assert eval_math([32, 32], mut out) == 0
+    assert eval_math([49, 50, 51], mut out) == 0
+    assert eval_math([50, 48, 50, 54], mut out) == 0
+    assert eval_math([51, 46, 49, 52], mut out) == 0
+    assert eval_math([40, 53, 41], mut out) == 0
+    // Unmatched parens & trailing garbage
+    assert eval_math([40, 49, 43, 50], mut out) == 0
+    assert eval_math([49, 43, 50, 41], mut out) == 0
+    assert eval_math([50, 43, 50, 97], mut out) == 0
+    assert eval_math([102, 111, 111], mut out) == 0
+}
+
+test "match_keyword handles global, exact, spaced, case-insensitive, and punctuation prefixes" {
+    // Empty keyword -> -1
+    assert match_keyword([103, 32, 104, 105], []) == -1
+    // Global "*" -> 0
+    assert match_keyword([104, 101, 108, 108, 111], [42]) == 0
+    assert match_keyword([], [42]) == 0
+    // Exact match (case-insensitive): "GH" vs "gh" -> 2
+    assert match_keyword([71, 72], [103, 104]) == 2
+    // Spaced match skipping multiple spaces: "GH   foo" vs "gh" -> 5
+    assert match_keyword([71, 72, 32, 32, 32, 102, 111, 111], [103, 104]) == 5
+    // Only spaces after keyword: "gh  " vs "gh" -> 4
+    assert match_keyword([103, 104, 32, 32], [103, 104]) == 4
+    // Word keyword without space must not match: "github" vs "gh" -> -1, "goo" vs "g" -> -1
+    assert match_keyword([103, 105, 116, 104, 117, 98], [103, 104]) == -1
+    assert match_keyword([103, 111, 111], [103]) == -1
+    // Punctuation "=" and "?" match immediately and skip spaces
+    assert match_keyword([61, 50, 43, 50], [61]) == 1
+    assert match_keyword([61, 32, 32, 50, 43, 50], [61]) == 3
+    assert match_keyword([63, 104, 105], [63]) == 1
+    assert match_keyword([63, 32, 104, 105], [63]) == 2
+}
+
+test "valid_plugin_id enforces safe length and character set" {
+    // "my.plugin_1-a"
+    assert valid_plugin_id([109, 121, 46, 112, 108, 117, 103, 105, 110, 95, 49, 45, 97]) == 1
+    // Empty, leading dot, double dot, slash, space
+    assert valid_plugin_id([]) == 0
+    assert valid_plugin_id([46, 97]) == 0
+    assert valid_plugin_id([97, 46, 46, 98]) == 0
+    assert valid_plugin_id([97, 47, 98]) == 0
+    assert valid_plugin_id([97, 92, 98]) == 0
+    assert valid_plugin_id([97, 32, 98]) == 0
+}
+
+test "valid_github_url accepts owner/repo and https github URLs and rejects unsafe strings" {
+    // "owner/repo"
+    assert valid_github_url([111, 119, 110, 101, 114, 47, 114, 101, 112, 111]) == 1
+    // "https://github.com/owner/repo"
+    assert valid_github_url([
+        104, 116, 116, 112, 115, 58, 47, 47,
+        103, 105, 116, 104, 117, 98, 46, 99, 111, 109, 47,
+        111, 119, 110, 101, 114, 47, 114, 101, 112, 111
+    ]) == 1
+    // "HTTPS://GitHub.com/owner/repo/" (case-insensitive + trailing slash)
+    assert valid_github_url([
+        72, 84, 84, 80, 83, 58, 47, 47,
+        71, 105, 116, 72, 117, 98, 46, 99, 111, 109, 47,
+        111, 119, 110, 101, 114, 47, 114, 101, 112, 111, 47
+    ]) == 1
+    // "https://github.com/owner/repo.git"
+    assert valid_github_url([
+        104, 116, 116, 112, 115, 58, 47, 47,
+        103, 105, 116, 104, 117, 98, 46, 99, 111, 109, 47,
+        111, 119, 110, 101, 114, 47, 114, 101, 112, 111, 46, 103, 105, 116
+    ]) == 1
+    // "https://github.com/owner/repo/releases/a.zip"
+    assert valid_github_url([
+        104, 116, 116, 112, 115, 58, 47, 47,
+        103, 105, 116, 104, 117, 98, 46, 99, 111, 109, 47,
+        111, 119, 110, 101, 114, 47, 114, 101, 112, 111, 47,
+        114, 101, 108, 101, 97, 115, 101, 115, 47, 97, 46, 122, 105, 112
+    ]) == 1
+
+    // Rejected: empty, non-github host, http, extra segment, traversal, injection chars
+    assert valid_github_url([]) == 0
+    assert valid_github_url([104, 116, 116, 112, 58, 47, 47, 103, 105, 116, 104, 117, 98, 46, 99, 111, 109, 47, 97, 47, 98]) == 0
+    assert valid_github_url([104, 116, 116, 112, 115, 58, 47, 47, 101, 118, 105, 108, 46, 99, 111, 109, 47, 97, 47, 98]) == 0
+    assert valid_github_url([97, 47, 98, 47, 99]) == 0
+    assert valid_github_url([97, 47, 46, 46]) == 0
+    assert valid_github_url([97, 47, 98, 59, 120]) == 0
+    assert valid_github_url([97, 47, 98, 124, 120]) == 0
+    assert valid_github_url([97, 47, 98, 36, 120]) == 0
+    assert valid_github_url([97, 47, 98, 32, 120]) == 0
+    assert valid_github_url([97, 47, 98, 96, 120]) == 0
+    assert valid_github_url([
+        104, 116, 116, 112, 115, 58, 47, 47,
+        103, 105, 116, 104, 117, 98, 46, 99, 111, 109, 47,
+        97, 47, 98, 47, 46, 46, 47, 99
+    ]) == 0
+}
+
+test "valid_action_keyword enforces printable non-whitespace ASCII up to 16 chars" {
+    assert valid_action_keyword([42]) == 1
+    assert valid_action_keyword([61]) == 1
+    assert valid_action_keyword([103, 104]) == 1
+    assert valid_action_keyword([]) == 0
+    assert valid_action_keyword([103, 32, 104]) == 0
+    assert valid_action_keyword([103, 9, 104]) == 0
+    // 17 chars -> 0
+    assert valid_action_keyword([97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97]) == 0
+}
+
+test "calc_usage_boost applies frequency, recency tiers, and cap" {
+    assert calc_usage_boost(0, 0) == 0
+    assert calc_usage_boost(-3, 1) == 0
+    assert calc_usage_boost(1, 1) == 1620
+    assert calc_usage_boost(1, 24) == 1120
+    assert calc_usage_boost(1, 168) == 620
+    assert calc_usage_boost(1, 720) == 320
+    assert calc_usage_boost(1, 721) == 120
+    assert calc_usage_boost(100, 0) == 7500
+    assert calc_usage_boost(50, 1000) == 6000
+}
+
+test "fuzzy_match_mask marks exact, prefix, best word-break, and subsequence matches" {
+    let query: [u16; 2] = [110, 111] // "no"
+
+    // Exact match: "no" vs "no"
+    let m2: [u8; 2] = [9, 9]
+    assert fuzzy_match_mask(query, [110, 111], mut m2) == 2
+    assert m2[0] == 1 && m2[1] == 1
+
+    // Prefix match: "no" vs "note"
+    let m4: [u8; 4] = [9, 9, 9, 9]
+    assert fuzzy_match_mask(query, [110, 111, 116, 101], mut m4) == 2
+    assert m4[0] == 1 && m4[1] == 1 && m4[2] == 0 && m4[3] == 0
+
+    // Word-break beats mid-word: "no" vs "anote note"
+    let m10: [u8; 10] = [9, 9, 9, 9, 9, 9, 9, 9, 9, 9]
+    assert fuzzy_match_mask(query, [97, 110, 111, 116, 101, 32, 110, 111, 116, 101], mut m10) == 2
+    assert m10[0] == 0 && m10[1] == 0 && m10[2] == 0 && m10[5] == 0
+    assert m10[6] == 1 && m10[7] == 1 && m10[8] == 0 && m10[9] == 0
+
+    // Earlier word-break tie: "no" vs "a no b no"
+    let m9: [u8; 9] = [9, 9, 9, 9, 9, 9, 9, 9, 9]
+    assert fuzzy_match_mask(query, [97, 32, 110, 111, 32, 98, 32, 110, 111], mut m9) == 2
+    assert m9[2] == 1 && m9[3] == 1 && m9[7] == 0 && m9[8] == 0
+
+    // Mid-word substring when no word-break exists: "no" vs "anote"
+    let m5: [u8; 5] = [9, 9, 9, 9, 9]
+    assert fuzzy_match_mask(query, [97, 110, 111, 116, 101], mut m5) == 2
+    assert m5[0] == 0 && m5[1] == 1 && m5[2] == 1 && m5[3] == 0 && m5[4] == 0
+
+    // Subsequence match: "no" vs "n.ote"
+    let ms: [u8; 5] = [9, 9, 9, 9, 9]
+    assert fuzzy_match_mask(query, [110, 46, 111, 116, 101], mut ms) == 2
+    assert ms[0] == 1 && ms[1] == 0 && ms[2] == 1 && ms[3] == 0 && ms[4] == 0
+}
+
+test "fuzzy_match_mask zeroes mismatches, rejects empty or long queries, and guards short buffers" {
+    let m3: [u8; 3] = [9, 9, 9]
+    // Non-match: "no" vs "n.x" (partial first char must NOT stay marked)
+    assert fuzzy_match_mask([110, 111], [110, 46, 120], mut m3) == 0
+    assert m3[0] == 0 && m3[1] == 0 && m3[2] == 0
+
+    // Empty query
+    let me: [u8; 2] = [7, 7]
+    assert fuzzy_match_mask([], [110, 111], mut me) == 0
+    assert me[0] == 0 && me[1] == 0
+
+    // Query longer than name
+    let ml: [u8; 2] = [5, 5]
+    assert fuzzy_match_mask([110, 111, 116, 101], [110, 111], mut ml) == 0
+    assert ml[0] == 0 && ml[1] == 0
+
+    // Short mask buffer on substring match: "no" vs "note"
+    let short1: [u8; 1] = [0]
+    assert fuzzy_match_mask([110, 111], [110, 111, 116, 101], mut short1) == 1
+    assert short1[0] == 1
+
+    // Short mask buffer on subsequence match: "nt" vs "n.ote" (only index 0 fits in len 2)
+    let short2: [u8; 2] = [9, 9]
+    assert fuzzy_match_mask([110, 116], [110, 46, 111, 116, 101], mut short2) == 1
+    assert short2[0] == 1 && short2[1] == 0
+}
+
+test "expand_template expands tokens case-insensitively, tracks cursor, and guards bounds" {
+    let date_s: [u16; 4] = [50, 48, 50, 54] // "2026"
+    let time_s: [u16; 5] = [48, 57, 58, 51, 48] // "09:30"
+    let clip_s: [u16; 2] = [111, 107] // "ok"
+    let out: [u16; 64] = [0; 64]
+    let cur: [i32; 1] = [99]
+
+    // Plain text -> no cursor (-1)
+    let n0 = expand_template([104, 105], date_s, time_s, clip_s, mut out, mut cur)
+    assert n0 == 2
+    assert out[0] == 104 && out[1] == 105
+    assert cur[0] == -1
+
+    // "{date} {time} {clipboard}" -> "2026 09:30 ok"
+    let tmpl_all: [u16; 25] = [
+        123, 100, 97, 116, 101, 125, 32,
+        123, 116, 105, 109, 101, 125, 32,
+        123, 99, 108, 105, 112, 98, 111, 97, 114, 100, 125
+    ]
+    let n1 = expand_template(tmpl_all, date_s, time_s, clip_s, mut out, mut cur)
+    assert n1 == 13
+    assert out[0] == 50 && out[3] == 54 && out[4] == 32
+    assert out[5] == 48 && out[9] == 48 && out[10] == 32
+    assert out[11] == 111 && out[12] == 107
+    assert cur[0] == -1
+
+    // "a{cursor}bc" -> "abc", cursor_from_end == 2
+    let tmpl_cur: [u16; 11] = [97, 123, 99, 117, 114, 115, 111, 114, 125, 98, 99]
+    let n2 = expand_template(tmpl_cur, date_s, time_s, clip_s, mut out, mut cur)
+    assert n2 == 3
+    assert out[0] == 97 && out[1] == 98 && out[2] == 99
+    assert cur[0] == 2
+
+    // Second {cursor} is consumed without overwriting the first offset
+    let tmpl_cur2: [u16; 19] = [
+        97, 123, 99, 117, 114, 115, 111, 114, 125,
+        98, 123, 67, 85, 82, 83, 79, 82, 125, 99
+    ]
+    let n3 = expand_template(tmpl_cur2, date_s, time_s, clip_s, mut out, mut cur)
+    assert n3 == 3
+    assert out[0] == 97 && out[1] == 98 && out[2] == 99
+    assert cur[0] == 2
+
+    // Case-insensitive: "{DATE}/{Time}:{CLIPBOARD}{CURSOR}!" -> "2026/09:30:ok!" (14 chars, cur=1)
+    let tmpl_ci: [u16; 34] = [
+        123, 68, 65, 84, 69, 125, 47,
+        123, 84, 105, 109, 101, 125, 58,
+        123, 67, 76, 73, 80, 66, 79, 65, 82, 68, 125,
+        123, 67, 85, 82, 83, 79, 82, 125, 33
+    ]
+    let n4 = expand_template(tmpl_ci, date_s, time_s, clip_s, mut out, mut cur)
+    assert n4 == 14
+    assert out[0] == 50 && out[4] == 47 && out[5] == 48 && out[10] == 58
+    assert out[11] == 111 && out[12] == 107 && out[13] == 33
+    assert cur[0] == 1
+
+    // Unknown token "{foo}" left literal
+    let tmpl_unk: [u16; 5] = [123, 102, 111, 111, 125]
+    let n5 = expand_template(tmpl_unk, date_s, time_s, clip_s, mut out, mut cur)
+    assert n5 == 5
+    assert out[0] == 123 && out[1] == 102 && out[2] == 111 && out[3] == 111 && out[4] == 125
+    assert cur[0] == -1
+
+    // Output truncation safety: "x{date}" into 4-code-unit buffer -> "x202"
+    let tiny: [u16; 4] = [0; 4]
+    let tmpl_trunc: [u16; 7] = [120, 123, 100, 97, 116, 101, 125]
+    let n6 = expand_template(tmpl_trunc, date_s, time_s, clip_s, mut tiny, mut cur)
+    assert n6 == 4
+    assert tiny[0] == 120 && tiny[1] == 50 && tiny[2] == 48 && tiny[3] == 50
+    assert cur[0] == -1
+}
+
+test "should_index_app filters uninstallers, docs, and utility noise while keeping real apps" {
+    // Rejected junk entries
+    assert should_index_app([]) == 0
+    assert should_index_app([32, 32, 9]) == 0
+    // "Uninstall Git"
+    assert should_index_app([85, 110, 105, 110, 115, 116, 97, 108, 108, 32, 71, 105, 116]) == 0
+    // "Python Uninstaller"
+    assert should_index_app([80, 121, 116, 104, 111, 110, 32, 85, 110, 105, 110, 115, 116, 97, 108, 108, 101, 114]) == 0
+    // "Remove Foo"
+    assert should_index_app([82, 101, 109, 111, 118, 101, 32, 70, 111, 111]) == 0
+    // "7-Zip Help"
+    assert should_index_app([55, 45, 90, 105, 112, 32, 72, 101, 108, 112]) == 0
+    // "Python 3.12 Manuals"
+    assert should_index_app([80, 121, 116, 104, 111, 110, 32, 51, 46, 49, 50, 32, 77, 97, 110, 117, 97, 108, 115]) == 0
+    // "Node.js documentation"
+    assert should_index_app([78, 111, 100, 101, 46, 106, 115, 32, 100, 111, 99, 117, 109, 101, 110, 116, 97, 116, 105, 111, 110]) == 0
+    // "Visit Website"
+    assert should_index_app([86, 105, 115, 105, 116, 32, 87, 101, 98, 115, 105, 116, 101]) == 0
+    // "README"
+    assert should_index_app([82, 69, 65, 68, 77, 69]) == 0
+    // "Release Notes"
+    assert should_index_app([82, 101, 108, 101, 97, 115, 101, 32, 78, 111, 116, 101, 115]) == 0
+    // "License"
+    assert should_index_app([76, 105, 99, 101, 110, 115, 101]) == 0
+    // "Check for Updates"
+    assert should_index_app([67, 104, 101, 99, 107, 32, 102, 111, 114, 32, 85, 112, 100, 97, 116, 101, 115]) == 0
+    // "Report a Bug"
+    assert should_index_app([82, 101, 112, 111, 114, 116, 32, 97, 32, 66, 117, 103]) == 0
+    // "FAQ"
+    assert should_index_app([70, 65, 81]) == 0
+
+    // Kept real apps
+    // "Visual Studio Code"
+    assert should_index_app([86, 105, 115, 117, 97, 108, 32, 83, 116, 117, 100, 105, 111, 32, 67, 111, 100, 101]) == 1
+    // "Remote Desktop Connection" (must not match "remove ")
+    assert should_index_app([82, 101, 109, 111, 116, 101, 32, 68, 101, 115, 107, 116, 111, 112, 32, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110]) == 1
+    // "Registry Editor"
+    assert should_index_app([82, 101, 103, 105, 115, 116, 114, 121, 32, 69, 100, 105, 116, 111, 114]) == 1
+    // "Git Bash"
+    assert should_index_app([71, 105, 116, 32, 66, 97, 115, 104]) == 1
+    // "Windows Terminal"
+    assert should_index_app([87, 105, 110, 100, 111, 119, 115, 32, 84, 101, 114, 109, 105, 110, 97, 108]) == 1
+    // "Calculator"
+    assert should_index_app([67, 97, 108, 99, 117, 108, 97, 116, 111, 114]) == 1
+    // "Feedback Hub"
+    assert should_index_app([70, 101, 101, 100, 98, 97, 99, 107, 32, 72, 117, 98]) == 1
+}

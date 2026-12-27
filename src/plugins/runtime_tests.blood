@@ -1,0 +1,51 @@
+namespace blaunch
+
+priv fn str_to_u16_vec_rt(s: str) -> Vec<u16> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u16> = []
+    for i in 0..b.len() { out.push(b[i].to_u16()) }
+    out
+}
+
+priv fn u16_buf_to_str_rt(buf: [u16], len: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = std.num.min(len.to_u64(), buf.len())
+    for i in 0..n { out.push_byte(buf[i].to_u8()) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "format_uuid_v4_from_bytes sets RFC 4122 version 4 and variant bits" {
+    let seed: [u8; 16] = [0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8, 0xFFu8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8]
+    let u = format_uuid_v4_from_bytes(seed)
+    assert u.len() == 36u64
+    assert u == "01234567-89ab-4def-bf11-223344556677"
+}
+
+test "web_engines and resolve_web_engine match aliases and fall back to default" {
+    let list = web_engines()
+    assert list.len() == 6u64
+
+    let term_start: [i32; 1] = [0]
+    let idx1 = resolve_web_engine_c(str_to_u16_vec_rt("gh blood lang").view_of(), 0, mut term_start)
+    assert idx1 == 3
+    assert term_start[0] == 3
+
+    let idx2 = resolve_web_engine_c(str_to_u16_vec_rt("rust tutorial").view_of(), 2, mut term_start)
+    assert idx2 == 2
+    assert term_start[0] == 0
+}
+
+test "extract_initial, first_line_preview, and format_clock_hm handle edge cases" {
+    let buf: [u16; 64] = [0u16; 64]
+    let ni = extract_initial_c(str_to_u16_vec_rt(";>hello").view_of(), mut buf)
+    assert u16_buf_to_str_rt(buf, ni) == "H"
+
+    let np = first_line_preview_c(str_to_u16_vec_rt("  foo\r\n\t  bar   ").view_of(), mut buf)
+    assert u16_buf_to_str_rt(buf, np) == "foo bar"
+
+    let cb: [u8; 8] = [0u8; 8]
+    assert format_clock_hm_c(9, 5, mut cb) == 5
+    assert std.text.from_utf8_lossy(cb[0..5]) == "09:05"
+    assert format_clock_hm_c(29, -3, mut cb) == 5
+    assert std.text.from_utf8_lossy(cb[0..5]) == "23:00"
+}

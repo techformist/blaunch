@@ -1,0 +1,59 @@
+namespace blaunch
+
+test "validate_zip_entry_path blocks zip-slip, rooted, drive, and control paths" {
+    assert validate_zip_entry_path("plugin.json") == .Some("plugin.json")
+    assert validate_zip_entry_path("sub\\nested\\main.py") == .Some("sub/nested/main.py")
+    assert validate_zip_entry_path("top/dir/") == .Some("")
+    assert validate_zip_entry_path("./a/b.txt") == .Some("a/b.txt")
+
+    assert validate_zip_entry_path("").is_none()
+    assert validate_zip_entry_path("../evil.txt").is_none()
+    assert validate_zip_entry_path("sub/../../evil.txt").is_none()
+    assert validate_zip_entry_path("..\\evil.txt").is_none()
+    assert validate_zip_entry_path("/etc/passwd").is_none()
+    assert validate_zip_entry_path("\\Windows\\System32\\x.dll").is_none()
+    assert validate_zip_entry_path("C:\\evil.exe").is_none()
+    assert validate_zip_entry_path("c:relative.txt").is_none()
+    assert validate_zip_entry_path("dir/file\nname.txt").is_none()
+    assert validate_zip_entry_path("dir/a:b.txt").is_none()
+}
+
+test "extract_zip_bytes_safe extracts valid archive and blocks zip-slip" {
+    let arch = zip.Archive.new()
+    let json_bytes = std.bytes.of_str("{\"ID\":\"test.plug\"}")
+    let py_bytes = std.bytes.of_str("print('ok')")
+    try {
+        zip.Archive.put(mut arch, "myplug/plugin.json", json_bytes.view_of(), zip.Method.Deflated)?
+        zip.Archive.put(mut arch, "myplug/main.py", py_bytes.view_of(), zip.Method.Stored)?
+    } catch {
+        e => assert false
+    }
+    let raw = zip.Archive.to_bytes(arch)
+
+    provide { std.sys.MemFs } {
+        let ok_res = extract_zip_bytes_safe(raw.view_of(), "stage")
+        assert ok_res.is_ok()
+        let got_json = std.sys.Fs.read_text("stage/myplug/plugin.json") catch {
+            std.sys.IoError { .. } => { assert false; "" }
+            std.Malformed { .. } => { assert false; "" }
+        }
+        assert got_json == "{\"ID\":\"test.plug\"}"
+        let got_py = std.sys.Fs.read_text("stage/myplug/main.py") catch {
+            std.sys.IoError { .. } => { assert false; "" }
+            std.Malformed { .. } => { assert false; "" }
+        }
+        assert got_py == "print('ok')"
+    }
+
+    let evil = zip.Archive.new()
+    try {
+        zip.Archive.put(mut evil, "../escape.txt", py_bytes.view_of(), zip.Method.Stored)?
+    } catch {
+        e => assert false
+    }
+    let evil_raw = zip.Archive.to_bytes(evil)
+    provide { std.sys.MemFs } {
+        let bad_res = extract_zip_bytes_safe(evil_raw.view_of(), "stage2")
+        assert bad_res.is_err()
+    }
+}

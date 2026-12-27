@@ -1,0 +1,31 @@
+namespace blaunch
+
+test "run_plugin_stdio spawns child, sends stdin, captures stdout, and honors bounds" {
+    let req = std.bytes.of_str("hello-blood-stdio")
+    let out = provide { std.sys.SystemProcess } {
+        if std.os.target() is .Windows {
+            let args: Vec<str> = ["hello-blood-stdio"]
+            run_plugin_stdio("findstr.exe", move args, "", req.view_of(), 3000u64, 4096u64, || { false })
+        } else {
+            let args: Vec<str> = []
+            run_plugin_stdio("cat", move args, "", req.view_of(), 3000u64, 4096u64, || { false })
+        }
+    }
+    let .Some(bytes) = out else { assert false; return }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    assert text.contains("hello-blood-stdio")
+}
+
+test "run_plugin_stdio aborts when cancel predicate fires" {
+    let req = std.bytes.of_str("{}")
+    let out = provide { std.sys.SystemProcess } {
+        if std.os.target() is .Windows {
+            let args: Vec<str> = ["/d", "/c", "ping", "-n", "5", "127.0.0.1"]
+            run_plugin_stdio("cmd.exe", move args, "", req.view_of(), 5000u64, 4096u64, || { true })
+        } else {
+            let args: Vec<str> = ["5"]
+            run_plugin_stdio("sleep", move args, "", req.view_of(), 5000u64, 4096u64, || { true })
+        }
+    }
+    assert out.is_none()
+}

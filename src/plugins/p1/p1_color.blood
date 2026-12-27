@@ -1,0 +1,637 @@
+namespace blaunch
+
+// First-party Color Converter & Swatch plugin (blaunch.color).
+
+@derive(Copy)
+priv struct P1ColorParsed {
+    r: i32,
+    g: i32,
+    b: i32,
+    a: i32,
+    has_alpha: bool,
+}
+
+@derive(Copy)
+priv struct P1ColorNum {
+    val: f64,
+    next: u64,
+    is_int: bool,
+}
+
+priv struct P1ColorNamed {
+    name: str
+    r: i32
+    g: i32
+    b: i32
+}
+
+priv fn p1_color_abs(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn p1_color_round_i64(x: f64) -> i64 {
+    let t = x.to_i64()
+    let tf = t.to_f64()
+    if x >= 0.0 && (x - tf) >= 0.5 {
+        t + 1
+    } else if x < 0.0 && (tf - x) >= 0.5 {
+        t - 1
+    } else {
+        t
+    }
+}
+
+priv fn p1_color_round_i32(x: f64) -> i32 {
+    p1_color_round_i64(x).to_i32()
+}
+
+priv fn p1_color_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn p1_color_ln(x: f64) -> f64 {
+    // Caller guarantees x > 0.0 and finite.
+    if x == 1.0 { return 0.0 }
+    let v = x
+    let k: i64 = 0
+    let steps: i32 = 0
+    while v > 1.4142135623730951 && steps < 1200 {
+        v = v * 0.5
+        k = k + 1
+        steps = steps + 1
+    }
+    while v < 0.7071067811865475 && steps < 1200 {
+        v = v * 2.0
+        k = k - 1
+        steps = steps + 1
+    }
+    let t = (v - 1.0) / (v + 1.0)
+    let t2 = t * t
+    let term = t
+    let sum = t
+    for i in 1..20 {
+        term = term * t2
+        let denom: u64 = 2 * i + 1
+        sum = sum + term / denom.to_f64()
+    }
+    2.0 * sum + k.to_f64() * 0.6931471805599453
+}
+
+priv fn p1_color_exp(y: f64) -> f64 {
+    if y > 709.0 { return 1.0e308 }
+    if y < -745.0 { return 0.0 }
+    let ln2 = 0.6931471805599453
+    let k = p1_color_round_i64(y / ln2)
+    let r = y - k.to_f64() * ln2
+    let term = 1.0
+    let sum = 1.0
+    for i in 1..24 {
+        term = term * r / i.to_f64()
+        sum = sum + term
+    }
+    if k > 0 {
+        let rem = k
+        while rem > 0 {
+            sum = sum * 2.0
+            rem = rem - 1
+        }
+    } else if k < 0 {
+        let rem = -k
+        while rem > 0 {
+            sum = sum * 0.5
+            rem = rem - 1
+        }
+    }
+    sum
+}
+
+priv fn p1_color_pow24(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    p1_color_exp(2.4 * p1_color_ln(x))
+}
+
+priv fn p1_color_srgb_linear(c8: i32) -> f64 {
+    let c = c8.to_f64() / 255.0
+    if c <= 0.03928 {
+        c / 12.92
+    } else {
+        p1_color_pow24((c + 0.055) / 1.055)
+    }
+}
+
+priv fn p1_color_luminance(r: i32, g: i32, b: i32) -> f64 {
+    0.2126 * p1_color_srgb_linear(r) + 0.7152 * p1_color_srgb_linear(g) + 0.0722 * p1_color_srgb_linear(b)
+}
+
+priv fn p1_color_contrast(l1: f64, l2: f64) -> f64 {
+    let hi = if l1 > l2 { l1 } else { l2 }
+    let lo = if l1 > l2 { l2 } else { l1 }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+priv fn p1_color_wcag_label(ratio: f64) -> str {
+    if ratio >= 7.0 {
+        "AAA"
+    } else if ratio >= 4.5 {
+        "AA"
+    } else if ratio >= 3.0 {
+        "AA Large"
+    } else {
+        "Fail"
+    }
+}
+
+priv fn p1_color_fmt_f2(x: f64) -> str {
+    let v = if x < 0.0 { 0.0 } else { x }
+    let scaled = p1_color_round_i64(v * 100.0)
+    let whole = scaled / 100
+    let frac = scaled % 100
+    let d1 = frac / 10
+    let d2 = frac % 10
+    "$whole.$d1$d2"
+}
+
+priv fn p1_color_hex_digit_upper(n: i32) -> u8 {
+    let v = n & 15
+    if v < 10 { (48 + v).to_u8() } else { (55 + v).to_u8() }
+}
+
+priv fn p1_color_hex_digit_lower(n: i32) -> u8 {
+    let v = n & 15
+    if v < 10 { (48 + v).to_u8() } else { (87 + v).to_u8() }
+}
+
+priv fn p1_color_fmt_hex(r: i32, g: i32, b: i32, upper: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(7)
+    out.push_byte('#')
+    if upper {
+        out.push_byte(p1_color_hex_digit_upper(r >> 4))
+        out.push_byte(p1_color_hex_digit_upper(r))
+        out.push_byte(p1_color_hex_digit_upper(g >> 4))
+        out.push_byte(p1_color_hex_digit_upper(g))
+        out.push_byte(p1_color_hex_digit_upper(b >> 4))
+        out.push_byte(p1_color_hex_digit_upper(b))
+    } else {
+        out.push_byte(p1_color_hex_digit_lower(r >> 4))
+        out.push_byte(p1_color_hex_digit_lower(r))
+        out.push_byte(p1_color_hex_digit_lower(g >> 4))
+        out.push_byte(p1_color_hex_digit_lower(g))
+        out.push_byte(p1_color_hex_digit_lower(b >> 4))
+        out.push_byte(p1_color_hex_digit_lower(b))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn p1_color_hex_val(b: u8) -> i32 {
+    if b >= 48 && b <= 57 { return (b - 48).to_i32() }
+    if b >= 65 && b <= 70 { return (b - 55).to_i32() }
+    if b >= 97 && b <= 102 { return (b - 87).to_i32() }
+    -1
+}
+
+priv fn p1_color_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn p1_color_skip_ws(bytes: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < bytes.len() && p1_color_is_ws(bytes[i]) {
+        i += 1
+    }
+    i
+}
+
+priv fn p1_color_parse_num(bytes: [u8], pos: u64) -> Option<P1ColorNum> {
+    let i = pos
+    let val: f64 = 0.0
+    let saw_digit = false
+    let int_digits: i32 = 0
+    while i < bytes.len() && bytes[i] >= 48 && bytes[i] <= 57 {
+        saw_digit = true
+        int_digits += 1
+        if int_digits > 9 { return .None }
+        let d: u8 = bytes[i] - 48u8
+        val = val * 10.0 + d.to_f64()
+        i += 1
+    }
+    let saw_dot = false
+    if i < bytes.len() && bytes[i] == '.' {
+        saw_dot = true
+        i += 1
+        let saw_frac = false
+        let scale: f64 = 10.0
+        let frac_digits: i32 = 0
+        while i < bytes.len() && bytes[i] >= 48 && bytes[i] <= 57 {
+            saw_frac = true
+            saw_digit = true
+            if frac_digits < 10 {
+                let fd: u8 = bytes[i] - 48u8
+                val = val + fd.to_f64() / scale
+                scale = scale * 10.0
+                frac_digits += 1
+            }
+            i += 1
+        }
+        if !saw_frac { return .None }
+    }
+    if !saw_digit { return .None }
+    .Some(P1ColorNum { val: val, next: i, is_int: !saw_dot })
+}
+
+priv fn p1_color_starts_with_str(bytes: [u8], prefix: str) -> bool {
+    if bytes.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if bytes[i] != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn p1_color_parse_hex_digits(digits: [u8]) -> Option<P1ColorParsed> {
+    let n = digits.len()
+    if n == 3 {
+        let r = p1_color_hex_val(digits[0])
+        let g = p1_color_hex_val(digits[1])
+        let b = p1_color_hex_val(digits[2])
+        if r < 0 || g < 0 || b < 0 { return .None }
+        return .Some(P1ColorParsed {
+            r: r * 17,
+            g: g * 17,
+            b: b * 17,
+            a: 255,
+            has_alpha: false,
+        })
+    }
+    if n == 6 {
+        let r1 = p1_color_hex_val(digits[0])
+        let r2 = p1_color_hex_val(digits[1])
+        let g1 = p1_color_hex_val(digits[2])
+        let g2 = p1_color_hex_val(digits[3])
+        let b1 = p1_color_hex_val(digits[4])
+        let b2 = p1_color_hex_val(digits[5])
+        if r1 < 0 || r2 < 0 || g1 < 0 || g2 < 0 || b1 < 0 || b2 < 0 { return .None }
+        return .Some(P1ColorParsed {
+            r: (r1 << 4) | r2,
+            g: (g1 << 4) | g2,
+            b: (b1 << 4) | b2,
+            a: 255,
+            has_alpha: false,
+        })
+    }
+    if n == 8 {
+        let r1 = p1_color_hex_val(digits[0])
+        let r2 = p1_color_hex_val(digits[1])
+        let g1 = p1_color_hex_val(digits[2])
+        let g2 = p1_color_hex_val(digits[3])
+        let b1 = p1_color_hex_val(digits[4])
+        let b2 = p1_color_hex_val(digits[5])
+        let a1 = p1_color_hex_val(digits[6])
+        let a2 = p1_color_hex_val(digits[7])
+        if r1 < 0 || r2 < 0 || g1 < 0 || g2 < 0 || b1 < 0 || b2 < 0 || a1 < 0 || a2 < 0 {
+            return .None
+        }
+        return .Some(P1ColorParsed {
+            r: (r1 << 4) | r2,
+            g: (g1 << 4) | g2,
+            b: (b1 << 4) | b2,
+            a: (a1 << 4) | a2,
+            has_alpha: true,
+        })
+    }
+    .None
+}
+
+priv fn p1_color_parse_rgb(bytes: [u8]) -> Option<P1ColorParsed> {
+    let is_rgba = p1_color_starts_with_str(bytes, "rgba(")
+    let is_rgb = !is_rgba && p1_color_starts_with_str(bytes, "rgb(")
+    if !is_rgba && !is_rgb { return .None }
+
+    let pos: u64 = if is_rgba { 5 } else { 4 }
+    pos = p1_color_skip_ws(bytes, pos)
+    let .Some(rn) = p1_color_parse_num(bytes, pos) else { return .None }
+    if !rn.is_int || rn.val < 0.0 || rn.val > 255.0 { return .None }
+    pos = p1_color_skip_ws(bytes, rn.next)
+    if pos >= bytes.len() || bytes[pos] != ',' { return .None }
+    pos = p1_color_skip_ws(bytes, pos + 1)
+
+    let .Some(gn) = p1_color_parse_num(bytes, pos) else { return .None }
+    if !gn.is_int || gn.val < 0.0 || gn.val > 255.0 { return .None }
+    pos = p1_color_skip_ws(bytes, gn.next)
+    if pos >= bytes.len() || bytes[pos] != ',' { return .None }
+    pos = p1_color_skip_ws(bytes, pos + 1)
+
+    let .Some(bn) = p1_color_parse_num(bytes, pos) else { return .None }
+    if !bn.is_int || bn.val < 0.0 || bn.val > 255.0 { return .None }
+    pos = p1_color_skip_ws(bytes, bn.next)
+
+    let a_val: i32 = 255
+    let has_alpha = false
+    if is_rgba {
+        if pos >= bytes.len() || bytes[pos] != ',' { return .None }
+        pos = p1_color_skip_ws(bytes, pos + 1)
+        let .Some(an) = p1_color_parse_num(bytes, pos) else { return .None }
+        if an.val < 0.0 || an.val > 1.0 { return .None }
+        a_val = p1_color_clamp_i32(p1_color_round_i32(an.val * 255.0), 0, 255)
+        has_alpha = true
+        pos = p1_color_skip_ws(bytes, an.next)
+    }
+
+    if pos >= bytes.len() || bytes[pos] != ')' { return .None }
+    if pos + 1 != bytes.len() { return .None }
+
+    .Some(P1ColorParsed {
+        r: rn.val.to_i32(),
+        g: gn.val.to_i32(),
+        b: bn.val.to_i32(),
+        a: a_val,
+        has_alpha: has_alpha,
+    })
+}
+
+priv fn p1_color_hsl_to_rgb(h: f64, s_pct: f64, l_pct: f64, a_val: i32, has_alpha: bool) -> P1ColorParsed {
+    let hn = h
+    while hn < 0.0 { hn = hn + 360.0 }
+    while hn >= 360.0 { hn = hn - 360.0 }
+    let s = s_pct / 100.0
+    let l = l_pct / 100.0
+    let c = (1.0 - p1_color_abs(2.0 * l - 1.0)) * s
+    let hp = hn / 60.0
+    let m2 = hp
+    while m2 >= 2.0 { m2 = m2 - 2.0 }
+    let x = c * (1.0 - p1_color_abs(m2 - 1.0))
+    let m = l - c * 0.5
+    let r1 = 0.0
+    let g1 = 0.0
+    let b1 = 0.0
+    if hp < 1.0 {
+        r1 = c
+        g1 = x
+    } else if hp < 2.0 {
+        r1 = x
+        g1 = c
+    } else if hp < 3.0 {
+        g1 = c
+        b1 = x
+    } else if hp < 4.0 {
+        g1 = x
+        b1 = c
+    } else if hp < 5.0 {
+        r1 = x
+        b1 = c
+    } else {
+        r1 = c
+        b1 = x
+    }
+    P1ColorParsed {
+        r: p1_color_clamp_i32(p1_color_round_i32((r1 + m) * 255.0), 0, 255),
+        g: p1_color_clamp_i32(p1_color_round_i32((g1 + m) * 255.0), 0, 255),
+        b: p1_color_clamp_i32(p1_color_round_i32((b1 + m) * 255.0), 0, 255),
+        a: a_val,
+        has_alpha: has_alpha,
+    }
+}
+
+priv fn p1_color_parse_hsl(bytes: [u8]) -> Option<P1ColorParsed> {
+    if !p1_color_starts_with_str(bytes, "hsl(") {
+        return .None
+    }
+    let pos = p1_color_skip_ws(bytes, 4)
+    let .Some(hn) = p1_color_parse_num(bytes, pos) else { return .None }
+    if hn.val < 0.0 || hn.val > 360.0 { return .None }
+    pos = p1_color_skip_ws(bytes, hn.next)
+    if pos >= bytes.len() || bytes[pos] != ',' { return .None }
+    pos = p1_color_skip_ws(bytes, pos + 1)
+
+    let .Some(sn) = p1_color_parse_num(bytes, pos) else { return .None }
+    if sn.val < 0.0 || sn.val > 100.0 { return .None }
+    pos = sn.next
+    if pos >= bytes.len() || bytes[pos] != '%' { return .None }
+    pos = p1_color_skip_ws(bytes, pos + 1)
+    if pos >= bytes.len() || bytes[pos] != ',' { return .None }
+    pos = p1_color_skip_ws(bytes, pos + 1)
+
+    let .Some(ln) = p1_color_parse_num(bytes, pos) else { return .None }
+    if ln.val < 0.0 || ln.val > 100.0 { return .None }
+    pos = ln.next
+    if pos >= bytes.len() || bytes[pos] != '%' { return .None }
+    pos = p1_color_skip_ws(bytes, pos + 1)
+
+    if pos >= bytes.len() || bytes[pos] != ')' { return .None }
+    if pos + 1 != bytes.len() { return .None }
+
+    .Some(p1_color_hsl_to_rgb(hn.val, sn.val, ln.val, 255, false))
+}
+
+priv fn p1_color_palette() -> Vec<P1ColorNamed> {
+    [
+        P1ColorNamed { name: "red", r: 255, g: 0, b: 0 },
+        P1ColorNamed { name: "blue", r: 0, g: 0, b: 255 },
+        P1ColorNamed { name: "green", r: 0, g: 128, b: 0 },
+        P1ColorNamed { name: "coral", r: 255, g: 127, b: 80 },
+        P1ColorNamed { name: "crimson", r: 220, g: 20, b: 60 },
+        P1ColorNamed { name: "indigo", r: 75, g: 0, b: 130 },
+        P1ColorNamed { name: "gold", r: 255, g: 215, b: 0 },
+        P1ColorNamed { name: "teal", r: 0, g: 128, b: 128 },
+        P1ColorNamed { name: "slate", r: 112, g: 128, b: 144 },
+        P1ColorNamed { name: "orange", r: 255, g: 165, b: 0 },
+        P1ColorNamed { name: "purple", r: 128, g: 0, b: 128 },
+        P1ColorNamed { name: "pink", r: 255, g: 192, b: 203 },
+        P1ColorNamed { name: "white", r: 255, g: 255, b: 255 },
+        P1ColorNamed { name: "black", r: 0, g: 0, b: 0 },
+        P1ColorNamed { name: "cyan", r: 0, g: 255, b: 255 },
+        P1ColorNamed { name: "magenta", r: 255, g: 0, b: 255 },
+        P1ColorNamed { name: "amber", r: 245, g: 158, b: 11 },
+        P1ColorNamed { name: "emerald", r: 16, g: 185, b: 129 },
+        P1ColorNamed { name: "rose", r: 244, g: 63, b: 94 },
+        P1ColorNamed { name: "violet", r: 238, g: 130, b: 238 },
+    ]
+}
+
+priv fn p1_color_lookup_named(lower: str) -> Option<P1ColorParsed> {
+    let pal = p1_color_palette()
+    for i in 0..pal.len() {
+        if pal[i].name == lower {
+            return .Some(P1ColorParsed {
+                r: pal[i].r,
+                g: pal[i].g,
+                b: pal[i].b,
+                a: 255,
+                has_alpha: false,
+            })
+        }
+    }
+    .None
+}
+
+priv fn p1_color_parse(lower: str, is_global: bool) -> Option<P1ColorParsed> {
+    if lower.is_empty() { return .None }
+    let bytes = std.bytes.of_str(lower)
+    if bytes[0] == '#' {
+        let rest = bytes.slice(1, bytes.len())
+        return p1_color_parse_hex_digits(rest.view_of())
+    }
+    if p1_color_starts_with_str(bytes.view_of(), "rgb") {
+        let r = p1_color_parse_rgb(bytes.view_of())
+        if r.is_some() { return r }
+    }
+    if p1_color_starts_with_str(bytes.view_of(), "hsl") {
+        let r = p1_color_parse_hsl(bytes.view_of())
+        if r.is_some() { return r }
+    }
+    if !is_global {
+        if bytes.len() == 6 {
+            let hx = p1_color_parse_hex_digits(bytes.view_of())
+            if hx.is_some() { return hx }
+        }
+        return p1_color_lookup_named(lower)
+    }
+    .None
+}
+
+priv fn p1_color_rgb_i32(r: i32, g: i32, b: i32) -> i32 {
+    ((r & 255) << 16) | ((g & 255) << 8) | (b & 255)
+}
+
+priv fn p1_color_fmt_hsl(r: i32, g: i32, b: i32) -> str {
+    let rf = r.to_f64() / 255.0
+    let gf = g.to_f64() / 255.0
+    let bf = b.to_f64() / 255.0
+    let cmax = rf
+    if gf > cmax { cmax = gf }
+    if bf > cmax { cmax = bf }
+    let cmin = rf
+    if gf < cmin { cmin = gf }
+    if bf < cmin { cmin = bf }
+    let delta = cmax - cmin
+    let l = (cmax + cmin) * 0.5
+    let h = 0.0
+    let s = 0.0
+    if delta > 0.0 {
+        let denom = 1.0 - p1_color_abs(2.0 * l - 1.0)
+        if denom > 0.0 {
+            s = delta / denom
+        }
+        if cmax == rf {
+            let raw = (gf - bf) / delta
+            while raw < 0.0 { raw = raw + 6.0 }
+            while raw >= 6.0 { raw = raw - 6.0 }
+            h = 60.0 * raw
+        } else if cmax == gf {
+            h = 60.0 * (((bf - rf) / delta) + 2.0)
+        } else {
+            h = 60.0 * (((rf - gf) / delta) + 4.0)
+        }
+    }
+    let hi = p1_color_round_i32(h)
+    if hi >= 360 { hi = hi - 360 }
+    if hi < 0 { hi = hi + 360 }
+    let si = p1_color_clamp_i32(p1_color_round_i32(s * 100.0), 0, 100)
+    let li = p1_color_clamp_i32(p1_color_round_i32(l * 100.0), 0, 100)
+    "hsl($hi, $si%, $li%)"
+}
+
+priv fn p1_color_build_rows(c: P1ColorParsed) -> Vec<P1Row> {
+    let rgb_i32 = p1_color_rgb_i32(c.r, c.g, c.b)
+    let hex_up = p1_color_fmt_hex(c.r, c.g, c.b, true)
+    let hex_lo = p1_color_fmt_hex(c.r, c.g, c.b, false)
+    let rgb_str = "rgb(${c.r}, ${c.g}, ${c.b})"
+    let hsl_str = p1_color_fmt_hsl(c.r, c.g, c.b)
+
+    let rf = p1_color_fmt_f2(c.r.to_f64() / 255.0)
+    let gf = p1_color_fmt_f2(c.g.to_f64() / 255.0)
+    let bf = p1_color_fmt_f2(c.b.to_f64() / 255.0)
+    let norm_str = "rgb($rf, $gf, $bf)"
+
+    let lum = p1_color_luminance(c.r, c.g, c.b)
+    let cr_white = p1_color_contrast(lum, 1.0)
+    let cr_black = p1_color_contrast(lum, 0.0)
+    let cw_str = p1_color_fmt_f2(cr_white)
+    let cb_str = p1_color_fmt_f2(cr_black)
+    let w_lbl = p1_color_wcag_label(cr_white)
+    let b_lbl = p1_color_wcag_label(cr_black)
+    let best_copy = if cr_white >= cr_black { "${cw_str}:1" } else { "${cb_str}:1" }
+
+    let ir = 255 - c.r
+    let ig = 255 - c.g
+    let ib = 255 - c.b
+    let inv_rgb = p1_color_rgb_i32(ir, ig, ib)
+    let inv_hex = p1_color_fmt_hex(ir, ig, ib, true)
+
+    let hex_sub = if c.has_alpha {
+        let a_f = p1_color_fmt_f2(c.a.to_f64() / 255.0)
+        "HEX color (alpha $a_f) • Enter to copy"
+    } else {
+        "HEX color • Enter to copy"
+    }
+    let rgb_sub = if c.has_alpha {
+        let a_f = p1_color_fmt_f2(c.a.to_f64() / 255.0)
+        "RGB color • rgba(${c.r}, ${c.g}, ${c.b}, $a_f)"
+    } else {
+        "RGB color • Enter to copy"
+    }
+
+    [
+        p1_color_row(hex_up.clone(), hex_sub, "HEX", hex_up, rgb_i32, 56000),
+        p1_color_row(rgb_str.clone(), rgb_sub, "RGB", rgb_str, rgb_i32, 55000),
+        p1_color_row(hsl_str.clone(), "HSL color • Enter to copy", "HSL", hsl_str, rgb_i32, 54000),
+        p1_color_row(norm_str.clone(), "Normalized float • --color: $hex_lo;", "CSS", norm_str, rgb_i32, 53000),
+        p1_color_row(
+            "White ${cw_str}:1 • Black ${cb_str}:1",
+            "WCAG contrast — White: $w_lbl, Black: $b_lbl",
+            "WCAG",
+            best_copy,
+            rgb_i32,
+            52000,
+        ),
+        p1_color_row(
+            inv_hex.clone(),
+            "Inverted / complementary • rgb($ir, $ig, $ib)",
+            "INV",
+            inv_hex,
+            inv_rgb,
+            51000,
+        ),
+    ]
+}
+
+priv fn p1_color_palette_rows(filter: str) -> Vec<P1Row> {
+    let pal = p1_color_palette()
+    let rows: Vec<P1Row> = []
+    for i in 0..pal.len() {
+        let name = pal[i].name.clone()
+        let r = pal[i].r
+        let g = pal[i].g
+        let b = pal[i].b
+        let score = if filter.is_empty() {
+            30000 - i.to_i32()
+        } else {
+            p1_score_ci(filter, name)
+        }
+        if score > 0 {
+            let hex_up = p1_color_fmt_hex(r, g, b, true)
+            let rgb_i32 = p1_color_rgb_i32(r, g, b)
+            rows.push(p1_color_row(
+                "$name  $hex_up",
+                "rgb($r, $g, $b) • Enter to copy $hex_up",
+                "COLOR",
+                hex_up,
+                rgb_i32,
+                score,
+            ))
+        }
+    }
+    rows
+}
+
+pub fn p1_color_query(arg: str, is_global: bool) -> Vec<P1Row> {
+    let trimmed = arg.trim()
+    if trimmed.is_empty() {
+        if is_global { return [] }
+        return p1_color_palette_rows("")
+    }
+    let lower = p1_ascii_lower_str(trimmed)
+    let .Some(parsed) = p1_color_parse(lower, is_global) else {
+        if is_global { return [] }
+        return p1_color_palette_rows(lower)
+    }
+    p1_color_build_rows(parsed)
+}

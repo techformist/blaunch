@@ -1,0 +1,353 @@
+namespace blaunch
+
+// First-party Chromium Bookmarks plugin (blaunch.bookmarks).
+// Parses Chrome, Edge, and Brave Default/Bookmarks JSON safely via std.json.Cursor.
+
+priv const P1_BM_MAX_DEPTH: u64 = 16u64
+priv const P1_BM_MAX_ENTRIES: u64 = 512u64
+priv const P1_BM_MAX_RESULTS: u64 = 24u64
+
+priv struct P1BmEntry {
+    pub name: str
+    pub url: str
+    pub folder: str
+    pub source: str
+}
+
+priv fn p1_bm_eq_ci(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ab.len() != bb.len() { return false }
+    for i in 0..ab.len() {
+        let ca = if ab[i] >= 65u8 && ab[i] <= 90u8 { ab[i] + 32u8 } else { ab[i] }
+        let cb = if bb[i] >= 65u8 && bb[i] <= 90u8 { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+priv fn p1_bm_is_http_url(url: str) -> bool {
+    let lower = p1_ascii_lower_str(url.trim())
+    if lower.starts_with("https://") {
+        return lower.len() > 8u64
+    }
+    if lower.starts_with("http://") {
+        return lower.len() > 7u64
+    }
+    false
+}
+
+priv fn p1_bm_join_folder(parent: str, child: str) -> str {
+    let p = parent.trim()
+    let c = child.trim()
+    if p.is_empty() { return c }
+    if c.is_empty() { return p }
+    "${p} / ${c}"
+}
+
+priv fn p1_bm_join_win_path(base: str, rel: str) -> str {
+    let b = base.trim()
+    if b.is_empty() { return rel.clone() }
+    if b.ends_with("\\") || b.ends_with("/") {
+        "${b}${rel}"
+    } else {
+        "${b}\\${rel}"
+    }
+}
+
+priv fn p1_bm_noop_row(title: str, subtitle: str, badge: str) -> P1Row {
+    P1Row {
+        title: title.clone(),
+        subtitle: subtitle.clone(),
+        autocomplete: "",
+        local_action: "noop",
+        local_arg: "",
+        badge: badge.clone(),
+        context_data: "",
+        score: 1000,
+        flags: 0,
+        swatch_rgb: 0,
+    }
+}
+
+priv fn p1_bm_walk_node(
+    node_utf8: [u8],
+    folder: str,
+    source: str,
+    depth: u64,
+    mut out: Vec<P1BmEntry>,
+) {
+    if depth > P1_BM_MAX_DEPTH || out.len() >= P1_BM_MAX_ENTRIES { return }
+
+    let node_type = ""
+    let name = ""
+    let url = ""
+    let has_children = false
+
+    let cur = std.json.Cursor.new(node_utf8)
+    let ok = try {
+        if (cur.kind()?) != .Object { return }
+        let mc = cur
+        while true {
+            let entry = mc.next_field()?
+            let .Some(f) = entry else { break }
+            let fk = f.key_str()?
+            let vc = f.value
+            let vk = vc.kind()?
+            if p1_bm_eq_ci(fk, "type") && vk == .Str {
+                node_type = vc.as_str()?
+            } else if p1_bm_eq_ci(fk, "name") && vk == .Str {
+                name = vc.as_str()?
+            } else if p1_bm_eq_ci(fk, "url") && vk == .Str {
+                url = vc.as_str()?
+            } else if p1_bm_eq_ci(fk, "children") && vk == .Array {
+                has_children = true
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok { return }
+
+    let kind_lower = p1_ascii_lower_str(node_type.trim())
+    if kind_lower == "url" {
+        let clean_url = url.trim()
+        if p1_bm_is_http_url(clean_url) && out.len() < P1_BM_MAX_ENTRIES {
+            let clean_name = name.trim()
+            let title = if clean_name.is_empty() { clean_url.clone() } else { clean_name }
+            out.push(P1BmEntry {
+                name: title,
+                url: clean_url,
+                folder: folder.clone(),
+                source: source.clone(),
+            })
+        }
+        return
+    }
+
+    if !has_children || depth >= P1_BM_MAX_DEPTH || out.len() >= P1_BM_MAX_ENTRIES {
+        return
+    }
+
+    // Pass 2 reads children after pass 1 guarantees name and type are known regardless of key order.
+    let next_folder = if depth == 0u64 {
+        let clean_name = name.trim()
+        if clean_name.is_empty() { folder.clone() } else { clean_name }
+    } else {
+        p1_bm_join_folder(folder, name)
+    }
+
+    let cur2 = std.json.Cursor.new(node_utf8)
+    let _ok2 = try {
+        if (cur2.kind()?) != .Object { return }
+        let mc2 = cur2
+        while true {
+            let entry2 = mc2.next_field()?
+            let .Some(f2) = entry2 else { break }
+            if p1_bm_eq_ci(f2.key_str()?, "children") && (f2.value.kind()?) == .Array {
+                let arr = f2.value
+                while true {
+                    if out.len() >= P1_BM_MAX_ENTRIES { break }
+                    let elem = arr.next_elem()?
+                    let .Some(ec) = elem else { break }
+                    if (ec.kind()?) == .Object {
+                        let child_raw = ec.raw()?
+                        p1_bm_walk_node(child_raw, next_folder, source, depth + 1u64, mut out)
+                    }
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn p1_bm_collect_from_json(json_str: str, source_label: str, mut out: Vec<P1BmEntry>) {
+    if out.len() >= P1_BM_MAX_ENTRIES { return }
+    let raw_all = std.bytes.of_str(json_str)
+    let raw_view = raw_all.view_of()
+    let start: u64 = if raw_view.len() >= 3u64 && raw_view[0] == 239u8 && raw_view[1] == 187u8 && raw_view[2] == 191u8 {
+        3u64
+    } else {
+        0u64
+    }
+    let slice = raw_view[start..raw_view.len()]
+    let cur = std.json.Cursor.new(slice)
+    let _ok = try {
+        if (cur.kind()?) != .Object { return }
+        let mc = cur
+        while true {
+            let entry = mc.next_field()?
+            let .Some(f) = entry else { break }
+            if p1_bm_eq_ci(f.key_str()?, "roots") && (f.value.kind()?) == .Object {
+                let rc = f.value
+                while true {
+                    if out.len() >= P1_BM_MAX_ENTRIES { break }
+                    let re = rc.next_field()?
+                    let .Some(rf) = re else { break }
+                    let rk = rf.key_str()?
+                    let rv = rf.value
+                    if (rv.kind()?) != .Object { continue }
+                    if p1_bm_eq_ci(rk, "bookmark_bar") {
+                        let raw = rv.raw()?
+                        p1_bm_walk_node(raw, "Bookmarks Bar", source_label, 0u64, mut out)
+                    } else if p1_bm_eq_ci(rk, "other") {
+                        let raw = rv.raw()?
+                        p1_bm_walk_node(raw, "Other Bookmarks", source_label, 0u64, mut out)
+                    } else if p1_bm_eq_ci(rk, "synced") {
+                        let raw = rv.raw()?
+                        p1_bm_walk_node(raw, "Mobile Bookmarks", source_label, 0u64, mut out)
+                    }
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn p1_bm_score_entry(query: str, e: P1BmEntry) -> i32 {
+    let q = query.trim()
+    if q.is_empty() { return 10000 }
+    let s_name = p1_score_ci(q, e.name)
+    let s_url = p1_score_ci(q, e.url)
+    let s_folder = p1_score_ci(q, e.folder)
+    let best: i32 = 0
+    if s_name > 0 {
+        best = std.num.max(best, s_name + 2000)
+    }
+    if s_url > 0 {
+        best = std.num.max(best, s_url)
+    }
+    if s_folder > 0 {
+        let adj = if s_folder > 1000 { s_folder - 1000 } else { s_folder }
+        best = std.num.max(best, adj)
+    }
+    best
+}
+
+priv fn p1_bm_rank_entries(entries: Vec<P1BmEntry>, query: str) -> Vec<P1Row> {
+    let q = query.trim()
+    let scores: Vec<i32> = Vec.with_capacity(entries.len())
+    let match_count: u64 = 0u64
+    for i in 0..entries.len() {
+        let sc = p1_bm_score_entry(q, entries[i])
+        scores.push(sc)
+        if sc > 0 {
+            match_count += 1u64
+        }
+    }
+    let out: Vec<P1Row> = []
+    if match_count == 0u64 { return out }
+    let used: Vec<bool> = Vec.filled(entries.len(), false)
+    let limit = std.num.min(match_count, P1_BM_MAX_RESULTS)
+    for _k in 0..limit {
+        let best_idx: u64 = 0u64
+        let best_score: i32 = -1
+        let found = false
+        for j in 0..entries.len() {
+            if !used[j] && scores[j] > 0 && (!found || scores[j] > best_score) {
+                best_idx = j
+                best_score = scores[j]
+                found = true
+            }
+        }
+        if !found { break }
+        used[best_idx] = true
+        let e = entries[best_idx]
+        let sub = if e.folder.is_empty() {
+            e.url.clone()
+        } else {
+            "${e.folder} · ${e.url}"
+        }
+        out.push(p1_url_row(e.name.clone(), sub, e.source.clone(), e.url.clone(), best_score))
+    }
+    out
+}
+
+priv fn p1_bm_read_file_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+pub fn p1_bookmarks_from_json(json_str: str, source_label: str, query: str) -> Vec<P1Row> {
+    let entries: Vec<P1BmEntry> = []
+    p1_bm_collect_from_json(json_str, source_label, mut entries)
+    p1_bm_rank_entries(entries, query)
+}
+
+pub fn p1_bookmarks_query(arg: str) -> Vec<P1Row> needs { std.sys.Fs, std.sys.Env } {
+    let local_opt = std.sys.Env.var("LOCALAPPDATA")
+    let .Some(local_appdata) = local_opt else {
+        return [p1_bm_noop_row(
+            "No Chromium bookmarks found",
+            "LOCALAPPDATA not set; checked Chrome, Edge, and Brave Default profiles",
+            "Bookmarks",
+        )]
+    }
+    if local_appdata.trim().is_empty() {
+        return [p1_bm_noop_row(
+            "No Chromium bookmarks found",
+            "LOCALAPPDATA is empty; checked Chrome, Edge, and Brave Default profiles",
+            "Bookmarks",
+        )]
+    }
+
+    let chrome_path = p1_bm_join_win_path(local_appdata, "Google\\Chrome\\User Data\\Default\\Bookmarks")
+    let edge_path = p1_bm_join_win_path(local_appdata, "Microsoft\\Edge\\User Data\\Default\\Bookmarks")
+    let brave_path = p1_bm_join_win_path(local_appdata, "BraveSoftware\\Brave-Browser\\User Data\\Default\\Bookmarks")
+
+    let chrome_opt = p1_bm_read_file_opt(chrome_path)
+    let edge_opt = p1_bm_read_file_opt(edge_path)
+    let brave_opt = p1_bm_read_file_opt(brave_path)
+
+    let found_files: u64 = 0u64
+    let single_text = ""
+    let single_label = ""
+    if chrome_opt is .Some(t) {
+        found_files += 1u64
+        single_text = t
+        single_label = "Chrome"
+    }
+    if edge_opt is .Some(t) {
+        found_files += 1u64
+        single_text = t
+        single_label = "Edge"
+    }
+    if brave_opt is .Some(t) {
+        found_files += 1u64
+        single_text = t
+        single_label = "Brave"
+    }
+
+    if found_files == 0u64 {
+        return [p1_bm_noop_row(
+            "No Chromium bookmarks found",
+            "Checked Chrome, Edge, and Brave Default profiles in LOCALAPPDATA",
+            "Bookmarks",
+        )]
+    }
+    if found_files == 1u64 {
+        return p1_bookmarks_from_json(single_text, single_label, arg)
+    }
+
+    let entries: Vec<P1BmEntry> = []
+    if chrome_opt is .Some(text) {
+        p1_bm_collect_from_json(text, "Chrome", mut entries)
+    }
+    if edge_opt is .Some(text) {
+        p1_bm_collect_from_json(text, "Edge", mut entries)
+    }
+    if brave_opt is .Some(text) {
+        p1_bm_collect_from_json(text, "Brave", mut entries)
+    }
+
+    p1_bm_rank_entries(entries, arg)
+}

@@ -1,0 +1,133 @@
+namespace blaunch
+
+// Shared result row type and helpers for pure-Blood first-party (1P) plugins.
+
+pub const P1_FLAG_SWATCH: i32 = 1
+pub const P1_FLAG_CALC_HERO: i32 = 2
+pub const P1_FLAG_MONO: i32 = 4
+pub const P1_FLAG_DONT_HIDE: i32 = 8
+
+pub struct P1Row {
+    pub title: str
+    pub subtitle: str
+    pub autocomplete: str
+    pub local_action: str
+    pub local_arg: str
+    pub badge: str
+    pub context_data: str
+    pub score: i32
+    pub flags: i32
+    pub swatch_rgb: i32 // 0x00RRGGBB (converted to Win32 COLORREF in native/plugins.c)
+}
+
+pub fn p1_copy_row(title: str, subtitle: str, badge: str, copy_val: str, score: i32, flags: i32) -> P1Row {
+    P1Row {
+        title: title.clone(),
+        subtitle: subtitle.clone(),
+        autocomplete: "",
+        local_action: "clip_copy",
+        local_arg: copy_val.clone(),
+        badge: badge.clone(),
+        context_data: "",
+        score: score,
+        flags: flags,
+        swatch_rgb: 0,
+    }
+}
+
+pub fn p1_url_row(title: str, subtitle: str, badge: str, url: str, score: i32) -> P1Row {
+    P1Row {
+        title: title.clone(),
+        subtitle: subtitle.clone(),
+        autocomplete: "",
+        local_action: "open_url",
+        local_arg: url.clone(),
+        badge: badge.clone(),
+        context_data: "",
+        score: score,
+        flags: 0,
+        swatch_rgb: 0,
+    }
+}
+
+pub fn p1_color_row(title: str, subtitle: str, badge: str, copy_val: str, rgb: i32, score: i32) -> P1Row {
+    P1Row {
+        title: title.clone(),
+        subtitle: subtitle.clone(),
+        autocomplete: "",
+        local_action: "clip_copy",
+        local_arg: copy_val.clone(),
+        badge: badge.clone(),
+        context_data: "",
+        score: score,
+        flags: P1_FLAG_SWATCH,
+        swatch_rgb: rgb,
+    }
+}
+
+pub fn p1_query_row(title: str, subtitle: str, badge: str, query_text: str, score: i32) -> P1Row {
+    P1Row {
+        title: title.clone(),
+        subtitle: subtitle.clone(),
+        autocomplete: query_text.clone(),
+        local_action: "change_query",
+        local_arg: query_text.clone(),
+        badge: badge.clone(),
+        context_data: "",
+        score: score,
+        flags: P1_FLAG_DONT_HIDE,
+        swatch_rgb: 0,
+    }
+}
+
+pub fn p1_ascii_lower_str(s: str) -> str {
+    let src = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0..src.len() {
+        let b = src[i]
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// Simple case-insensitive ASCII substring check.
+pub fn p1_contains_ci(hay: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let hl = p1_ascii_lower_str(hay)
+    let nl = p1_ascii_lower_str(needle)
+    hl.contains(nl)
+}
+
+// Simple case-insensitive substring/prefix/fuzzy score (0 = no match).
+pub fn p1_score_ci(query: str, target: str) -> i32 {
+    let q = p1_ascii_lower_str(query.trim())
+    if q.is_empty() { return 10000 }
+    let t = p1_ascii_lower_str(target)
+    if t == q { return 50000 }
+    if t.starts_with(q) { return 40000 }
+    let pos = t.find(q) catch {
+        NotFound { .. } => {
+            // Fall back to ordered subsequence check.
+            let qb = std.bytes.of_str(q)
+            let tb = std.bytes.of_str(t)
+            let qi: u64 = 0
+            for ti in 0..tb.len() {
+                if qi < qb.len() && tb[ti] == qb[qi] {
+                    qi += 1
+                }
+            }
+            if qi == qb.len() { return 12000 }
+            return 0
+        }
+    }
+    if pos == 0 { 40000 } else { 25000 - std.num.min(pos.to_i32(), 5000) }
+}
+
+// SplitMix64 pure step for seeded per-query generation (passwords, etc.).
+@overflow(wrap)
+pub fn p1_rng_mix(x: u64) -> u64 {
+    let z = x + 0x9E3779B97F4A7C15u64
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31)
+}
