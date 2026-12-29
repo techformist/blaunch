@@ -1,6 +1,6 @@
 # UX Customizations & Themes
 
-BLaunch (`0.3.0`) renders its **Floating Palette**, **Settings**, and
+BLaunch (`0.1.0`) renders its **Floating Palette**, **Settings**, and
 **Library (Manager)** using Blood's GPU-accelerated `pkg/ui` toolkit (Direct3D 12
 + DirectWrite) in `src/palette_ui.blood`, `src/settings_ui.blood`,
 `src/manager_ui.blood`, and `src/ui_theme.blood`.

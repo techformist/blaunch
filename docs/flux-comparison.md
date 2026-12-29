@@ -1,6 +1,6 @@
 # BLaunch and Flux Launcher
 
-BLaunch 0.3.0 release build and Flux Launcher v0.1.148, Windows x64. Measurements taken 28 December 2026.
+BLaunch 0.1.0 release build and Flux Launcher v0.1.148, Windows x64. Measurements taken 28 December 2026.
 
 **BLaunch is 3.28 MB and Flux portable is 3.34 MB.** Both are single application executables. Flux's installer download is 3.88 MB. Both use shared Windows and Microsoft VC++ runtime libraries.
 

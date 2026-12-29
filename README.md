@@ -1,6 +1,6 @@
 # BLaunch
 
-**BLaunch** (`0.3.0`) is a fast, keyboard-first **Windows tray launcher and
+**BLaunch** (`0.1.0`) is a fast, keyboard-first **Windows tray launcher and
 text expander** built on [Blood](docs/architecture.md) (`0.0.25`).
 
 Press a hotkey from anywhere to launch installed apps and Microsoft Store apps,

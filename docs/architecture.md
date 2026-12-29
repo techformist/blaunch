@@ -1,6 +1,6 @@
 # BLaunch Architecture
 
-BLaunch (`0.3.0`) is a **Blood-first** Windows tray launcher and text expander.
+BLaunch (`0.1.0`) is a **Blood-first** Windows tray launcher and text expander.
 UI (`pkg/ui` over Direct3D 12 + DirectWrite), ranking, validation, parsing,
 JSON/JSON-RPC codecs, atomic config writes, zip extraction (`pkg/zip`), the
 out-of-process 3P stdio runner (`std.sys.spawn_io` / `IoChild`), CLI/IPC

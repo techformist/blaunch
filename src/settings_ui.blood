@@ -170,7 +170,7 @@ pub fn SettingsUiState.with_demo_plugins() -> SettingsUiState {
         name: "Calculator"
         description: "Evaluate math expressions inline using = or globally without a prefix."
         author: "BLaunch Team"
-        version: "0.3.0"
+        version: "0.1.0"
         keyword: "="
         status: "Built-in"
         enabled: true
@@ -181,7 +181,7 @@ pub fn SettingsUiState.with_demo_plugins() -> SettingsUiState {
         name: "Web Search"
         description: "Search your default engine directly from the palette."
         author: "BLaunch Team"
-        version: "0.3.0"
+        version: "0.1.0"
         keyword: "w"
         status: "Built-in"
         enabled: true
@@ -192,7 +192,7 @@ pub fn SettingsUiState.with_demo_plugins() -> SettingsUiState {
         name: "System Commands"
         description: "Lock, sleep, restart, empty recycle bin, and quick Windows actions."
         author: "BLaunch Team"
-        version: "0.3.0"
+        version: "0.1.0"
         keyword: "sys"
         status: "Built-in"
         enabled: true
@@ -203,7 +203,7 @@ pub fn SettingsUiState.with_demo_plugins() -> SettingsUiState {
         name: "Window Switcher"
         description: "Find and bring any open top-level desktop window to the foreground."
         author: "BLaunch Team"
-        version: "0.3.0"
+        version: "0.1.0"
         keyword: "win"
         status: "Built-in"
         enabled: true
@@ -214,7 +214,7 @@ pub fn SettingsUiState.with_demo_plugins() -> SettingsUiState {
         name: "Text & Clipboard"
         description: "Transform text case, encode/decode, and inspect clipboard contents."
         author: "BLaunch Team"
-        version: "0.3.0"
+        version: "0.1.0"
         keyword: "clip"
         status: "Built-in"
         enabled: true
@@ -225,7 +225,7 @@ pub fn SettingsUiState.with_demo_plugins() -> SettingsUiState {
         name: "BLaunch Actions"
         description: "Open Settings, Library, reload config, rescan apps, or quit BLaunch."
         author: "BLaunch Team"
-        version: "0.3.0"
+        version: "0.1.0"
         keyword: "bl"
         status: "Built-in"
         enabled: true
@@ -1686,7 +1686,7 @@ pub fn draw_settings_ui(s: SettingsUiState, mut v: ui.View<SettingsMsg>) {
                     let bt = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
                     let bs = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
                     v.text("sb_t", "Settings", bt)
-                    v.text("sb_s", "BLaunch 0.3", bs)
+                    v.text("sb_s", "BLaunch 0.1", bs)
                 }
                 v.col("ss_nav", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
                     blaunch.ui_theme.nav_item(mut v, "n_gen", "General", s.active_tab == 0u64, t, SettingsMsg.SetTab { tab: 0u64 })
