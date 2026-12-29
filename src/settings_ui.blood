@@ -976,7 +976,7 @@ priv fn draw_shortcuts_tab(s: SettingsUiState, t: blaunch.ui_theme.PaletteTokens
         blaunch.ui_theme.hairline(mut v, "sd1", t)
         shortcut_ref_pair(mut v, "sr2", ShortcutRef { keys: "Ctrl+K / Ctrl+O", desc: "Open actions menu" }, ShortcutRef { keys: "F1", desc: "Toggle preview pane" }, t)
         blaunch.ui_theme.hairline(mut v, "sd2", t)
-        shortcut_ref_pair(mut v, "sr3", ShortcutRef { keys: "Tab", desc: "Autocomplete keyword" }, ShortcutRef { keys: "Alt+1..9", desc: "Quick launch result" }, t)
+        shortcut_ref_pair(mut v, "sr3", ShortcutRef { keys: "Tab / Shift+Tab", desc: "Next / previous result" }, ShortcutRef { keys: "Alt+1..9", desc: "Quick launch result" }, t)
         blaunch.ui_theme.hairline(mut v, "sd3", t)
         shortcut_ref_pair(mut v, "sr4", ShortcutRef { keys: "Ctrl+Shift+Space", desc: "Switch launcher / snippet mode" }, ShortcutRef { keys: "Esc", desc: "Clear query or hide" }, t)
     }

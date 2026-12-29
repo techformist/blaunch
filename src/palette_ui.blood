@@ -71,6 +71,7 @@ pub struct PaletteState {
     pub game_mode: bool = false
     pub pending_req: PaletteReq = .None
     pub req_hide: bool = false
+    pub req_focus_query: bool = false
     pub req_open_settings: bool = false
     pub req_open_manager: bool = false
 }
@@ -321,6 +322,7 @@ pub fn update_palette(mut s: PaletteState, move msg: PaletteMsg) {
             s.query = ""
             s.selected = 0
             reset_action_state(mut s)
+            s.req_focus_query = true
             s.pending_req = PaletteReq.Query { q: "", snippets_mode: s.snippets_mode }
         }
         PaletteMsg.MoveUp => {
@@ -424,6 +426,7 @@ pub fn update_palette(mut s: PaletteState, move msg: PaletteMsg) {
                     s.query = r.autocomplete.clone()
                     s.selected = 0
                     reset_action_state(mut s)
+                    s.req_focus_query = true
                     s.pending_req = PaletteReq.Query { q: s.query.clone(), snippets_mode: s.snippets_mode }
                 }
             }
@@ -433,12 +436,15 @@ pub fn update_palette(mut s: PaletteState, move msg: PaletteMsg) {
                 s.confirm_delete = false
             } else if s.actions_open {
                 reset_action_state(mut s)
+                s.req_focus_query = true
             } else if s.preview_open {
                 s.preview_open = false
+                s.req_focus_query = true
             } else if s.esc_clears_first && !s.query.is_empty() {
                 s.query = ""
                 s.selected = 0
                 s.context_actions.clear()
+                s.req_focus_query = true
                 s.pending_req = PaletteReq.Query { q: "", snippets_mode: s.snippets_mode }
             } else {
                 s.req_hide = true
@@ -449,6 +455,7 @@ pub fn update_palette(mut s: PaletteState, move msg: PaletteMsg) {
             s.query = ""
             s.selected = 0
             reset_action_state(mut s)
+            s.req_focus_query = true
             s.pending_req = PaletteReq.Query { q: "", snippets_mode: s.snippets_mode }
         }
         PaletteMsg.ToggleActions => {
@@ -457,7 +464,9 @@ pub fn update_palette(mut s: PaletteState, move msg: PaletteMsg) {
             s.confirm_delete = false
             s.action_filter = ""
             s.context_actions.clear()
-            if will_open && n > 0 && s.selected >= 0 && s.selected < n {
+            if !will_open {
+                s.req_focus_query = true
+            } else if n > 0 && s.selected >= 0 && s.selected < n {
                 if s.rows[s.selected.to_u64()].kind == blaunch.os.HIT_KIND_PLUGIN {
                     s.pending_req = PaletteReq.LoadContext { idx: s.selected }
                 }
@@ -710,7 +719,6 @@ priv fn draw_preview_pane(
             }
             if !row.autocomplete.is_empty() {
                 v.row("pv_auto", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
-                    blaunch.ui_theme.keycap_hint(mut v, "pv_tab", "Tab", "Autocomplete", t)
                     draw_token_pill(mut v, "pv_kw", row.autocomplete, t)
                 }
             }
@@ -924,7 +932,8 @@ pub fn draw_palette(s: PaletteState, mut v: ui.View<PaletteMsg>) {
     v.key(.PageDown, ui.Mods {}, PaletteMsg.PageDown)
     v.key(.Home, ui.Mods {}, PaletteMsg.Home)
     v.key(.End, ui.Mods {}, PaletteMsg.End)
-    v.key(.Tab, ui.Mods {}, PaletteMsg.Autocomplete)
+    v.key(.Tab, ui.Mods {}, PaletteMsg.MoveDown)
+    v.key(.Tab, ui.Mods { shift: true }, PaletteMsg.MoveUp)
     v.key(.Space, ui.Mods { cmd: true, shift: true }, PaletteMsg.ToggleMode)
     v.key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, PaletteMsg.ToggleActions)
     v.key(.Char { ch: 111u32 }, ui.Mods { cmd: true }, PaletteMsg.ToggleActions)
@@ -977,7 +986,8 @@ pub fn draw_palette(s: PaletteState, mut v: ui.View<PaletteMsg>) {
             v.on_key(.Down, ui.Mods {}, PaletteMsg.MoveDown)
             v.on_key(.Enter, ui.Mods {}, PaletteMsg.Activate)
             v.on_key(.Escape, ui.Mods {}, PaletteMsg.Escape)
-            v.on_key(.Tab, ui.Mods {}, PaletteMsg.Autocomplete)
+            v.on_key(.Tab, ui.Mods {}, PaletteMsg.MoveDown)
+            v.on_key(.Tab, ui.Mods { shift: true }, PaletteMsg.MoveUp)
             v.on_key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, PaletteMsg.ToggleActions)
             v.on_key(.Char { ch: 111u32 }, ui.Mods { cmd: true }, PaletteMsg.ToggleActions)
             v.on_key(.Char { ch: 44u32 }, ui.Mods { cmd: true }, PaletteMsg.OpenSettings)

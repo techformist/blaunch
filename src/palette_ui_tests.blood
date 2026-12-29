@@ -1,0 +1,139 @@
+namespace blaunch.palette_ui
+
+// Headless tests for palette query-box default focus and dropdown keyboard flow.
+
+priv fn draw_scoped(st: PaletteState, mut v: ui.View<PaletteMsg>) {
+    v.scope("pal", { move m => m }) { mut pv =>
+        draw_palette(st, mut pv)
+    }
+}
+
+test "palette focus id matches scoped search field and receives focus effect" {
+    let s = PaletteState.with_demo_rows()
+    let w = ui.Scene.open<PaletteMsg>(64, 660.0, PaletteState.desired_height(s))
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+
+    let target = ui.key("pal").child("pal_root").child("search_bar").child("pal_q")
+    assert w.focused().is_none()
+
+    ui.dispatch_with(
+        mut w,
+        mut s,
+        PaletteMsg.ClearQuery,
+        draw_scoped,
+        |mut _st, move _msg, move c| {
+            c.focus(target)
+            c
+        },
+    )
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+    assert w.focused() == target
+
+    // Arrow, Tab, and Shift+Tab navigate results while keeping focus on the search box.
+    assert s.selected == 0
+    w.input_with(mut s, ui.Input.Key { key: .Tab, mods: ui.Mods {} }, draw_scoped, |mut st, move m, move c| {
+        update_palette(mut st, move m)
+        c
+    })
+    assert s.selected == 1
+    assert w.focused() == target
+
+    w.input_with(mut s, ui.Input.Key { key: .Down, mods: ui.Mods {} }, draw_scoped, |mut st, move m, move c| {
+        update_palette(mut st, move m)
+        c
+    })
+    assert s.selected == 2
+    assert w.focused() == target
+
+    w.input_with(mut s, ui.Input.Key { key: .Tab, mods: ui.Mods { shift: true } }, draw_scoped, |mut st, move m, move c| {
+        update_palette(mut st, move m)
+        c
+    })
+    assert s.selected == 1
+    assert w.focused() == target
+
+    w.input_with(mut s, ui.Input.Key { key: .Up, mods: ui.Mods {} }, draw_scoped, |mut st, move m, move c| {
+        update_palette(mut st, move m)
+        c
+    })
+    assert s.selected == 0
+    assert w.focused() == target
+
+    // Shift+Tab from the first row wraps to the last row when wrap_selection is enabled.
+    let last = s.rows.len().to_i32() - 1
+    w.input_with(mut s, ui.Input.Key { key: .Tab, mods: ui.Mods { shift: true } }, draw_scoped, |mut st, move m, move c| {
+        update_palette(mut st, move m)
+        c
+    })
+    assert s.selected == last
+    assert w.focused() == target
+
+    // Tab from the last row wraps back to the first row, and Enter activates it.
+    w.input_with(mut s, ui.Input.Key { key: .Tab, mods: ui.Mods {} }, draw_scoped, |mut st, move m, move c| {
+        update_palette(mut st, move m)
+        c
+    })
+    assert s.selected == 0
+    assert w.focused() == target
+
+    w.input_with(mut s, ui.Input.Key { key: .Enter, mods: ui.Mods {} }, draw_scoped, |mut st, move m, move c| {
+        update_palette(mut st, move m)
+        c
+    })
+    assert s.pending_req is PaletteReq.Execute { idx: 0, as_admin: false }
+}
+
+test "palette actions that return to search bar request query focus" {
+    let s = PaletteState.with_demo_rows()
+    s.rows[0u64].autocomplete = "git "
+
+    update_palette(mut s, PaletteMsg.ClearQuery)
+    assert s.req_focus_query
+    s.req_focus_query = false
+
+    update_palette(mut s, PaletteMsg.Autocomplete)
+    assert s.query == "git "
+    assert s.req_focus_query
+    s.req_focus_query = false
+
+    update_palette(mut s, PaletteMsg.ToggleMode)
+    assert s.snippets_mode
+    assert s.req_focus_query
+    s.req_focus_query = false
+
+    // Opening actions drawer leaves focus alone; closing it returns focus to search box.
+    update_palette(mut s, PaletteMsg.ToggleActions)
+    assert s.actions_open
+    assert !s.req_focus_query
+    update_palette(mut s, PaletteMsg.ToggleActions)
+    assert !s.actions_open
+    assert s.req_focus_query
+    s.req_focus_query = false
+
+    // Escape closes actions, preview, and clears query before hiding.
+    s.actions_open = true
+    update_palette(mut s, PaletteMsg.Escape)
+    assert !s.actions_open
+    assert s.req_focus_query
+    assert !s.req_hide
+    s.req_focus_query = false
+
+    s.preview_open = true
+    update_palette(mut s, PaletteMsg.Escape)
+    assert !s.preview_open
+    assert s.req_focus_query
+    assert !s.req_hide
+    s.req_focus_query = false
+
+    s.query = "term"
+    update_palette(mut s, PaletteMsg.Escape)
+    assert s.query == ""
+    assert s.req_focus_query
+    assert !s.req_hide
+    s.req_focus_query = false
+
+    update_palette(mut s, PaletteMsg.Escape)
+    assert s.req_hide
+    assert !s.req_focus_query
+}

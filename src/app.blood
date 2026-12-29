@@ -14,6 +14,7 @@ pub enum WinId {
 
 pub enum AppMsg {
     PollOs
+    FocusQuery
     SetHubTab { pub tab: u64 }
     HubRefreshApps
     HubOpenConfigDir
@@ -38,6 +39,10 @@ pub struct AppState {
     pub palette_width: f32 = 660.0
     pub palette_origin: Option<ui.app.Point> = .None
     pub clock_ticks: i32 = 0
+}
+
+priv fn palette_query_id() -> ui.Id {
+    ui.key("pal").child("pal_root").child("search_bar").child("pal_q")
 }
 
 priv fn sync_palette_origin(mut s: AppState) needs { blaunch.os.BLaunchOs } {
@@ -363,13 +368,18 @@ priv fn handle_cli_command(mut s: AppState, raw: str) needs { blaunch.os.BLaunch
             s.palette.snippets_mode = false
             s.palette.actions_open = false
             sync_clock_and_game_mode(mut s)
-            if !s.settings.remember_last_query { s.palette.query = "" }
+            if !s.settings.remember_last_query {
+                s.palette.query = ""
+                s.palette.selected = 0
+            }
+            s.palette.req_focus_query = true
             run_query(mut s, s.palette.query.clone(), false)
         }
         .Toggle => {
             s.palette_visible = !s.palette_visible
             if s.palette_visible {
                 s.palette.actions_open = false
+                s.palette.req_focus_query = true
                 sync_clock_and_game_mode(mut s)
                 run_query(mut s, s.palette.query.clone(), s.palette.snippets_mode)
             }
@@ -379,6 +389,8 @@ priv fn handle_cli_command(mut s: AppState, raw: str) needs { blaunch.os.BLaunch
             s.palette.snippets_mode = true
             s.palette.actions_open = false
             s.palette.query = ""
+            s.palette.selected = 0
+            s.palette.req_focus_query = true
             run_query(mut s, "", true)
         }
         .Query { text } => {
@@ -387,6 +399,7 @@ priv fn handle_cli_command(mut s: AppState, raw: str) needs { blaunch.os.BLaunch
             s.palette.actions_open = false
             s.palette.query = text.clone()
             s.palette.selected = 0
+            s.palette.req_focus_query = true
             run_query(mut s, text, false)
         }
         .Settings { tab } => {
@@ -456,13 +469,17 @@ priv fn flush_os_requests(mut s: AppState) needs { blaunch.os.BLaunchOs } {
             sync_clock_and_game_mode(mut s)
             if !s.settings.remember_last_query {
                 s.palette.query = ""
+                s.palette.selected = 0
             }
+            s.palette.req_focus_query = true
             run_query(mut s, s.palette.query.clone(), false)
         } else if ev == blaunch.os.EV_OPEN_SNIPPETS {
             s.palette_visible = true
             s.palette.snippets_mode = true
             s.palette.actions_open = false
             s.palette.query = ""
+            s.palette.selected = 0
+            s.palette.req_focus_query = true
             run_query(mut s, "", true)
         } else if ev == blaunch.os.EV_OPEN_SETTINGS {
             let tab = std.num.clamp(arg_buf[0], 0, 5).to_u64()
@@ -529,6 +546,7 @@ priv fn flush_os_requests(mut s: AppState) needs { blaunch.os.BLaunchOs } {
                     s.palette.query = next_q.clone()
                     s.palette.selected = 0
                     s.palette.actions_open = false
+                    s.palette.req_focus_query = true
                     run_query(mut s, next_q, false)
                 }
             } else {
@@ -884,6 +902,11 @@ priv fn update_app(mut s: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>)
         AppMsg.PollOs => {
             let _ = blaunch.palette_ui.PaletteState.tick_toast(mut s.palette)
         }
+        AppMsg.FocusQuery => {
+            if s.palette_visible {
+                cmds.focus(palette_query_id())
+            }
+        }
         AppMsg.SetHubTab { tab } => {
             let clamped = if tab > 8u64 { 8u64 } else { tab }
             s.hub_tab = clamped
@@ -910,6 +933,12 @@ priv fn update_app(mut s: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>)
         }
         AppMsg.Palette { msg: pm } => {
             blaunch.palette_ui.update_palette(mut s.palette, move pm)
+            if s.palette.req_focus_query {
+                s.palette.req_focus_query = false
+                if s.palette_visible && !s.palette.req_hide {
+                    cmds.focus(palette_query_id())
+                }
+            }
         }
         AppMsg.Settings { msg: sm } => {
             let sc = ui.Cmds.new<blaunch.settings_ui.SettingsMsg>()
@@ -1084,6 +1113,9 @@ pub fn run() -> u8 needs { ui.WindowHost, blaunch.os.BLaunchOs } {
     load_plugins_into_settings(mut state)
     load_catalog_into_manager(mut state)
     state.palette_visible = !state.settings.start_hidden_in_tray
+    if state.palette_visible {
+        state.palette.req_focus_query = true
+    }
     run_query(mut state, "", false)
     sync_palette_origin(mut state)
     let was_visible = state.palette_visible
@@ -1135,6 +1167,15 @@ pub fn run() -> u8 needs { ui.WindowHost, blaunch.os.BLaunchOs } {
         flush_os_requests(mut state)
         if state.palette_visible && (!was_visible || last_position_mode != state.settings.position_mode || last_width != state.palette_width) {
             sync_palette_origin(mut state)
+        }
+        if state.palette_visible && !was_visible {
+            state.palette.req_focus_query = true
+        }
+        if state.palette.req_focus_query {
+            state.palette.req_focus_query = false
+            if state.palette_visible {
+                let _ = runner.send(mut state, WinId.Palette, AppMsg.FocusQuery, update_app)
+            }
         }
         was_visible = state.palette_visible
         last_position_mode = state.settings.position_mode
