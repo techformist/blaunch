@@ -1708,15 +1708,109 @@ static void expand_snippet_text(const wchar_t *tmpl, wchar_t *out, size_t cap) {
     expand_snippet_with_cursor(tmpl, out, cap, NULL);
 }
 
-static bool launch_pidl(PIDLIST_ABSOLUTE pidl, bool as_admin) {
+typedef struct {
+    PIDLIST_ABSOLUTE pidl; /* cloned via ILClone, freed via CoTaskMemFree */
+    wchar_t *target;       /* _wcsdup, freed via free */
+    wchar_t *args;         /* _wcsdup, freed via free */
+    bool as_admin;
+    bool is_shell_prefix;
+} AsyncLaunchTask;
+
+static DWORD WINAPI async_launch_worker(LPVOID param) {
+    AsyncLaunchTask *task = (AsyncLaunchTask *)param;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    bool need_uninit = SUCCEEDED(hr);
+
+    if (task->pidl) {
+        SHELLEXECUTEINFOW sei = {0};
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_IDLIST;
+        sei.lpIDList = task->pidl;
+        sei.lpVerb = task->as_admin ? L"runas" : L"open";
+        sei.nShow = SW_SHOWNORMAL;
+        if (!ShellExecuteExW(&sei) && GetLastError() != ERROR_CANCELLED) {
+            notify(L"Could not launch that app.");
+        }
+    } else if (task->as_admin) {
+        SHELLEXECUTEINFOW sei = {0};
+        sei.cbSize = sizeof(sei);
+        sei.lpVerb = L"runas";
+        wchar_t cmd_args[MAX_CMD_TARGET + 16];
+        if (task->is_shell_prefix) {
+            _snwprintf(cmd_args, ARRAYSIZE(cmd_args) - 1, L"/k %ls", task->target ? task->target : L"");
+            cmd_args[ARRAYSIZE(cmd_args) - 1] = L'\0';
+            sei.lpFile = L"cmd.exe";
+            sei.lpParameters = cmd_args;
+        } else {
+            sei.lpFile = task->target;
+            sei.lpParameters = (task->args && task->args[0]) ? task->args : NULL;
+        }
+        sei.nShow = SW_SHOWNORMAL;
+        if (!ShellExecuteExW(&sei) && GetLastError() != ERROR_CANCELLED) {
+            notify(L"Could not run as administrator.");
+        }
+    } else if (task->target && task->target[0]) {
+        launch_command_target(task->target, (task->args && task->args[0]) ? task->args : NULL,
+                              task->is_shell_prefix);
+    }
+
+    if (need_uninit) CoUninitialize();
+    if (task->pidl) CoTaskMemFree(task->pidl);
+    free(task->target);
+    free(task->args);
+    free(task);
+    return 0;
+}
+
+static bool spawn_async_launch_task(AsyncLaunchTask *task) {
+    if (!task) return false;
+    HANDLE th = CreateThread(NULL, 0, async_launch_worker, task, 0, NULL);
+    if (!th) {
+        if (task->pidl) CoTaskMemFree(task->pidl);
+        free(task->target);
+        free(task->args);
+        free(task);
+        return false;
+    }
+    CloseHandle(th);
+    return true;
+}
+
+static bool launch_pidl_async(PIDLIST_ABSOLUTE pidl, bool as_admin) {
     if (!pidl) return false;
-    SHELLEXECUTEINFOW sei = {0};
-    sei.cbSize = sizeof(sei);
-    sei.fMask = SEE_MASK_IDLIST;
-    sei.lpIDList = pidl;
-    sei.lpVerb = as_admin ? L"runas" : L"open";
-    sei.nShow = SW_SHOWNORMAL;
-    return ShellExecuteExW(&sei) != FALSE;
+    PIDLIST_ABSOLUTE cloned = ILClone(pidl);
+    if (!cloned) return false;
+    AsyncLaunchTask *task = calloc(1, sizeof(*task));
+    if (!task) {
+        CoTaskMemFree(cloned);
+        return false;
+    }
+    task->pidl = cloned;
+    task->as_admin = as_admin;
+    return spawn_async_launch_task(task);
+}
+
+static bool launch_target_async(const wchar_t *target, const wchar_t *args,
+                                bool as_admin, bool is_shell_prefix) {
+    if (!target || !target[0]) return false;
+    AsyncLaunchTask *task = calloc(1, sizeof(*task));
+    if (!task) return false;
+    task->target = _wcsdup(target);
+    if (!task->target) {
+        free(task);
+        return false;
+    }
+    if (args && args[0]) {
+        task->args = _wcsdup(args);
+        if (!task->args) {
+            free(task->target);
+            free(task);
+            return false;
+        }
+    }
+    task->as_admin = as_admin;
+    task->is_shell_prefix = is_shell_prefix;
+    return spawn_async_launch_task(task);
 }
 
 int32_t blaunch_os_hit_execute(int32_t idx, int32_t as_admin, uint8_t *out_msg, size_t msg_len) {
@@ -1729,7 +1823,7 @@ int32_t blaunch_os_hit_execute(int32_t idx, int32_t as_admin, uint8_t *out_msg, 
     if (s_last_raw_query[0] && !s_last_snippets_mode) history_add(s_last_raw_query);
 
     if (h->kind == HIT_KIND_APP) {
-        if (launch_pidl(h->pidl, as_admin != 0)) {
+        if (launch_pidl_async(h->pidl, as_admin != 0)) {
             usage_record(h->title);
             set_last_msg_w(L"");
             return 1;
@@ -1740,42 +1834,22 @@ int32_t blaunch_os_hit_execute(int32_t idx, int32_t as_admin, uint8_t *out_msg, 
         return 0;
     }
     if (h->kind == HIT_KIND_COMMAND) {
-        if (as_admin) {
-            SHELLEXECUTEINFOW sei = {0};
-            sei.cbSize = sizeof(sei);
-            sei.lpVerb = L"runas";
-            sei.lpFile = h->target;
-            sei.lpParameters = h->args[0] ? h->args : NULL;
-            sei.nShow = SW_SHOWNORMAL;
-            if (!ShellExecuteExW(&sei)) {
-                const wchar_t *msg = L"Could not run as administrator.";
-                set_last_msg_w(msg);
-                wide_to_u8(msg, out_msg, msg_len);
-                return 0;
-            }
-        } else {
-            launch_command_target(h->target, h->args[0] ? h->args : NULL, false);
+        if (!launch_target_async(h->target, h->args[0] ? h->args : NULL, as_admin != 0, false)) {
+            const wchar_t *msg = as_admin ? L"Could not run as administrator." : L"Could not launch that command.";
+            set_last_msg_w(msg);
+            wide_to_u8(msg, out_msg, msg_len);
+            return 0;
         }
         usage_record(h->title);
         set_last_msg_w(L"");
         return 1;
     }
     if (h->kind == HIT_KIND_ADHOC) {
-        if (as_admin) {
-            SHELLEXECUTEINFOW sei = {0};
-            sei.cbSize = sizeof(sei);
-            sei.lpVerb = L"runas";
-            sei.lpFile = h->is_adhoc_shell ? L"cmd.exe" : h->target;
-            wchar_t cmd_args[MAX_QUERY + 16];
-            if (h->is_adhoc_shell) {
-                _snwprintf(cmd_args, ARRAYSIZE(cmd_args) - 1, L"/k %ls", h->target);
-                cmd_args[ARRAYSIZE(cmd_args) - 1] = L'\0';
-                sei.lpParameters = cmd_args;
-            }
-            sei.nShow = SW_SHOWNORMAL;
-            ShellExecuteExW(&sei);
-        } else {
-            launch_command_target(h->target, NULL, h->is_adhoc_shell);
+        if (!launch_target_async(h->target, NULL, as_admin != 0, h->is_adhoc_shell)) {
+            const wchar_t *msg = as_admin ? L"Could not run as administrator." : L"Could not launch that command.";
+            set_last_msg_w(msg);
+            wide_to_u8(msg, out_msg, msg_len);
+            return 0;
         }
         set_last_msg_w(L"");
         return 1;
@@ -2249,7 +2323,7 @@ int32_t blaunch_os_delete_snippet(const uint8_t *trig_u8, size_t trig_len) {
 int32_t blaunch_os_launch_command_by_idx(int32_t idx) {
     if (idx < 0 || (size_t)idx >= g_commands.count) return 0;
     const Item *it = &g_commands.items[idx];
-    launch_command_target(it->target, it->args, false);
+    if (!launch_target_async(it->target, it->args, false, false)) return 0;
     usage_record(it->name);
     return 1;
 }
@@ -2257,7 +2331,7 @@ int32_t blaunch_os_launch_command_by_idx(int32_t idx) {
 int32_t blaunch_os_launch_app_by_idx(int32_t idx) {
     if (idx < 0 || (size_t)idx >= g_apps.count) return 0;
     const Item *it = &g_apps.items[idx];
-    if (launch_pidl(it->id, false)) {
+    if (launch_pidl_async(it->id, false)) {
         usage_record(it->name);
         return 1;
     }
@@ -2512,7 +2586,12 @@ int32_t blaunch_os_run_command_by_name(const uint8_t *name_u8, size_t name_len,
     for (size_t i = 0; i < g_commands.count; ++i) {
         const Item *it = &g_commands.items[i];
         if (it->name && _wcsicmp(it->name, name_w) == 0) {
-            launch_command_target(it->target, it->args && it->args[0] ? it->args : NULL, false);
+            if (!launch_target_async(it->target, it->args && it->args[0] ? it->args : NULL, false, false)) {
+                const wchar_t *msg = L"Could not launch that command.";
+                set_last_msg_w(msg);
+                wide_to_u8(msg, out_msg, msg_len);
+                return 0;
+            }
             usage_record(it->name);
             wchar_t msg[256];
             _snwprintf(msg, ARRAYSIZE(msg) - 1, L"Launched \"%ls\".", it->name);
