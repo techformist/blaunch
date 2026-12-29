@@ -138,6 +138,7 @@ pub struct SettingsUiState {
     pub snippet_trigger_mode: u64 = 0u64
     pub snippet_palette_insert: bool = true
     pub saved_once: bool = false
+    pub save_error: str = ""
     pub hotkey_launcher: str = "Shift+Esc"
     pub hotkey_snippets: str = "Ctrl+Alt+E"
     pub hotkey_launcher_active: str = "Shift+Esc"
@@ -969,7 +970,7 @@ priv fn draw_shortcuts_tab(s: SettingsUiState, t: blaunch.ui_theme.PaletteTokens
             badge: ""
         }, .ToggleSnippetPaletteInsert, t)
         let tip_st = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
-        v.text("exp_tip", "Tokens supported: {date}, {time}, {clipboard}, {cursor}. Changes apply when you click Save.", tip_st)
+        v.text("exp_tip", "Tokens supported: {date}, {time}, {clipboard}, {cursor}. Changes save automatically.", tip_st)
     }
     settings_card(mut v, "hk_ref", "Built-in Palette Shortcuts", "Always available when the launcher palette is focused.", t) { mut v =>
         shortcut_ref_pair(mut v, "sr1", ShortcutRef { keys: "Enter", desc: "Open selected item" }, ShortcutRef { keys: "Alt+Enter", desc: "Run as admin (or Ctrl+Shift+Enter)" }, t)
@@ -1654,18 +1655,21 @@ pub fn draw_settings_pane(s: SettingsUiState, mut v: ui.View<SettingsMsg>) {
         blaunch.ui_theme.hairline(mut v, "foot_div", t)
         v.row("footer", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, style: foot_st }) { mut v =>
             v.row("foot_status", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                if !s.hotkey_error.is_empty() && s.active_tab == 3u64 {
+                if !s.save_error.is_empty() {
+                    let es = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.danger) })
+                    v.text("fs_save_err", s.save_error, es)
+                } else if !s.hotkey_error.is_empty() && s.active_tab == 3u64 {
                     let es = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.danger) })
                     v.text("fs_err", "Shortcut needs attention", es)
                 } else if s.saved_once {
                     tag_pill(mut v, "fs_saved", "Saved", ui.Color.over_srgb(t.surface, t.success, 0.14), t.success, t.success.with_alpha(0.35))
                 } else {
                     let hs = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
-                    v.text("fs_idle", "Changes apply on Save", hs)
+                    v.text("fs_idle", "Changes save automatically", hs)
                 }
             }
             v.row("foot_right", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                blaunch.ui_theme.subtle_button(mut v, "btn_cancel", "Cancel", t, .Close)
+                blaunch.ui_theme.subtle_button(mut v, "btn_cancel", "Close", t, .Close)
                 blaunch.ui_theme.primary_button(mut v, "btn_save", "Save", t, .Save)
             }
         }
@@ -1933,6 +1937,7 @@ pub fn on_settings_msg(mut s: SettingsUiState, move msg: SettingsMsg, mut cmds: 
             s.snippet_trigger_mode = 0u64
             s.snippet_palette_insert = true
             s.saved_once = false
+            s.save_error = ""
             s.hotkey_launcher = "Shift+Esc"
             s.hotkey_snippets = "Ctrl+Alt+E"
             s.hotkey_launcher_active = "Shift+Esc"

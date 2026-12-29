@@ -258,7 +258,7 @@ Default location: `%LOCALAPPDATA%\BLaunch\`. Override by setting
 ├── commands.tsv          # Custom commands: name<TAB>target[<TAB>args] (UTF-8, atomic writes)
 ├── snippets.tsv          # Text expander snippets: ;trigger<TAB>text (UTF-8, atomic writes)
 ├── shortcuts.ini         # Global hotkeys: launcher= / snippets=
-├── settings.ini          # 33 appearance, window, search, UX & expander preferences
+├── settings.ini          # 35 appearance, window, search, UX & expander preferences
 ├── plugins.ini           # Plugin overrides: <plugin_id><TAB><enabled 0|1><TAB><action_keyword>
 ├── history.tsv           # Recent executed launcher queries (up to 50)
 ├── usage.tsv             # Launch count and recency timestamps for usage boost

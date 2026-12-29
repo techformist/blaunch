@@ -113,7 +113,9 @@ Settings default_settings(void) {
         .snippet_global_expand = true,
         .snippet_trigger_mode = SNIP_TRIG_IMMEDIATE,
         .snippet_palette_insert = true,
-        .snippet_excluded_apps = L""
+        .snippet_excluded_apps = L"",
+        .show_clock = true,
+        .game_mode = false
     };
 }
 
@@ -271,7 +273,9 @@ bool setup_config(void) {
         "snippet_global_expand=true\r\n"
         "snippet_trigger_mode=immediate\r\n"
         "snippet_palette_insert=true\r\n"
-        "snippet_excluded_apps=\r\n");
+        "snippet_excluded_apps=\r\n"
+        "show_clock=true\r\n"
+        "game_mode=false\r\n");
     bool plugin_cfg = seed_file(g_plugin_cfg_path,
         "# BLaunch plugin configuration.\r\n"
         "# First-party (1P) plugins are built-in, out-of-the-box (OOB), and officially supported.\r\n"
@@ -699,6 +703,8 @@ static bool read_settings_file(Settings *out) {
             wcsncpy(s.snippet_excluded_apps, v, ARRAYSIZE(s.snippet_excluded_apps) - 1);
             s.snippet_excluded_apps[ARRAYSIZE(s.snippet_excluded_apps) - 1] = L'\0';
         }
+        else if (!_wcsicmp(k, L"show_clock")) s.show_clock = parse_bool_val(v, s.show_clock);
+        else if (!_wcsicmp(k, L"game_mode")) s.game_mode = parse_bool_val(v, s.game_mode);
         /* Unknown keys are silently ignored so future/cross-platform options remain safe */
     }
     free(data);
@@ -748,7 +754,9 @@ bool save_settings(const Settings *settings, wchar_t *err, size_t err_cap) {
               wbuf_append_kv_bool(&b, L"snippet_global_expand", settings->snippet_global_expand) &&
               wbuf_append_kv_str(&b, L"snippet_trigger_mode", expander_trigger_mode_name(settings->snippet_trigger_mode)) &&
               wbuf_append_kv_bool(&b, L"snippet_palette_insert", settings->snippet_palette_insert) &&
-              wbuf_append_kv_str(&b, L"snippet_excluded_apps", settings->snippet_excluded_apps);
+              wbuf_append_kv_str(&b, L"snippet_excluded_apps", settings->snippet_excluded_apps) &&
+              wbuf_append_kv_bool(&b, L"show_clock", settings->show_clock) &&
+              wbuf_append_kv_bool(&b, L"game_mode", settings->game_mode);
     if (ok) ok = write_utf8_file_atomic(g_settings_path, b.data);
     free(b.data);
     if (!ok) {
@@ -1000,16 +1008,6 @@ static bool same_key(Hotkey a, Hotkey b) {
     return a.modifiers == b.modifiers && a.key == b.key;
 }
 
-static bool register_keys(const Hotkey candidate[2]) {
-    return RegisterHotKey(g_window, HOT_LAUNCH, candidate[0].modifiers | MOD_NOREPEAT,
-                          candidate[0].key) != FALSE;
-}
-
-static void unregister_keys(void) {
-    UnregisterHotKey(g_window, HOT_LAUNCH);
-    UnregisterHotKey(g_window, HOT_SNIPPETS);
-}
-
 void reload_config(bool startup) {
     reload_themes();
     Settings loaded = default_settings();
@@ -1054,22 +1052,17 @@ void reload_config(bool startup) {
 
     Hotkey candidate[2];
     if (!read_hotkeys(candidate)) {
-        if (startup) g_hotkeys_ok = register_keys(g_keys);
+        if (!startup && g_window) request_tray_sync();
         notify(L"Invalid shortcut configuration. Using the previous shortcuts — update in Settings \u2192 Shortcuts.");
         return;
     }
     if (!startup && g_hotkeys_ok && same_key(g_keys[0], candidate[0]) &&
         same_key(g_keys[1], candidate[1])) return;
-    unregister_keys();
-    g_hotkeys_ok = register_keys(candidate);
-    if (g_hotkeys_ok) {
-        memcpy(g_keys, candidate, sizeof(g_keys));
-    } else {
-        if (!same_key(g_keys[0], candidate[0]) || !same_key(g_keys[1], candidate[1])) {
-            unregister_keys();
-            g_hotkeys_ok = register_keys(g_keys);
-        }
-        notify(L"A global shortcut is unavailable. Change it in Settings \u2192 Shortcuts.");
+    memcpy(g_keys, candidate, sizeof(g_keys));
+    /* Never call RegisterHotKey(NULL, ...) on the main thread before s_tray_hwnd exists;
+       tray_thread_main registers g_keys on WM_CREATE and WM_TRAY_SYNC. */
+    if (!startup && g_window) {
+        request_tray_sync();
     }
 }
 

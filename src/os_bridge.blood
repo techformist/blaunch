@@ -78,6 +78,8 @@ pub const SET_I_SEARCH_ENGINE: i32 = 26
 pub const SET_I_SNIPPET_GLOBAL: i32 = 27
 pub const SET_I_SNIPPET_TRIGGER: i32 = 28
 pub const SET_I_SNIPPET_PALETTE_INSERT: i32 = 29
+pub const SET_I_SHOW_CLOCK: i32 = 30
+pub const SET_I_GAME_MODE: i32 = 31
 
 pub const PLG_FIELD_ID: i32 = 0
 pub const PLG_FIELD_NAME: i32 = 1

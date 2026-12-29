@@ -39,6 +39,111 @@ pub struct AppState {
     pub palette_width: f32 = 660.0
     pub palette_origin: Option<ui.app.Point> = .None
     pub clock_ticks: i32 = 0
+    pub settings_dirty: bool = false
+}
+
+priv struct SettingsSnap {
+    start_with_windows: bool
+    start_hidden_in_tray: bool
+    show_tray_icon: bool
+    always_on_top: bool
+    hide_on_blur: bool
+    open_on_cursor_monitor: bool
+    remember_last_query: bool
+    position_mode: u64
+    search_engine: u64
+    theme_idx: u64
+    window_width: f32
+    opacity: f32
+    backdrop_mode: u64
+    corner_mode: u64
+    max_results: f32
+    show_icons: bool
+    show_subtitles: bool
+    show_badges: bool
+    show_shortcut_hints: bool
+    show_result_numbers: bool
+    show_clock: bool
+    query_delay_ms: f32
+    wrap_selection: bool
+    usage_boost: bool
+    calc_global: bool
+    single_click_launch: bool
+    esc_clears_first: bool
+    compact_empty_query: bool
+    snippet_global_expand: bool
+    snippet_trigger_mode: u64
+    snippet_palette_insert: bool
+}
+
+priv fn take_settings_snap(s: blaunch.settings_ui.SettingsUiState) -> SettingsSnap {
+    SettingsSnap {
+        start_with_windows: s.start_with_windows
+        start_hidden_in_tray: s.start_hidden_in_tray
+        show_tray_icon: s.show_tray_icon
+        always_on_top: s.always_on_top
+        hide_on_blur: s.hide_on_blur
+        open_on_cursor_monitor: s.open_on_cursor_monitor
+        remember_last_query: s.remember_last_query
+        position_mode: s.position_mode
+        search_engine: s.search_engine
+        theme_idx: s.theme_idx
+        window_width: s.window_width
+        opacity: s.opacity
+        backdrop_mode: s.backdrop_mode
+        corner_mode: s.corner_mode
+        max_results: s.max_results
+        show_icons: s.show_icons
+        show_subtitles: s.show_subtitles
+        show_badges: s.show_badges
+        show_shortcut_hints: s.show_shortcut_hints
+        show_result_numbers: s.show_result_numbers
+        show_clock: s.show_clock
+        query_delay_ms: s.query_delay_ms
+        wrap_selection: s.wrap_selection
+        usage_boost: s.usage_boost
+        calc_global: s.calc_global
+        single_click_launch: s.single_click_launch
+        esc_clears_first: s.esc_clears_first
+        compact_empty_query: s.compact_empty_query
+        snippet_global_expand: s.snippet_global_expand
+        snippet_trigger_mode: s.snippet_trigger_mode
+        snippet_palette_insert: s.snippet_palette_insert
+    }
+}
+
+priv fn settings_snap_diff(a: SettingsSnap, b: SettingsSnap) -> bool {
+    a.start_with_windows != b.start_with_windows ||
+    a.start_hidden_in_tray != b.start_hidden_in_tray ||
+    a.show_tray_icon != b.show_tray_icon ||
+    a.always_on_top != b.always_on_top ||
+    a.hide_on_blur != b.hide_on_blur ||
+    a.open_on_cursor_monitor != b.open_on_cursor_monitor ||
+    a.remember_last_query != b.remember_last_query ||
+    a.position_mode != b.position_mode ||
+    a.search_engine != b.search_engine ||
+    a.theme_idx != b.theme_idx ||
+    a.window_width != b.window_width ||
+    a.opacity != b.opacity ||
+    a.backdrop_mode != b.backdrop_mode ||
+    a.corner_mode != b.corner_mode ||
+    a.max_results != b.max_results ||
+    a.show_icons != b.show_icons ||
+    a.show_subtitles != b.show_subtitles ||
+    a.show_badges != b.show_badges ||
+    a.show_shortcut_hints != b.show_shortcut_hints ||
+    a.show_result_numbers != b.show_result_numbers ||
+    a.show_clock != b.show_clock ||
+    a.query_delay_ms != b.query_delay_ms ||
+    a.wrap_selection != b.wrap_selection ||
+    a.usage_boost != b.usage_boost ||
+    a.calc_global != b.calc_global ||
+    a.single_click_launch != b.single_click_launch ||
+    a.esc_clears_first != b.esc_clears_first ||
+    a.compact_empty_query != b.compact_empty_query ||
+    a.snippet_global_expand != b.snippet_global_expand ||
+    a.snippet_trigger_mode != b.snippet_trigger_mode ||
+    a.snippet_palette_insert != b.snippet_palette_insert
 }
 
 priv fn palette_query_id() -> ui.Id {
@@ -179,6 +284,8 @@ priv fn sync_settings_from_os(mut s: AppState) needs { blaunch.os.BLaunchOs } {
     s.settings.snippet_global_expand = blaunch.os.BLaunchOs.setting_get(blaunch.os.SET_I_SNIPPET_GLOBAL) != 0
     s.settings.snippet_trigger_mode = blaunch.os.BLaunchOs.setting_get(blaunch.os.SET_I_SNIPPET_TRIGGER).to_u64()
     s.settings.snippet_palette_insert = blaunch.os.BLaunchOs.setting_get(blaunch.os.SET_I_SNIPPET_PALETTE_INSERT) != 0
+    s.settings.show_clock = blaunch.os.BLaunchOs.setting_get(blaunch.os.SET_I_SHOW_CLOCK) != 0
+    s.settings.game_mode = blaunch.os.BLaunchOs.setting_get(blaunch.os.SET_I_GAME_MODE) != 0
     sync_hotkeys_from_os(mut s)
     mirror_settings_to_ui(mut s)
 }
@@ -201,7 +308,7 @@ priv fn mirror_settings_to_ui(mut s: AppState) {
     s.palette_width = std.num.clamp(s.settings.window_width.to_i32(), 520, 920).to_f32()
 }
 
-priv fn push_settings_to_os(s: AppState) needs { blaunch.os.BLaunchOs } {
+priv fn push_settings_to_os(mut s: AppState) -> bool needs { blaunch.os.BLaunchOs } {
     blaunch.os.BLaunchOs.setting_set(blaunch.os.SET_I_START_WINDOWS, if s.settings.start_with_windows { 1 } else { 0 })
     blaunch.os.BLaunchOs.setting_set(blaunch.os.SET_I_START_HIDDEN, if s.settings.start_hidden_in_tray { 1 } else { 0 })
     blaunch.os.BLaunchOs.setting_set(blaunch.os.SET_I_SHOW_TRAY, if s.settings.show_tray_icon { 1 } else { 0 })
@@ -233,8 +340,20 @@ priv fn push_settings_to_os(s: AppState) needs { blaunch.os.BLaunchOs } {
     blaunch.os.BLaunchOs.setting_set(blaunch.os.SET_I_SNIPPET_GLOBAL, if s.settings.snippet_global_expand { 1 } else { 0 })
     blaunch.os.BLaunchOs.setting_set(blaunch.os.SET_I_SNIPPET_TRIGGER, s.settings.snippet_trigger_mode.to_i32())
     blaunch.os.BLaunchOs.setting_set(blaunch.os.SET_I_SNIPPET_PALETTE_INSERT, if s.settings.snippet_palette_insert { 1 } else { 0 })
+    blaunch.os.BLaunchOs.setting_set(blaunch.os.SET_I_SHOW_CLOCK, if s.settings.show_clock { 1 } else { 0 })
+    blaunch.os.BLaunchOs.setting_set(blaunch.os.SET_I_GAME_MODE, if s.settings.game_mode { 1 } else { 0 })
     let err: [u8; 256] = [0; 256]
-    let _ok = blaunch.os.BLaunchOs.settings_save(mut err)
+    let ok = blaunch.os.BLaunchOs.settings_save(mut err) != 0
+    if ok {
+        s.settings.saved_once = true
+        s.settings.save_error = ""
+    } else {
+        let msg = get_last_msg_or("Could not save settings.ini.")
+        s.settings.saved_once = false
+        s.settings.save_error = msg.clone()
+        blaunch.palette_ui.PaletteState.set_toast(mut s.palette, msg, true)
+    }
+    ok
 }
 
 priv fn load_hits_into_palette(mut s: AppState) needs { blaunch.os.BLaunchOs } {
@@ -632,16 +751,26 @@ priv fn flush_os_requests(mut s: AppState) needs { blaunch.os.BLaunchOs } {
     match move sreq {
         .None => {}
         .ResetDefaults => {
+            s.settings_dirty = false
             blaunch.os.BLaunchOs.settings_reset_defaults()
             sync_settings_from_os(mut s)
+            let _ = push_settings_to_os(mut s)
+            run_query(mut s, s.palette.query.clone(), s.palette.snippets_mode)
         }
         .Save => {
-            push_settings_to_os(s)
+            s.settings_dirty = false
+            let ok = push_settings_to_os(mut s)
             mirror_settings_to_ui(mut s)
-            s.hub_open = false
+            if ok {
+                s.hub_open = false
+            }
             run_query(mut s, s.palette.query.clone(), s.palette.snippets_mode)
         }
         .Close => {
+            if s.settings_dirty {
+                s.settings_dirty = false
+                let _ = push_settings_to_os(mut s)
+            }
             sync_settings_from_os(mut s)
             s.hub_open = false
         }
@@ -735,6 +864,11 @@ priv fn flush_os_requests(mut s: AppState) needs { blaunch.os.BLaunchOs } {
             s.settings.game_mode = enabled
             s.palette.game_mode = enabled
         }
+    }
+
+    if s.settings_dirty {
+        s.settings_dirty = false
+        let _ = push_settings_to_os(mut s)
     }
 
     // 4. Library / Manager requests (inside unified Hub window)
@@ -941,8 +1075,13 @@ priv fn update_app(mut s: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>)
             }
         }
         AppMsg.Settings { msg: sm } => {
+            let before = take_settings_snap(s.settings)
             let sc = ui.Cmds.new<blaunch.settings_ui.SettingsMsg>()
             blaunch.settings_ui.on_settings_msg(mut s.settings, move sm, mut sc)
+            let after = take_settings_snap(s.settings)
+            if settings_snap_diff(before, after) {
+                s.settings_dirty = true
+            }
             mirror_settings_to_ui(mut s)
         }
         AppMsg.Manager { msg: mm } => {

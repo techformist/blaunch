@@ -51,6 +51,8 @@ Settings g_settings = {
     .esc_clears_first = true,
     .compact_empty_query = false,
     .search_engine = SEARCH_ENGINE_GOOGLE,
+    .show_clock = true,
+    .game_mode = false,
 };
 const Theme *g_theme;
 wchar_t g_config_dir[960];

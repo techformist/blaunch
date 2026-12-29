@@ -295,6 +295,8 @@ typedef struct {
     SnippetTriggerMode snippet_trigger_mode;
     bool snippet_palette_insert;
     wchar_t snippet_excluded_apps[512];
+    bool show_clock;
+    bool game_mode;
 } Settings;
 
 typedef enum {
@@ -442,6 +444,7 @@ void set_palette_query(const wchar_t *query, bool select_all);
 void open_palette_settings(int tab);
 void open_palette_manager(int tab);
 void apply_tray_visibility(bool visible);
+void request_tray_sync(void);
 void blaunch_os_begin_window_drag(void);
 int32_t blaunch_os_palette_origin(float width, float height, float *out, size_t cap);
 int32_t blaunch_os_app_icon_rgba(const uint8_t *app_name, size_t name_len,

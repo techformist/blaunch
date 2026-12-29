@@ -91,6 +91,8 @@
 #define SET_I_SNIPPET_GLOBAL 27
 #define SET_I_SNIPPET_TRIGGER 28
 #define SET_I_SNIPPET_PALETTE_INSERT 29
+#define SET_I_SHOW_CLOCK     30
+#define SET_I_GAME_MODE      31
 
 #define PLG_FIELD_ID      0
 #define PLG_FIELD_NAME    1
@@ -148,7 +150,9 @@ static HWND s_tray_hwnd = NULL;
 static bool s_tray_added = false;
 static bool s_tray_v4 = false;
 static bool s_inited = false;
-static bool s_game_mode = false;
+static volatile LONG s_settings_save_pending = 0;
+static bool s_autostart_synced = false;
+static bool s_autostart_last = false;
 static bool s_hotkey_ok[2] = {false, true};
 static DWORD s_hotkey_err[2] = {0, 0};
 static DWORD s_probe_err = 0;
@@ -515,15 +519,19 @@ static void first_line_preview(const wchar_t *src, wchar_t *dst, size_t cap) {
 static bool get_game_mode(void) {
     bool v;
     if (s_ev_lock_init) EnterCriticalSection(&s_ev_lock);
-    v = s_game_mode;
+    v = g_settings.game_mode;
     if (s_ev_lock_init) LeaveCriticalSection(&s_ev_lock);
     return v;
 }
 
 static void set_game_mode(bool enabled) {
     if (s_ev_lock_init) EnterCriticalSection(&s_ev_lock);
-    s_game_mode = enabled;
+    g_settings.game_mode = enabled;
     if (s_ev_lock_init) LeaveCriticalSection(&s_ev_lock);
+}
+
+void request_tray_sync(void) {
+    if (s_tray_hwnd) PostMessageW(s_tray_hwnd, WM_TRAY_SYNC, 0, 0);
 }
 
 static HWND focused_child_os(DWORD thread) {
@@ -1052,6 +1060,7 @@ static void tray_show_menu(HWND hwnd) {
         case MENU_OPEN_SNIPPETS_BR: push_event(EV_OPEN_SNIPPETS, 0); break;
         case MENU_GAME_MODE:
             set_game_mode(!game_mode);
+            InterlockedExchange(&s_settings_save_pending, 1);
             tray_register_hotkeys(hwnd);
             expander_update_hook();
             tray_update_tip(hwnd);
@@ -1584,6 +1593,12 @@ int32_t blaunch_os_poll_event(int32_t *out_arg, size_t out_arg_len) {
         }
         LeaveCriticalSection(&s_ev_lock);
     }
+    if (InterlockedExchange(&s_settings_save_pending, 0) != 0) {
+        wchar_t err[256] = {0};
+        if (!save_settings(&g_settings, err, ARRAYSIZE(err))) {
+            set_last_msg_w(err);
+        }
+    }
     if (kind == EV_INDEX_READY) {
         finish_scan(true);
     } else if (kind == EV_ICON_READY) {
@@ -2072,6 +2087,8 @@ int32_t blaunch_os_setting_get(int32_t key) {
         case SET_I_SNIPPET_GLOBAL: return g_settings.snippet_global_expand ? 1 : 0;
         case SET_I_SNIPPET_TRIGGER: return (int32_t)g_settings.snippet_trigger_mode;
         case SET_I_SNIPPET_PALETTE_INSERT: return g_settings.snippet_palette_insert ? 1 : 0;
+        case SET_I_SHOW_CLOCK:     return g_settings.show_clock ? 1 : 0;
+        case SET_I_GAME_MODE:      return get_game_mode() ? 1 : 0;
         default: return 0;
     }
 }
@@ -2114,6 +2131,8 @@ void blaunch_os_setting_set(int32_t key, int32_t val) {
         case SET_I_SNIPPET_GLOBAL: g_settings.snippet_global_expand = (val != 0); break;
         case SET_I_SNIPPET_TRIGGER: g_settings.snippet_trigger_mode = (SnippetTriggerMode)blaunch_clamp_int(val, 0, 4); break;
         case SET_I_SNIPPET_PALETTE_INSERT: g_settings.snippet_palette_insert = (val != 0); break;
+        case SET_I_SHOW_CLOCK:     g_settings.show_clock = (val != 0); break;
+        case SET_I_GAME_MODE:      set_game_mode(val != 0); break;
         default: break;
     }
 }
@@ -2125,8 +2144,13 @@ int32_t blaunch_os_settings_save(uint8_t *out_err, size_t err_len) {
         wide_to_u8(err, out_err, err_len);
         return 0;
     }
-    platform_set_autostart(g_settings.start_with_windows, err, ARRAYSIZE(err));
-    if (s_tray_hwnd) PostMessageW(s_tray_hwnd, WM_TRAY_SYNC, 0, 0);
+    if (!s_autostart_synced || s_autostart_last != g_settings.start_with_windows) {
+        if (platform_set_autostart(g_settings.start_with_windows, err, ARRAYSIZE(err))) {
+            s_autostart_synced = true;
+            s_autostart_last = g_settings.start_with_windows;
+        }
+    }
+    request_tray_sync();
     set_last_msg_w(L"Settings saved.");
     return 1;
 }
@@ -2711,7 +2735,11 @@ int32_t blaunch_os_game_mode_get(void) {
 
 void blaunch_os_game_mode_set(int32_t enabled) {
     set_game_mode(enabled != 0);
-    if (s_tray_hwnd) PostMessageW(s_tray_hwnd, WM_TRAY_SYNC, 0, 0);
+    wchar_t err[256] = {0};
+    if (!save_settings(&g_settings, err, ARRAYSIZE(err))) {
+        set_last_msg_w(err);
+    }
+    request_tray_sync();
 }
 
 // Win32 shim: native drag loop for borderless FloatingPanel palette window.
