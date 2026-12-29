@@ -6,6 +6,7 @@ Package {
         icon: "assets/blaunch.ico"
         product: "BLaunch"
         description: "BLaunch"
+        copyright: "Copyright (c) 2026 techformist"
     }
     ffi: Ffi {
         symbols: [

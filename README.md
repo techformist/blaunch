@@ -276,3 +276,7 @@ blood build -o build\BLaunch.exe
   [Flux Launcher](docs/flux-comparison.md).
 - **[Contributor & Agent Guidelines](AGENTS.md)** — Architecture conventions,
   security boundaries, and verification checklist.
+
+## License
+
+BLaunch is licensed under the [MIT License](LICENSE).
