@@ -21,28 +21,22 @@ pub const EV_ICON_READY: i32 = 12
 
 pub const APP_ICON_PX: i32 = 48
 
-pub const HIT_FIELD_TITLE: i32 = 0
-pub const HIT_FIELD_SUBTITLE: i32 = 1
-pub const HIT_FIELD_BADGE: i32 = 2
-pub const HIT_FIELD_INITIAL: i32 = 3
-pub const HIT_FIELD_AUTOCOMPLETE: i32 = 4
-pub const HIT_FIELD_EXPANSION: i32 = 5
-pub const HIT_FIELD_TARGET: i32 = 6
+pub const HOTKEY_STATUS_FAILED: i32 = 0
+pub const HOTKEY_STATUS_ACTIVE: i32 = 1
+pub const HOTKEY_STATUS_PAUSED_GAME_MODE: i32 = 2
 
 pub const HIT_KIND_APP: i32 = 0
 pub const HIT_KIND_COMMAND: i32 = 1
 pub const HIT_KIND_SNIPPET: i32 = 2
-pub const HIT_KIND_ADHOC: i32 = 3
 pub const HIT_KIND_PLUGIN: i32 = 4
 
-pub const HIT_FLAG_SELECTED_HINT: i32 = 1
 pub const HIT_FLAG_NOOP: i32 = 2
 pub const HIT_FLAG_CALC_HERO: i32 = 4
 pub const HIT_FLAG_MONO: i32 = 8
 pub const HIT_FLAG_HAS_SWATCH: i32 = 16
-pub const HIT_FLAG_IS_RECENT: i32 = 32
 pub const HIT_FLAG_CAN_EDIT: i32 = 64
 pub const HIT_FLAG_CAN_ADMIN: i32 = 128
+pub const HIT_FLAG_PINNED: i32 = 256
 
 pub const CAT_COMMANDS: i32 = 0
 pub const CAT_SNIPPETS: i32 = 1
@@ -52,15 +46,8 @@ pub const SET_I_THEME: i32 = 0
 pub const SET_I_START_WINDOWS: i32 = 1
 pub const SET_I_START_HIDDEN: i32 = 2
 pub const SET_I_SHOW_TRAY: i32 = 3
-pub const SET_I_TOP_MOST: i32 = 4
-pub const SET_I_HIDE_BLUR: i32 = 5
-pub const SET_I_CURSOR_MON: i32 = 6
-pub const SET_I_REMEMBER_QUERY: i32 = 7
 pub const SET_I_MAX_RESULTS: i32 = 8
 pub const SET_I_WIDTH: i32 = 9
-pub const SET_I_OPACITY: i32 = 10
-pub const SET_I_BACKDROP: i32 = 11
-pub const SET_I_CORNERS: i32 = 12
 pub const SET_I_POSITION: i32 = 13
 pub const SET_I_DELAY_MS: i32 = 14
 pub const SET_I_WRAP_SEL: i32 = 15
@@ -72,14 +59,15 @@ pub const SET_I_SHOW_NUMBERS: i32 = 20
 pub const SET_I_CALC_GLOBAL: i32 = 21
 pub const SET_I_USAGE_BOOST: i32 = 22
 pub const SET_I_SINGLE_CLICK: i32 = 23
-pub const SET_I_ESC_CLEARS: i32 = 24
 pub const SET_I_COMPACT_EMPTY: i32 = 25
 pub const SET_I_SEARCH_ENGINE: i32 = 26
 pub const SET_I_SNIPPET_GLOBAL: i32 = 27
 pub const SET_I_SNIPPET_TRIGGER: i32 = 28
 pub const SET_I_SNIPPET_PALETTE_INSERT: i32 = 29
-pub const SET_I_SHOW_CLOCK: i32 = 30
 pub const SET_I_GAME_MODE: i32 = 31
+pub const SET_I_CLEAR_POS: i32 = 32
+
+pub const SET_S_SNIPPET_EXCLUDED: i32 = 0
 
 pub const PLG_FIELD_ID: i32 = 0
 pub const PLG_FIELD_NAME: i32 = 1
@@ -103,19 +91,13 @@ pub extern service BLaunchOs {
     fn reload_all() -> () = "blaunch_os_reload_all";
     fn open_config_dir() -> () = "blaunch_os_open_config_dir";
     fn refresh_apps() -> () = "blaunch_os_refresh_apps";
-    fn is_indexing() -> i32 = "blaunch_os_is_indexing";
+    fn set_wake_hwnd(hwnd: u64) -> () = "blaunch_os_set_wake_hwnd";
 
     // Query & results (UTF-8 buffers).
     fn query(raw_utf8: [u8], snippets_mode: i32, query_gen: u32) -> i32 = "blaunch_os_query";
     fn query_has_async() -> i32 = "blaunch_os_query_has_async";
     fn take_async(query_gen: u32) -> i32 = "blaunch_os_take_async";
-    fn hit_count() -> i32 = "blaunch_os_hit_count";
-    fn hit_is_recent_section() -> i32 = "blaunch_os_hit_is_recent_section";
-    fn hit_kind(idx: i32) -> i32 = "blaunch_os_hit_kind";
-    fn hit_flags(idx: i32) -> i32 = "blaunch_os_hit_flags";
-    fn hit_swatch_rgb(idx: i32) -> u32 = "blaunch_os_hit_swatch_rgb";
-    fn hit_match_span(idx: i32, mut out_start_len: [i32]) -> i32 = "blaunch_os_hit_match_span";
-    fn hit_field(idx: i32, field: i32, mut out: [u8]) -> i32 = "blaunch_os_hit_field";
+    fn hits_pack(max_rows: i32, mut out: [u8], mut out_meta: [i32]) -> i32 = "blaunch_os_hits_pack";
     fn hit_execute(idx: i32, as_admin: i32, mut out_msg: [u8]) -> i32 = "blaunch_os_hit_execute";
     fn hit_copy(idx: i32, target_only: i32, mut out_msg: [u8]) -> i32 = "blaunch_os_hit_copy";
     fn hit_open_location(idx: i32, mut out_msg: [u8]) -> i32 = "blaunch_os_hit_open_location";
@@ -124,17 +106,20 @@ pub extern service BLaunchOs {
     fn hit_context_field(idx: i32, cidx: i32, field: i32, mut out: [u8]) -> i32 = "blaunch_os_hit_context_field";
     fn hit_context_exec(idx: i32, cidx: i32, mut out_msg: [u8]) -> i32 = "blaunch_os_hit_context_exec";
 
-    // Settings (int/bool key-value + persistence).
+    // Settings (int/bool/string key-value + persistence).
     fn setting_get(key: i32) -> i32 = "blaunch_os_setting_get";
     fn setting_set(key: i32, val: i32) -> () = "blaunch_os_setting_set";
+    fn setting_str_get(key: i32, mut out: [u8]) -> i32 = "blaunch_os_setting_str_get";
+    fn setting_str_set(key: i32, val: [u8]) -> () = "blaunch_os_setting_str_set";
     fn settings_save(mut out_err: [u8]) -> i32 = "blaunch_os_settings_save";
     fn settings_reset_defaults() -> () = "blaunch_os_settings_reset_defaults";
     fn hotkey_display(slot: i32, mut out: [u8]) -> i32 = "blaunch_os_hotkey_display";
     fn hotkey_set(slot: i32, text: [u8], mut out_err: [u8]) -> i32 = "blaunch_os_hotkey_set";
     fn hotkey_ok(slot: i32) -> i32 = "blaunch_os_hotkey_ok";
+    // Returns HOTKEY_STATUS_* (0=failed, 1=active, 2=paused by Game Mode); writes Windows error to out_err[0] on failure.
+    fn hotkey_status(slot: i32, mut out_err: [i32]) -> i32 = "blaunch_os_hotkey_status";
     fn clear_history() -> () = "blaunch_os_clear_history";
     fn clear_usage() -> () = "blaunch_os_clear_usage";
-    fn clock_text(mut out: [u8]) -> i32 = "blaunch_os_clock_text";
     fn game_mode_get() -> i32 = "blaunch_os_game_mode_get";
     fn game_mode_set(enabled: i32) -> () = "blaunch_os_game_mode_set";
     fn begin_window_drag() -> () = "blaunch_os_begin_window_drag";
@@ -167,13 +152,20 @@ pub extern service BLaunchOs {
     fn plugin_remove(idx: i32, mut out_err: [u8]) -> i32 = "blaunch_os_plugin_remove";
 
     // Modern OS file/folder pickers & clipboard.
-    // Note: ui.desktop is blocked on Blood 0.0.25 Windows (verifier rejects win/desktop_win.c
+    // Note: ui.desktop is still blocked on Blood 0.0.27 Windows (native link rejects win/desktop_win.c
     // with "inline assembly keyword `__asm__` is not allowed on MSVC x86 targets").
     fn pick_file(mut out: [u8]) -> i32 = "blaunch_os_pick_file";
     fn pick_folder(mut out: [u8]) -> i32 = "blaunch_os_pick_folder";
     fn pick_zip(mut out: [u8]) -> i32 = "blaunch_os_pick_zip";
     fn copy_text(text: [u8]) -> i32 = "blaunch_os_copy_text";
+    fn open_url(url: [u8]) -> i32 = "blaunch_os_open_url";
 
     // Returns 1=ready (pixels written), 0=queued/pending, -1=failed/unavailable.
     fn app_icon_rgba(app_name: [u8], mut out_rgba: [u8]) -> i32 = "blaunch_os_app_icon_rgba";
+
+    // Per-item Pin/Hide overrides keyed by stable identity (0=clear, 1=pin, 2=hide).
+    fn override_set(stable_id: [u8], mode: i32, label: [u8]) -> i32 = "blaunch_os_override_set";
+    fn override_count() -> i32 = "blaunch_os_override_count";
+    fn override_field(idx: i32, field: i32, mut out: [u8]) -> i32 = "blaunch_os_override_field";
+    fn override_clear() -> () = "blaunch_os_override_clear";
 }

@@ -11,35 +11,23 @@ pub struct ThemeMeta {
     pub accent_colorref: u32 // Win32 COLORREF (0x00BBGGRR)
 }
 
+// 10 curated built-in themes (6 Dark + 4 Light), kept in exact index sync with
+// blaunch.ui_theme (src/ui_theme.blood) and ThemeId (native/blaunch.h).
+// Community palettes adapted under MIT License: Nord, Catppuccin, Tokyo Night,
+// Solarized Light, and Rosé Pine Dawn.
 pub fn builtin_themes() -> Vec<ThemeMeta> {
     [
-        ThemeMeta { key: "blood", label: "Blood", is_dark: true, is_custom: false, accent_colorref: 0x004E34F0u32 },
-        ThemeMeta { key: "charcoal", label: "Charcoal", is_dark: true, is_custom: false, accent_colorref: 0x00F2EBE8u32 },
-        ThemeMeta { key: "black", label: "Black", is_dark: true, is_custom: false, accent_colorref: 0x00FFFFFFu32 },
-        ThemeMeta { key: "white", label: "White", is_dark: false, is_custom: false, accent_colorref: 0x00161212u32 },
-        ThemeMeta { key: "light", label: "Light", is_dark: false, is_custom: false, accent_colorref: 0x003A1ED6u32 },
+        ThemeMeta { key: "blood", label: "Obsidian Crimson", is_dark: true, is_custom: false, accent_colorref: 0x002626DCu32 },
+        ThemeMeta { key: "charcoal", label: "Graphite Slate", is_dark: true, is_custom: false, accent_colorref: 0x00FF9B5Eu32 },
+        ThemeMeta { key: "black", label: "Midnight OLED", is_dark: true, is_custom: false, accent_colorref: 0x002626DCu32 },
+        ThemeMeta { key: "nord", label: "Nord", is_dark: true, is_custom: false, accent_colorref: 0x00D0C088u32 },
+        ThemeMeta { key: "catppuccin-mocha", label: "Catppuccin Mocha", is_dark: true, is_custom: false, accent_colorref: 0x00F7A6CBu32 },
+        ThemeMeta { key: "tokyo-night", label: "Tokyo Night", is_dark: true, is_custom: false, accent_colorref: 0x00F7A27Au32 },
+        ThemeMeta { key: "light", label: "Paper Light", is_dark: false, is_custom: false, accent_colorref: 0x002626DCu32 },
+        ThemeMeta { key: "catppuccin-latte", label: "Catppuccin Latte", is_dark: false, is_custom: false, accent_colorref: 0x00EF3988u32 },
+        ThemeMeta { key: "solarized-light", label: "Solarized Light", is_dark: false, is_custom: false, accent_colorref: 0x00D28B26u32 },
+        ThemeMeta { key: "rose-pine-dawn", label: "Rosé Pine Dawn", is_dark: false, is_custom: false, accent_colorref: 0x007A63B4u32 },
     ]
-}
-
-priv fn write_str_to_u16(s: str, mut out: [u16]) -> u32 {
-    if out.is_empty() { return 0u32 }
-    let max_w = out.len() - 1u64
-    let pos: u64 = 0u64
-    for ch in s.chars() {
-        if ch <= 0xFFFFu32 {
-            if pos >= max_w { break }
-            out[pos] = ch.to_u16()
-            pos = pos + 1u64
-        } else {
-            if pos + 1u64 >= max_w { break }
-            let u = ch - 0x10000u32
-            out[pos] = (0xD800u32 + (u / 1024u32)).to_u16()
-            out[pos + 1u64] = (0xDC00u32 + (u % 1024u32)).to_u16()
-            pos = pos + 2u64
-        }
-    }
-    out[pos] = 0u16
-    pos.to_u32()
 }
 
 priv fn utf8_to_u16_vec(s: str) -> Vec<u16> {
@@ -188,45 +176,99 @@ pub fn parse_theme_json_meta(json_utf8: [u8], stem: str) -> Option<ThemeMeta> {
     })
 }
 
-@export("blaunch_builtin_theme_count")
-pub fn builtin_theme_count_c() -> i32 {
-    builtin_themes().len().to_i32()
+pub const MAX_CUSTOM_THEME_BYTES: u64 = 131072u64
+
+pub fn load_custom_themes_fs(dir: str, max_themes: u64) -> Vec<ThemeMeta> needs { std.sys.Fs } {
+    let out: Vec<ThemeMeta> = []
+    if dir.is_empty() || max_themes == 0u64 { return out }
+    let exists = std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => return out }
+    if !exists { return out }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return out }
+    for i in 0..entries.len() {
+        if out.len() >= max_themes { break }
+        let e = entries[i]
+        match e.kind {
+            .File => {}
+            .Dir | .Symlink | .Other => { continue }
+        }
+        let lower_name = std.text.ascii_lower_str(e.name)
+        if !lower_name.ends_with(".json") || e.name.len() <= 5u64 { continue }
+        let stem = e.name[0..e.name.len() - 5u64].clone()
+        let path = std.path.join(dir, e.name)
+        let bytes = std.sys.Fs.read_regular_bounded(path, MAX_CUSTOM_THEME_BYTES) catch {
+            std.sys.IoError { .. } => continue
+        }
+        if parse_theme_json_meta(bytes.view_of(), stem) is .Some(meta) {
+            out.push(move meta)
+        }
+    }
+    std.sort.sort_by_key(mut out) { t => t.key.clone() }
+    out
 }
 
-@export("blaunch_builtin_theme_info")
-pub fn builtin_theme_info_c(
-    idx: i32,
-    mut key_out: [u16],
-    mut label_out: [u16],
-    mut out_dark_accent: [u32],
-) -> i32 {
-    let list = builtin_themes()
-    if idx < 0 || idx.to_u64() >= list.len() { return 0 }
-    let t = list[idx.to_u64()]
-    write_str_to_u16(t.key, mut key_out)
-    write_str_to_u16(t.label, mut label_out)
-    if out_dark_accent.len() >= 2u64 {
-        out_dark_accent[0] = if t.is_dark { 1u32 } else { 0u32 }
-        out_dark_accent[1] = t.accent_colorref
+pub fn load_all_themes_fs(themes_dir: str, max_themes: u64) -> Vec<ThemeMeta> needs { std.sys.Fs } {
+    let out = builtin_themes()
+    if out.len() >= max_themes {
+        return out.slice(0u64, max_themes)
     }
-    1
+    let custom = load_custom_themes_fs(themes_dir, max_themes - out.len())
+    for i in 0..custom.len() {
+        out.push(custom[i].clone())
+    }
+    out
 }
 
-@export("blaunch_parse_theme_json")
-pub fn parse_theme_json_c(
-    json_utf8: [u8],
-    stem_utf8: [u8],
-    mut key_out: [u16],
-    mut label_out: [u16],
-    mut out_dark_accent: [u32],
-) -> i32 {
-    let stem = std.text.from_utf8_lossy(stem_utf8)
-    let .Some(meta) = parse_theme_json_meta(json_utf8, stem) else { return 0 }
-    write_str_to_u16(meta.key, mut key_out)
-    write_str_to_u16(meta.label, mut label_out)
-    if out_dark_accent.len() >= 2u64 {
-        out_dark_accent[0] = if meta.is_dark { 1u32 } else { 0u32 }
-        out_dark_accent[1] = meta.accent_colorref
+priv fn push_u16_str(mut out: [u16], mut pos: u64, s: str) -> u64 {
+    if out.is_empty() || pos >= out.len() - 1u64 { return pos }
+    let max_w = out.len() - 1u64
+    for ch in s.chars() {
+        if ch <= 0xFFFFu32 {
+            if pos >= max_w { break }
+            out[pos] = ch.to_u16()
+            pos = pos + 1u64
+        } else {
+            if pos + 1u64 >= max_w { break }
+            let u = ch - 0x10000u32
+            out[pos] = (0xD800u32 + (u / 1024u32)).to_u16()
+            out[pos + 1u64] = (0xDC00u32 + (u % 1024u32)).to_u16()
+            pos = pos + 2u64
+        }
     }
-    1
+    pos
+}
+
+// Loads all built-in + custom JSON themes into packed UTF-16 records (`key\x1Flabel\x1E`)
+// and `meta_out` pairs (`[flags, accent_colorref]`, flags: bit0=is_dark, bit1=is_custom).
+// Returns total theme count written.
+@export("blaunch_load_themes_all")
+pub fn load_themes_all_c(
+    themes_dir_u8: [u8],
+    max_themes: i32,
+    mut text_out: [u16],
+    mut meta_out: [u32],
+) -> i32 {
+    if !text_out.is_empty() { text_out[0] = 0u16 }
+    if max_themes <= 0 { return 0 }
+    let dir = std.text.from_utf8_lossy(themes_dir_u8)
+    let themes = provide { std.sys.SystemFs } { load_all_themes_fs(dir, max_themes.to_u64()) }
+    let pos: u64 = 0u64
+    let written: u64 = 0u64
+    for i in 0..themes.len() {
+        if (i + 1u64) * 2u64 > meta_out.len() { break }
+        if text_out.len() <= pos + 4u64 { break }
+        let t = themes[i]
+        pos = push_u16_str(mut text_out, mut pos, t.key)
+        if pos + 1u64 < text_out.len() { text_out[pos] = 0x1Fu16; pos = pos + 1u64 }
+        pos = push_u16_str(mut text_out, mut pos, t.label)
+        if pos + 1u64 < text_out.len() { text_out[pos] = 0x1Eu16; pos = pos + 1u64 }
+        let flags: u32 = (if t.is_dark { 1u32 } else { 0u32 }) + (if t.is_custom { 2u32 } else { 0u32 })
+        meta_out[i * 2u64] = flags
+        meta_out[i * 2u64 + 1u64] = t.accent_colorref
+        written = written + 1u64
+    }
+    if !text_out.is_empty() {
+        let end = std.num.min(pos, text_out.len() - 1u64)
+        text_out[end] = 0u16
+    }
+    written.to_i32()
 }

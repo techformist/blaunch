@@ -455,16 +455,16 @@ priv fn p1_dev_epoch_rows(raw: str) -> Vec<P1Row> {
     let rows: Vec<P1Row> = []
     let t = raw.trim()
     if t.is_empty() {
-        rows.push(p1_copy_row("Usage: dev epoch <unix_ts>", "Convert Unix seconds or milliseconds to ISO-8601 UTC", "EPOCH", "dev epoch 1735689600", 30000, P1_FLAG_MONO))
+        rows.push(p1_copy_row(move P1RowText { title: "Usage: dev epoch <unix_ts>", subtitle: "Convert Unix seconds or milliseconds to ISO-8601 UTC", badge: "EPOCH" }, "dev epoch 1735689600", 30000, P1_FLAG_MONO))
         return rows
     }
     let ts = std.num.parse_i64(t) catch {
         Malformed { .. } => {
-            rows.push(p1_copy_row("Invalid timestamp", "Expected integer Unix seconds or milliseconds", "EPOCH", t, 30000, P1_FLAG_MONO))
+            rows.push(p1_copy_row(move P1RowText { title: "Invalid timestamp", subtitle: "Expected integer Unix seconds or milliseconds", badge: "EPOCH" }, move t, 30000, P1_FLAG_MONO))
             return rows
         }
         std.Overflow { .. } => {
-            rows.push(p1_copy_row("Timestamp out of range", "Integer overflow while parsing Unix timestamp", "EPOCH", t, 30000, P1_FLAG_MONO))
+            rows.push(p1_copy_row(move P1RowText { title: "Timestamp out of range", subtitle: "Integer overflow while parsing Unix timestamp", badge: "EPOCH" }, move t, 30000, P1_FLAG_MONO))
             return rows
         }
     }
@@ -477,29 +477,29 @@ priv fn p1_dev_epoch_rows(raw: str) -> Vec<P1Row> {
             ms += 1000
         }
         if p1_dev_format_iso_utc(secs, ms, true, true) is .Some(iso_ms) {
-            rows.push(p1_copy_row(iso_ms.clone(), "ISO-8601 UTC (from milliseconds)", "EPOCH", iso_ms, 46000, P1_FLAG_MONO))
+            rows.push(p1_copy_row(move P1RowText { title: iso_ms.clone(), subtitle: "ISO-8601 UTC (from milliseconds)", badge: "EPOCH" }, move iso_ms, 46000, P1_FLAG_MONO))
         } else {
-            rows.push(p1_copy_row("Timestamp out of supported range", "Cannot format date safely", "EPOCH", t, 30000, P1_FLAG_MONO))
+            rows.push(p1_copy_row(move P1RowText { title: "Timestamp out of supported range", subtitle: "Cannot format date safely", badge: "EPOCH" }, move t, 30000, P1_FLAG_MONO))
             return rows
         }
         if p1_dev_format_iso_utc(secs, 0, false, true) is .Some(iso_s) {
-            rows.push(p1_copy_row(iso_s.clone(), "ISO-8601 UTC (seconds)", "EPOCH", iso_s, 45000, P1_FLAG_MONO))
+            rows.push(p1_copy_row(move P1RowText { title: iso_s.clone(), subtitle: "ISO-8601 UTC (seconds)", badge: "EPOCH" }, move iso_s, 45000, P1_FLAG_MONO))
         }
         let secs_s = "$secs"
-        rows.push(p1_copy_row(secs_s.clone(), "Unix timestamp in seconds", "EPOCH", secs_s, 44000, P1_FLAG_MONO))
+        rows.push(p1_copy_row(move P1RowText { title: secs_s.clone(), subtitle: "Unix timestamp in seconds", badge: "EPOCH" }, move secs_s, 44000, P1_FLAG_MONO))
     } else {
         if p1_dev_format_iso_utc(ts, 0, false, true) is .Some(iso_s) {
-            rows.push(p1_copy_row(iso_s.clone(), "ISO-8601 UTC (from seconds)", "EPOCH", iso_s, 46000, P1_FLAG_MONO))
+            rows.push(p1_copy_row(move P1RowText { title: iso_s.clone(), subtitle: "ISO-8601 UTC (from seconds)", badge: "EPOCH" }, move iso_s, 46000, P1_FLAG_MONO))
         } else {
-            rows.push(p1_copy_row("Timestamp out of supported range", "Cannot format date safely", "EPOCH", t, 30000, P1_FLAG_MONO))
+            rows.push(p1_copy_row(move P1RowText { title: "Timestamp out of supported range", subtitle: "Cannot format date safely", badge: "EPOCH" }, move t, 30000, P1_FLAG_MONO))
             return rows
         }
         if p1_dev_format_iso_utc(ts, 0, false, false) is .Some(human) {
-            rows.push(p1_copy_row(human.clone(), "UTC date and time", "EPOCH", human, 45000, P1_FLAG_MONO))
+            rows.push(p1_copy_row(move P1RowText { title: human.clone(), subtitle: "UTC date and time", badge: "EPOCH" }, move human, 45000, P1_FLAG_MONO))
         }
         if ts >= -9000000000000000 && ts <= 9000000000000000 {
             let ms_s = "${ts * 1000}"
-            rows.push(p1_copy_row(ms_s.clone(), "Unix timestamp in milliseconds", "EPOCH", ms_s, 44000, P1_FLAG_MONO))
+            rows.push(p1_copy_row(move P1RowText { title: ms_s.clone(), subtitle: "Unix timestamp in milliseconds", badge: "EPOCH" }, move ms_s, 44000, P1_FLAG_MONO))
         }
     }
     rows
@@ -537,9 +537,9 @@ priv fn p1_dev_uuid_rows(seed: u64) -> Vec<P1Row> {
     let compact = p1_dev_format_uuid(bytes, false, false)
 
     let rows: Vec<P1Row> = []
-    rows.push(p1_copy_row(lower.clone(), "UUID v4 (lowercase, RFC 4122)", "UUID", lower, 46000, P1_FLAG_MONO))
-    rows.push(p1_copy_row(upper.clone(), "UUID v4 (uppercase)", "UUID", upper, 45000, P1_FLAG_MONO))
-    rows.push(p1_copy_row(compact.clone(), "UUID v4 (compact, no dashes)", "UUID", compact, 44000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: lower.clone(), subtitle: "UUID v4 (lowercase, RFC 4122)", badge: "UUID" }, move lower, 46000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: upper.clone(), subtitle: "UUID v4 (uppercase)", badge: "UUID" }, move upper, 45000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: compact.clone(), subtitle: "UUID v4 (compact, no dashes)", badge: "UUID" }, move compact, 44000, P1_FLAG_MONO))
     rows
 }
 
@@ -574,9 +574,9 @@ priv fn p1_dev_fnv_rows(text: str) -> Vec<P1Row> {
     let stats = "$n_bytes bytes, $n_chars chars, $n_words words, $n_lines lines"
 
     let rows: Vec<P1Row> = []
-    rows.push(p1_copy_row(h32.clone(), "FNV-1a 32-bit checksum (non-cryptographic)", "FNV", h32, 46000, P1_FLAG_MONO))
-    rows.push(p1_copy_row(h64.clone(), "FNV-1a 64-bit checksum (non-cryptographic)", "FNV", h64, 45000, P1_FLAG_MONO))
-    rows.push(p1_copy_row(stats.clone(), "Input length and text statistics", "STAT", stats, 44000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: h32.clone(), subtitle: "FNV-1a 32-bit checksum (non-cryptographic)", badge: "FNV" }, move h32, 46000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: h64.clone(), subtitle: "FNV-1a 64-bit checksum (non-cryptographic)", badge: "FNV" }, move h64, 45000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: stats.clone(), subtitle: "Input length and text statistics", badge: "STAT" }, move stats, 44000, P1_FLAG_MONO))
     rows
 }
 
@@ -622,7 +622,7 @@ priv fn p1_dev_push_jwt_claim_row(mut rows: Vec<P1Row>, json_bytes: [u8], key: s
     if p1_dev_try_claim_u64(json_bytes, key) is .Some(val) {
         if val <= 253402300799u64 {
             if p1_dev_format_iso_utc(val.to_i64(), 0, false, true) is .Some(iso) {
-                rows.push(p1_copy_row(iso.clone(), "Claim $key (unverified) — Unix $val", "JWT", iso, score, P1_FLAG_MONO))
+                rows.push(p1_copy_row(move P1RowText { title: iso.clone(), subtitle: "Claim $key (unverified) — Unix $val", badge: "JWT" }, move iso, score, P1_FLAG_MONO))
             }
         }
     }
@@ -632,20 +632,20 @@ priv fn p1_dev_jwt_rows(raw: str) -> Vec<P1Row> {
     let rows: Vec<P1Row> = []
     let t = raw.trim()
     if t.is_empty() {
-        rows.push(p1_copy_row("Usage: dev jwt <token>", "Decode JWT header and payload (no signature verification)", "JWT", "dev jwt ", 30000, P1_FLAG_MONO))
+        rows.push(p1_copy_row(move P1RowText { title: "Usage: dev jwt <token>", subtitle: "Decode JWT header and payload (no signature verification)", badge: "JWT" }, "dev jwt ", 30000, P1_FLAG_MONO))
         return rows
     }
     let parts = t.split(".")
     if parts.len() != 3u64 {
-        rows.push(p1_copy_row("Invalid JWT format", "Expected 3 dot-separated base64url segments", "JWT", t, 30000, P1_FLAG_MONO))
+        rows.push(p1_copy_row(move P1RowText { title: "Invalid JWT format", subtitle: "Expected 3 dot-separated base64url segments", badge: "JWT" }, move t, 30000, P1_FLAG_MONO))
         return rows
     }
     let .Some(hdr_bytes) = p1_dev_b64_decode_str(parts[0]) else {
-        rows.push(p1_copy_row("Invalid JWT header encoding", "Segment 1 is not valid base64url", "JWT", t, 30000, P1_FLAG_MONO))
+        rows.push(p1_copy_row(move P1RowText { title: "Invalid JWT header encoding", subtitle: "Segment 1 is not valid base64url", badge: "JWT" }, move t, 30000, P1_FLAG_MONO))
         return rows
     }
     let .Some(pay_bytes) = p1_dev_b64_decode_str(parts[1]) else {
-        rows.push(p1_copy_row("Invalid JWT payload encoding", "Segment 2 is not valid base64url", "JWT", t, 30000, P1_FLAG_MONO))
+        rows.push(p1_copy_row(move P1RowText { title: "Invalid JWT payload encoding", subtitle: "Segment 2 is not valid base64url", badge: "JWT" }, move t, 30000, P1_FLAG_MONO))
         return rows
     }
     let hdr_raw = std.text.from_utf8_lossy(hdr_bytes.view_of())
@@ -655,8 +655,8 @@ priv fn p1_dev_jwt_rows(raw: str) -> Vec<P1Row> {
     let hdr_mini = p1_dev_json_minify(hdr_raw)
     let pay_mini = p1_dev_json_minify(pay_raw)
 
-    rows.push(p1_copy_row(pay_mini, "Decoded payload (unverified — signature NOT checked)", "JWT", pay_pretty, 46000, P1_FLAG_MONO))
-    rows.push(p1_copy_row(hdr_mini, "Decoded header (unverified)", "JWT", hdr_pretty, 45000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: pay_mini, subtitle: "Decoded payload (unverified — signature NOT checked)", badge: "JWT" }, move pay_pretty, 46000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: hdr_mini, subtitle: "Decoded header (unverified)", badge: "JWT" }, move hdr_pretty, 45000, P1_FLAG_MONO))
 
     p1_dev_push_jwt_claim_row(mut rows, pay_bytes.view_of(), "exp", 44500)
     p1_dev_push_jwt_claim_row(mut rows, pay_bytes.view_of(), "iat", 44200)
@@ -668,7 +668,7 @@ priv fn p1_dev_jwt_rows(raw: str) -> Vec<P1Row> {
     } else {
         "Signature NOT verified ($sig_len base64url chars)"
     }
-    rows.push(p1_copy_row(parts[2].clone(), sig_note, "JWT", parts[2].clone(), 43000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: parts[2].clone(), subtitle: sig_note, badge: "JWT" }, move parts[2].clone(), 43000, P1_FLAG_MONO))
     rows
 }
 
@@ -677,14 +677,14 @@ priv fn p1_dev_jwt_rows(raw: str) -> Vec<P1Row> {
 priv fn p1_dev_b64_rows(text: str) -> Vec<P1Row> {
     let rows: Vec<P1Row> = []
     if text.is_empty() {
-        rows.push(p1_copy_row("Usage: dev b64 <text>", "Encode UTF-8 text to Base64 (RFC 4648)", "B64", "dev b64 hello", 30000, P1_FLAG_MONO))
+        rows.push(p1_copy_row(move P1RowText { title: "Usage: dev b64 <text>", subtitle: "Encode UTF-8 text to Base64 (RFC 4648)", badge: "B64" }, "dev b64 hello", 30000, P1_FLAG_MONO))
         return rows
     }
     let raw = std.bytes.of_str(text)
     let std_enc = p1_dev_b64_encode_bytes(raw.view_of(), false, true)
     let url_enc = p1_dev_b64_encode_bytes(raw.view_of(), true, false)
-    rows.push(p1_copy_row(std_enc.clone(), "Base64 encoded (standard RFC 4648)", "B64", std_enc, 46000, P1_FLAG_MONO))
-    rows.push(p1_copy_row(url_enc.clone(), "Base64url encoded (no padding)", "B64", url_enc, 45000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: std_enc.clone(), subtitle: "Base64 encoded (standard RFC 4648)", badge: "B64" }, move std_enc, 46000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: url_enc.clone(), subtitle: "Base64url encoded (no padding)", badge: "B64" }, move url_enc, 45000, P1_FLAG_MONO))
     rows
 }
 
@@ -692,21 +692,21 @@ priv fn p1_dev_b64d_rows(text: str) -> Vec<P1Row> {
     let rows: Vec<P1Row> = []
     let t = text.trim()
     if t.is_empty() {
-        rows.push(p1_copy_row("Usage: dev b64d <base64>", "Decode standard or URL-safe Base64", "B64", "dev b64d aGVsbG8=", 30000, P1_FLAG_MONO))
+        rows.push(p1_copy_row(move P1RowText { title: "Usage: dev b64d <base64>", subtitle: "Decode standard or URL-safe Base64", badge: "B64" }, "dev b64d aGVsbG8=", 30000, P1_FLAG_MONO))
         return rows
     }
     let .Some(decoded) = p1_dev_b64_decode_str(t) else {
-        rows.push(p1_copy_row("Invalid Base64 input", "Expected standard or URL-safe Base64 characters", "B64", t, 30000, P1_FLAG_MONO))
+        rows.push(p1_copy_row(move P1RowText { title: "Invalid Base64 input", subtitle: "Expected standard or URL-safe Base64 characters", badge: "B64" }, move t, 30000, P1_FLAG_MONO))
         return rows
     }
     let as_utf8 = std.text.from_utf8_slice(decoded.view_of()) catch {
         Malformed { .. } => {
             let hex_s = p1_dev_hex_encode_bytes(decoded.view_of(), false)
-            rows.push(p1_copy_row(hex_s.clone(), "Decoded binary bytes (${decoded.len()} bytes, hex)", "B64", hex_s, 46000, P1_FLAG_MONO))
+            rows.push(p1_copy_row(move P1RowText { title: hex_s.clone(), subtitle: "Decoded binary bytes (${decoded.len()} bytes, hex)", badge: "B64" }, move hex_s, 46000, P1_FLAG_MONO))
             return rows
         }
     }
-    rows.push(p1_copy_row(as_utf8.clone(), "Base64 decoded (${decoded.len()} bytes, UTF-8)", "B64", as_utf8, 46000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: as_utf8.clone(), subtitle: "Base64 decoded (${decoded.len()} bytes, UTF-8)", badge: "B64" }, move as_utf8, 46000, P1_FLAG_MONO))
     rows
 }
 
@@ -714,11 +714,11 @@ priv fn p1_dev_json_rows(text: str) -> Vec<P1Row> {
     let rows: Vec<P1Row> = []
     let t = text.trim()
     if t.is_empty() {
-        rows.push(p1_copy_row("Usage: dev json <json>", "Pretty-print and minify JSON", "JSON", "dev json {\"a\":1}", 30000, P1_FLAG_MONO))
+        rows.push(p1_copy_row(move P1RowText { title: "Usage: dev json <json>", subtitle: "Pretty-print and minify JSON", badge: "JSON" }, "dev json {\"a\":1}", 30000, P1_FLAG_MONO))
         return rows
     }
     let .Some(pretty) = p1_dev_json_pretty(t) else {
-        rows.push(p1_copy_row("Invalid JSON", "Check quotes, commas, braces, and brackets", "JSON", t, 30000, P1_FLAG_MONO))
+        rows.push(p1_copy_row(move P1RowText { title: "Invalid JSON", subtitle: "Check quotes, commas, braces, and brackets", badge: "JSON" }, move t, 30000, P1_FLAG_MONO))
         return rows
     }
     let minified = p1_dev_json_minify(pretty)
@@ -728,47 +728,47 @@ priv fn p1_dev_json_rows(text: str) -> Vec<P1Row> {
     } else {
         "Pretty JSON ($lines lines, ${pretty.len()} bytes)"
     }
-    rows.push(p1_copy_row(pretty_title, "Pretty-printed JSON (copies formatted output)", "JSON", pretty, 46000, P1_FLAG_MONO))
-    rows.push(p1_copy_row(minified.clone(), "Minified JSON (${minified.len()} bytes)", "JSON", minified, 45000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: pretty_title, subtitle: "Pretty-printed JSON (copies formatted output)", badge: "JSON" }, move pretty, 46000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: minified.clone(), subtitle: "Minified JSON (${minified.len()} bytes)", badge: "JSON" }, move minified, 45000, P1_FLAG_MONO))
     rows
 }
 
 priv fn p1_dev_url_rows(text: str) -> Vec<P1Row> {
     let rows: Vec<P1Row> = []
     if text.is_empty() {
-        rows.push(p1_copy_row("Usage: dev url <text>", "RFC 3986 percent-encode text", "URL", "dev url hello world", 30000, P1_FLAG_MONO))
+        rows.push(p1_copy_row(move P1RowText { title: "Usage: dev url <text>", subtitle: "RFC 3986 percent-encode text", badge: "URL" }, "dev url hello world", 30000, P1_FLAG_MONO))
         return rows
     }
     let enc = p1_dev_url_encode(text)
-    rows.push(p1_copy_row(enc.clone(), "URL percent-encoded (RFC 3986)", "URL", enc, 46000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: enc.clone(), subtitle: "URL percent-encoded (RFC 3986)", badge: "URL" }, move enc, 46000, P1_FLAG_MONO))
     rows
 }
 
 priv fn p1_dev_urld_rows(text: str) -> Vec<P1Row> {
     let rows: Vec<P1Row> = []
     if text.is_empty() {
-        rows.push(p1_copy_row("Usage: dev urld <encoded>", "Percent-decode URL text (+ decoded as space)", "URL", "dev urld hello%20world", 30000, P1_FLAG_MONO))
+        rows.push(p1_copy_row(move P1RowText { title: "Usage: dev urld <encoded>", subtitle: "Percent-decode URL text (+ decoded as space)", badge: "URL" }, "dev urld hello%20world", 30000, P1_FLAG_MONO))
         return rows
     }
     let .Some(dec) = p1_dev_url_decode(text) else {
-        rows.push(p1_copy_row("Invalid percent-encoding", "Expected valid %XX hexadecimal escape sequences", "URL", text, 30000, P1_FLAG_MONO))
+        rows.push(p1_copy_row(move P1RowText { title: "Invalid percent-encoding", subtitle: "Expected valid %XX hexadecimal escape sequences", badge: "URL" }, move text.clone(), 30000, P1_FLAG_MONO))
         return rows
     }
-    rows.push(p1_copy_row(dec.clone(), "URL percent-decoded", "URL", dec, 46000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: dec.clone(), subtitle: "URL percent-decoded", badge: "URL" }, move dec, 46000, P1_FLAG_MONO))
     rows
 }
 
 priv fn p1_dev_hex_rows(text: str) -> Vec<P1Row> {
     let rows: Vec<P1Row> = []
     if text.is_empty() {
-        rows.push(p1_copy_row("Usage: dev hex <text>", "Encode UTF-8 text as hexadecimal", "HEX", "dev hex hello", 30000, P1_FLAG_MONO))
+        rows.push(p1_copy_row(move P1RowText { title: "Usage: dev hex <text>", subtitle: "Encode UTF-8 text as hexadecimal", badge: "HEX" }, "dev hex hello", 30000, P1_FLAG_MONO))
         return rows
     }
     let raw = std.bytes.of_str(text)
     let lo = p1_dev_hex_encode_bytes(raw.view_of(), false)
     let hi = p1_dev_hex_encode_bytes(raw.view_of(), true)
-    rows.push(p1_copy_row(lo.clone(), "Hex encoded (lowercase, ${raw.len()} bytes)", "HEX", lo, 46000, P1_FLAG_MONO))
-    rows.push(p1_copy_row(hi.clone(), "Hex encoded (uppercase)", "HEX", hi, 45000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: lo.clone(), subtitle: "Hex encoded (lowercase, ${raw.len()} bytes)", badge: "HEX" }, move lo, 46000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: hi.clone(), subtitle: "Hex encoded (uppercase)", badge: "HEX" }, move hi, 45000, P1_FLAG_MONO))
     rows
 }
 
@@ -776,35 +776,35 @@ priv fn p1_dev_unhex_rows(text: str) -> Vec<P1Row> {
     let rows: Vec<P1Row> = []
     let t = text.trim()
     if t.is_empty() {
-        rows.push(p1_copy_row("Usage: dev unhex <hex>", "Decode hexadecimal string to UTF-8 text", "HEX", "dev unhex 68656c6c6f", 30000, P1_FLAG_MONO))
+        rows.push(p1_copy_row(move P1RowText { title: "Usage: dev unhex <hex>", subtitle: "Decode hexadecimal string to UTF-8 text", badge: "HEX" }, "dev unhex 68656c6c6f", 30000, P1_FLAG_MONO))
         return rows
     }
     let .Some(decoded) = p1_dev_hex_decode_str(t) else {
-        rows.push(p1_copy_row("Invalid hex string", "Expected even number of hexadecimal digits (optional 0x prefix)", "HEX", t, 30000, P1_FLAG_MONO))
+        rows.push(p1_copy_row(move P1RowText { title: "Invalid hex string", subtitle: "Expected even number of hexadecimal digits (optional 0x prefix)", badge: "HEX" }, move t, 30000, P1_FLAG_MONO))
         return rows
     }
     let as_utf8 = std.text.from_utf8_slice(decoded.view_of()) catch {
         Malformed { .. } => {
-            rows.push(p1_copy_row("Decoded bytes are not valid UTF-8", "${decoded.len()} raw bytes decoded", "HEX", t, 30000, P1_FLAG_MONO))
+            rows.push(p1_copy_row(move P1RowText { title: "Decoded bytes are not valid UTF-8", subtitle: "${decoded.len()} raw bytes decoded", badge: "HEX" }, move t, 30000, P1_FLAG_MONO))
             return rows
         }
     }
-    rows.push(p1_copy_row(as_utf8.clone(), "Hex decoded (${decoded.len()} bytes, UTF-8)", "HEX", as_utf8, 46000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: as_utf8.clone(), subtitle: "Hex decoded (${decoded.len()} bytes, UTF-8)", badge: "HEX" }, move as_utf8, 46000, P1_FLAG_MONO))
     rows
 }
 
 priv fn p1_dev_quick_help_rows() -> Vec<P1Row> {
     let sample_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkFkYSIsImlhdCI6MTczNTY4OTYwMH0.sig"
     let rows: Vec<P1Row> = []
-    rows.push(p1_query_row("dev uuid", "Generate deterministic UUID v4 variants", "DEV", "dev uuid", 46000))
-    rows.push(p1_query_row("dev b64 hello", "Base64 encode text (RFC 4648)", "DEV", "dev b64 hello", 45500))
-    rows.push(p1_query_row("dev b64d aGVsbG8=", "Base64 decode standard or URL-safe text", "DEV", "dev b64d aGVsbG8=", 45000))
-    rows.push(p1_query_row("dev epoch 1735689600", "Convert Unix seconds or ms to ISO-8601 UTC", "DEV", "dev epoch 1735689600", 44500))
-    rows.push(p1_query_row("dev json {\"a\":1}", "Pretty-print and minify JSON", "DEV", "dev json {\"a\":1}", 44000))
-    rows.push(p1_query_row("dev jwt <sample>", "Decode JWT header and payload (unverified)", "DEV", "dev jwt $sample_jwt", 43500))
-    rows.push(p1_query_row("dev url hello world", "RFC 3986 URL percent-encode text", "DEV", "dev url hello world", 43000))
-    rows.push(p1_query_row("dev hex hello", "Encode UTF-8 text to hexadecimal", "DEV", "dev hex hello", 42500))
-    rows.push(p1_query_row("dev fnv hello", "FNV-1a 32/64-bit checksum and text stats", "DEV", "dev fnv hello", 42000))
+    rows.push(p1_query_row(move P1RowText { title: "dev uuid", subtitle: "Generate deterministic UUID v4 variants", badge: "DEV" }, "dev uuid", 46000))
+    rows.push(p1_query_row(move P1RowText { title: "dev b64 hello", subtitle: "Base64 encode text (RFC 4648)", badge: "DEV" }, "dev b64 hello", 45500))
+    rows.push(p1_query_row(move P1RowText { title: "dev b64d aGVsbG8=", subtitle: "Base64 decode standard or URL-safe text", badge: "DEV" }, "dev b64d aGVsbG8=", 45000))
+    rows.push(p1_query_row(move P1RowText { title: "dev epoch 1735689600", subtitle: "Convert Unix seconds or ms to ISO-8601 UTC", badge: "DEV" }, "dev epoch 1735689600", 44500))
+    rows.push(p1_query_row(move P1RowText { title: "dev json {\"a\":1}", subtitle: "Pretty-print and minify JSON", badge: "DEV" }, "dev json {\"a\":1}", 44000))
+    rows.push(p1_query_row(move P1RowText { title: "dev jwt <sample>", subtitle: "Decode JWT header and payload (unverified)", badge: "DEV" }, move "dev jwt $sample_jwt", 43500))
+    rows.push(p1_query_row(move P1RowText { title: "dev url hello world", subtitle: "RFC 3986 URL percent-encode text", badge: "DEV" }, "dev url hello world", 43000))
+    rows.push(p1_query_row(move P1RowText { title: "dev hex hello", subtitle: "Encode UTF-8 text to hexadecimal", badge: "DEV" }, "dev hex hello", 42500))
+    rows.push(p1_query_row(move P1RowText { title: "dev fnv hello", subtitle: "FNV-1a 32/64-bit checksum and text stats", badge: "DEV" }, "dev fnv hello", 42000))
     rows
 }
 
@@ -867,9 +867,9 @@ pub fn p1_dev_query(arg: str, seed: u64) -> Vec<P1Row> {
     let hex = p1_dev_hex_encode_bytes(raw.view_of(), false)
     let h32 = p1_dev_format_u32_hex(p1_dev_fnv1a_32(raw.view_of()))
     let rows: Vec<P1Row> = []
-    rows.push(p1_copy_row(b64.clone(), "Base64 encoded (standard RFC 4648)", "B64", b64, 42000, P1_FLAG_MONO))
-    rows.push(p1_copy_row(url.clone(), "URL percent-encoded (RFC 3986)", "URL", url, 41000, P1_FLAG_MONO))
-    rows.push(p1_copy_row(hex.clone(), "Hex encoded (lowercase)", "HEX", hex, 40000, P1_FLAG_MONO))
-    rows.push(p1_copy_row(h32.clone(), "FNV-1a 32-bit checksum (non-cryptographic)", "FNV", h32, 39000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: b64.clone(), subtitle: "Base64 encoded (standard RFC 4648)", badge: "B64" }, move b64, 42000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: url.clone(), subtitle: "URL percent-encoded (RFC 3986)", badge: "URL" }, move url, 41000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: hex.clone(), subtitle: "Hex encoded (lowercase)", badge: "HEX" }, move hex, 40000, P1_FLAG_MONO))
+    rows.push(p1_copy_row(move P1RowText { title: h32.clone(), subtitle: "FNV-1a 32-bit checksum (non-cryptographic)", badge: "FNV" }, move h32, 39000, P1_FLAG_MONO))
     rows
 }

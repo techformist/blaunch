@@ -173,6 +173,18 @@ priv fn p1_disp_seed_from_random() -> u64 needs { std.sys.Random } {
 }
 
 pub fn p1_dispatch_rows(id: str, arg: str, is_global: bool, seed: u64) -> Vec<P1Row> needs { std.sys.Fs, std.sys.Env } {
+    if id == "blaunch.calc" {
+        return p1_calc_query(arg, !is_global)
+    }
+    if id == "blaunch.web" {
+        return p1_web_query(arg, seed.to_i32())
+    }
+    if id == "blaunch.sys" {
+        return p1_sys_query(arg)
+    }
+    if id == "blaunch.self" {
+        return p1_self_fixed_query(arg)
+    }
     if id == "blaunch.color" {
         return p1_color_query(arg, is_global)
     }
@@ -244,7 +256,7 @@ pub fn p1_query_pack_c(
     }
     let id = p1_disp_u16_to_str(id_u16)
     let arg = p1_disp_u16_to_str(arg_u16)
-    let use_seed = if seed != 0 {
+    let use_seed = if id == "blaunch.web" || seed != 0 {
         seed
     } else {
         provide { std.sys.Random.Live } {

@@ -1,0 +1,50 @@
+namespace blaunch
+
+test "overrides round-trip pin and hide TSV with escaping and deduplication" {
+    let entries: Vec<OverrideEntry> = []
+    upsert_override(mut entries, "app:0011223344556677:Notepad", OVERRIDE_PIN, "Notepad")
+    upsert_override(mut entries, "cmd:aabbccddeeff0011:Edge", OVERRIDE_HIDE, "Edge\tBeta")
+    // Re-upsert replaces mode and label instead of duplicating
+    upsert_override(mut entries, "app:0011223344556677:Notepad", OVERRIDE_HIDE, "Notepad App")
+    assert entries.len() == 2u64
+    assert lookup_override(entries, "app:0011223344556677:Notepad") == OVERRIDE_HIDE
+    assert lookup_override(entries, "cmd:aabbccddeeff0011:Edge") == OVERRIDE_HIDE
+    assert lookup_override(entries, "app:missing") == OVERRIDE_NONE
+
+    let tsv = format_overrides_tsv(entries)
+    let parsed = parse_overrides_tsv(tsv)
+    assert parsed.len() == 2u64
+    assert parsed[0].id == "app:0011223344556677:Notepad"
+    assert parsed[0].mode == OVERRIDE_HIDE
+    assert parsed[0].label == "Notepad App"
+    assert parsed[1].id == "cmd:aabbccddeeff0011:Edge"
+    assert parsed[1].mode == OVERRIDE_HIDE
+    assert parsed[1].label == "Edge\tBeta"
+
+    // OVERRIDE_NONE removes the entry
+    upsert_override(mut parsed, "app:0011223344556677:Notepad", OVERRIDE_NONE, "")
+    assert parsed.len() == 1u64
+    assert lookup_override(parsed, "app:0011223344556677:Notepad") == OVERRIDE_NONE
+}
+
+test "overrides ignore malformed lines and persist atomically via MemFs" {
+    let messy = "# comment\n\nbadline\napp:1\tunknown\tX\napp:2\tpin\tCode\n\tpin\tNoId\napp:3\thide\n"
+    let parsed = parse_overrides_tsv(messy)
+    assert parsed.len() == 2u64
+    assert parsed[0].id == "app:2"
+    assert parsed[0].mode == OVERRIDE_PIN
+    assert parsed[0].label == "Code"
+    assert parsed[1].id == "app:3"
+    assert parsed[1].mode == OVERRIDE_HIDE
+    assert parsed[1].label == "app:3"
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("ov")?
+        assert save_overrides_to_fs("ov/overrides.tsv", parsed)
+        let loaded = load_overrides_from_fs("ov/overrides.tsv")
+        assert loaded.len() == 2u64
+        assert lookup_override(loaded, "app:2") == OVERRIDE_PIN
+        assert lookup_override(loaded, "app:3") == OVERRIDE_HIDE
+        assert load_overrides_from_fs("ov/missing.tsv").is_empty()
+    }
+}

@@ -4,7 +4,8 @@ namespace blaunch
 //   - UUID v4 via std.sys.Random (replaces COM CoCreateGuid in native/plugins.c)
 //   - Web search engine table & alias resolver (replaces k_web_engines in native/plugins.c)
 //   - Initial extraction & single-line preview (replaces helpers in native/os_bridge.c)
-//   - Clock HH:MM formatting (replaces _snwprintf in native/os_bridge.c)
+//   - Wall-clock Unix/ISO-UTC/local date+time via std.time (replaces GetSystemTime /
+//     GetSystemTimeAsFileTime / GetLocalTime in native/{plugins,store,os_bridge}.c)
 
 pub struct WebEngineDef {
     pub alias: str
@@ -23,10 +24,6 @@ pub fn web_engines() -> Vec<WebEngineDef> {
         WebEngineDef { alias: "yt", name: "YouTube", domain: "youtube.com", url_tpl: "https://www.youtube.com/results?search_query=", engine_id: 100 },
         WebEngineDef { alias: "wiki", name: "Wikipedia", domain: "en.wikipedia.org", url_tpl: "https://en.wikipedia.org/w/index.php?search=", engine_id: 101 },
     ]
-}
-
-priv fn hex_lo_u16(n: u8) -> u16 {
-    if n < 10u8 { (48u8 + n).to_u16() } else { (87u8 + n).to_u16() }
 }
 
 pub fn format_uuid_v4_from_bytes(rand16: [u8]) -> str {
@@ -77,29 +74,8 @@ priv fn push_u8_to_u16_rt(s: str, mut out: [u16]) -> u32 {
     w.to_u32()
 }
 
-@export("blaunch_web_engine_count")
-pub fn web_engine_count_c() -> i32 {
-    web_engines().len().to_i32()
-}
-
-// field_id: 0=alias, 1=name, 2=domain, 3=url_prefix.
-@export("blaunch_web_engine_field")
-pub fn web_engine_field_c(idx: i32, field_id: i32, mut out: [u16]) -> i32 {
-    let list = web_engines()
-    if idx < 0 || idx.to_u64() >= list.len() { return 0 }
-    let e = list[idx.to_u64()]
-    let s = if field_id == 0 { e.alias }
-        else if field_id == 1 { e.name }
-        else if field_id == 2 { e.domain }
-        else if field_id == 3 { e.url_tpl }
-        else { "" }
-    push_u8_to_u16_rt(s, mut out)
-    e.engine_id
-}
-
 // Resolves optional engine alias prefix ("gh query", "yt music", etc.).
 // Returns primary engine index and writes search term start offset into `out_term_start[0]`.
-@export("blaunch_resolve_web_engine")
 pub fn resolve_web_engine_c(query: [u16], default_engine_id: i32, mut out_term_start: [i32]) -> i32 {
     let list = web_engines()
     for i in 0..list.len() {
@@ -182,16 +158,39 @@ pub fn first_line_preview_c(src: [u16], mut out: [u16]) -> u32 {
     w.to_u32()
 }
 
-@export("blaunch_format_clock_hm")
-pub fn format_clock_hm_c(hour: i32, minute: i32, mut out_u8: [u8]) -> i32 {
-    if out_u8.len() < 6u64 { return 0 }
-    let h = std.num.clamp(hour, 0, 23).to_u8()
-    let m = std.num.clamp(minute, 0, 59).to_u8()
-    out_u8[0] = 48u8 + (h / 10u8)
-    out_u8[1] = 48u8 + (h % 10u8)
-    out_u8[2] = 58u8 // ':'
-    out_u8[3] = 48u8 + (m / 10u8)
-    out_u8[4] = 48u8 + (m % 10u8)
-    out_u8[5] = 0u8
-    5
+// Blood 0.0.27 std.time helpers (replace GetSystemTime / GetSystemTimeAsFileTime / GetLocalTime in C).
+pub fn format_iso_utc_from_unix(sec: i64) -> str {
+    let ts = std.time.Timestamp { ns: sec * 1_000_000_000 }
+    std.time.format_datetime_utc(std.time.utc(ts))
+}
+
+@export("blaunch_now_unix_sec")
+pub fn now_unix_sec_c() -> i64 {
+    let ns = provide { std.sys.Clock.Live } { std.time.wall_ns() }
+    if ns <= 0 { 0 } else { ns / 1_000_000_000 }
+}
+
+@export("blaunch_now_iso_utc")
+pub fn now_iso_utc_c(mut out: [u16]) -> u32 {
+    let ns = provide { std.sys.Clock.Live } { std.time.wall_ns() }
+    let sec = if ns <= 0 { 0 } else { ns / 1_000_000_000 }
+    push_u8_to_u16_rt(format_iso_utc_from_unix(sec), mut out)
+}
+
+@export("blaunch_now_local_date_time")
+pub fn now_local_date_time_c(mut date_out: [u16], mut time_out: [u16]) -> i32 {
+    provide { std.sys.Clock.Live } {
+        let ns = std.time.wall_ns()
+        let sec = if ns <= 0 { 0 } else { ns / 1_000_000_000 }
+        let ts = std.time.Timestamp { ns: sec * 1_000_000_000 }
+        let dt = std.time.local(ts) catch {
+            std.sys.IoError { .. } => return 0
+        }
+        let d_str = std.time.format_date(dt.date)
+        let t_full = std.time.format_time(dt.time)
+        let t_hm = if t_full.len() >= 5u64 { t_full[0..5].clone() } else { t_full }
+        let _ = push_u8_to_u16_rt(d_str, mut date_out)
+        let _ = push_u8_to_u16_rt(t_hm, mut time_out)
+        1
+    }
 }

@@ -1,0 +1,293 @@
+namespace blaunch
+
+// Pure Blood per-item Pin/Hide override store (overrides.tsv).
+// Keyed strictly by stable item identity (never row title alone).
+// Format (UTF-8 TSV, atomic writes): <stable_id>\t<pin|hide>\t<label>
+
+pub const OVERRIDE_NONE: i32 = 0
+pub const OVERRIDE_PIN: i32 = 1
+pub const OVERRIDE_HIDE: i32 = 2
+pub const MAX_OVERRIDES: u64 = 256u64
+
+pub struct OverrideEntry {
+    pub id: str
+    pub mode: i32
+    pub label: str
+}
+
+priv fn ov_mode_str(mode: i32) -> str {
+    if mode == OVERRIDE_PIN { "pin" }
+    else if mode == OVERRIDE_HIDE { "hide" }
+    else { "" }
+}
+
+priv fn ov_parse_mode(s: str) -> i32 {
+    let t = s.trim()
+    if std.text.eq_ignore_ascii_case(t, "pin") { OVERRIDE_PIN }
+    else if std.text.eq_ignore_ascii_case(t, "hide") { OVERRIDE_HIDE }
+    else { OVERRIDE_NONE }
+}
+
+priv fn ov_split_lines(text: str) -> Vec<str> {
+    let b = std.bytes.of_str(text)
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 10u8 {
+            let end = if i > start && b[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            out.push(std.text.from_utf8_lossy(b.view_of()[start..end]))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < b.len() {
+        let end = if b[b.len() - 1u64] == 13u8 { b.len() - 1u64 } else { b.len() }
+        out.push(std.text.from_utf8_lossy(b.view_of()[start..end]))
+    }
+    out
+}
+
+priv fn ov_escape(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8u64)
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if c == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if c == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if c == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ov_unescape(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 92u8 && i + 1u64 < b.len() {
+            let nx = b[i + 1u64]
+            if nx == 92u8 {
+                out.push_byte(92u8)
+                i += 2u64
+                continue
+            } else if nx == 116u8 {
+                out.push_byte(9u8)
+                i += 2u64
+                continue
+            } else if nx == 114u8 {
+                out.push_byte(13u8)
+                i += 2u64
+                continue
+            } else if nx == 110u8 {
+                out.push_byte(10u8)
+                i += 2u64
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn parse_overrides_tsv(content: str) -> Vec<OverrideEntry> {
+    let out: Vec<OverrideEntry> = []
+    if content.is_empty() { return out }
+    let lines = ov_split_lines(content)
+    for line in lines {
+        if out.len() >= MAX_OVERRIDES { break }
+        if line.is_empty() || line.starts_with("#") { continue }
+        let parts = line.split("\t")
+        if parts.len() < 2u64 { continue }
+        let id = ov_unescape(parts[0u64]).trim()
+        let mode = ov_parse_mode(parts[1u64])
+        if id.is_empty() || mode == OVERRIDE_NONE { continue }
+        let label = if parts.len() >= 3u64 {
+            ov_unescape(parts[2u64]).trim()
+        } else {
+            id.clone()
+        }
+        upsert_override(mut out, id, mode, label)
+    }
+    out
+}
+
+pub fn format_overrides_tsv(entries: Vec<OverrideEntry>) -> str {
+    let b = std.bytes.Bytes.new()
+    for e in entries {
+        let m = ov_mode_str(e.mode)
+        if e.id.is_empty() || m.is_empty() { continue }
+        b.push_str(ov_escape(e.id))
+        b.push_byte(9u8)
+        b.push_str(m)
+        b.push_byte(9u8)
+        b.push_str(ov_escape(if e.label.is_empty() { e.id } else { e.label }))
+        b.push_str("\r\n")
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn lookup_override(entries: Vec<OverrideEntry>, id: str) -> i32 {
+    if id.is_empty() { return OVERRIDE_NONE }
+    for e in entries {
+        if e.id == id { return e.mode }
+    }
+    OVERRIDE_NONE
+}
+
+pub fn upsert_override(mut entries: Vec<OverrideEntry>, id: str, mode: i32, label: str) {
+    let clean_id = id.trim()
+    if clean_id.is_empty() { return }
+    let idx: Option<u64> = .None
+    for i in 0..entries.len() {
+        if entries[i].id == clean_id {
+            idx = .Some(i)
+            break
+        }
+    }
+    if mode != OVERRIDE_PIN && mode != OVERRIDE_HIDE {
+        if idx is .Some(found) {
+            let kept: Vec<OverrideEntry> = []
+            for i in 0..entries.len() {
+                if i != found {
+                    kept.push(entries[i].clone())
+                }
+            }
+            entries = move kept
+        }
+        return
+    }
+    let clean_label = if label.trim().is_empty() { clean_id.clone() } else { label.trim() }
+    match idx {
+        .Some(found) => {
+            entries[found] = OverrideEntry {
+                id: clean_id
+                mode: mode
+                label: clean_label
+            }
+        }
+        .None => {
+            if entries.len() < MAX_OVERRIDES {
+                entries.push(OverrideEntry {
+                    id: clean_id
+                    mode: mode
+                    label: clean_label
+                })
+            }
+        }
+    }
+}
+
+priv fn ov_push_u32_le(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte((v & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn ov_read_u32_le(buf: [u8], off: u64) -> Option<u32> {
+    if off + 4u64 > buf.len() { return .None }
+    let v = buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8)
+        | (buf[off + 2u64].to_u32() << 16)
+        | (buf[off + 3u64].to_u32() << 24)
+    .Some(v)
+}
+
+priv fn ov_push_lp_str(mut out: std.bytes.Bytes, s: str) {
+    let b = std.bytes.of_str(s)
+    ov_push_u32_le(mut out, b.len().to_u32())
+    out.push_bytes(b.view_of())
+}
+
+priv fn ov_read_lp_str(buf: [u8], off: u64) -> Option<(str, u64)> {
+    let .Some(n) = ov_read_u32_le(buf, off) else { return .None }
+    let start = off + 4u64
+    let end = start + n.to_u64()
+    if end > buf.len() { return .None }
+    .Some((std.text.from_utf8_lossy(buf[start..end]), end))
+}
+
+pub fn load_overrides_from_fs(path: str) -> Vec<OverrideEntry> needs { std.sys.Fs } {
+    if path.is_empty() { return [] }
+    let bytes = std.sys.Fs.read_regular_bounded(path, 262144u64) catch {
+        std.sys.IoError { .. } => return []
+    }
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed { .. } => return []
+    }
+    parse_overrides_tsv(text)
+}
+
+pub fn save_overrides_to_fs(path: str, entries: Vec<OverrideEntry>) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let text = format_overrides_tsv(entries)
+    let bytes = std.bytes.of_str(text)
+    let ok = try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+// Packed binary format for C FFI:
+//   [mode: u32][id_len: u32][id_utf8][label_len: u32][label_utf8] ...
+// Returns entry count (>= 0) or -1 on error / buffer too small.
+@export("blaunch_load_overrides_file")
+pub fn load_overrides_file_c(path_u8: [u8], mut out_packed: [u8]) -> i32 {
+    if path_u8.is_empty() { return 0 }
+    let path = std.text.from_utf8_lossy(path_u8)
+    let entries = provide { std.sys.SystemFs } {
+        load_overrides_from_fs(path)
+    }
+    let buf = std.bytes.Bytes.new()
+    let count: i32 = 0
+    for e in entries {
+        ov_push_u32_le(mut buf, e.mode.to_u32())
+        ov_push_lp_str(mut buf, e.id)
+        ov_push_lp_str(mut buf, e.label)
+        count += 1
+    }
+    let view = buf.view_of()
+    if view.len() > out_packed.len() { return -1 }
+    for i in 0..view.len() {
+        out_packed[i] = view[i]
+    }
+    count
+}
+
+@export("blaunch_save_overrides_file")
+pub fn save_overrides_file_c(path_u8: [u8], packed: [u8]) -> i32 {
+    if path_u8.is_empty() { return 0 }
+    let path = std.text.from_utf8_lossy(path_u8)
+    let entries: Vec<OverrideEntry> = []
+    let off: u64 = 0u64
+    while off < packed.len() && entries.len() < MAX_OVERRIDES {
+        let .Some(mode_u) = ov_read_u32_le(packed, off) else { break }
+        off += 4u64
+        let .Some((id, off1)) = ov_read_lp_str(packed, off) else { break }
+        let .Some((label, off2)) = ov_read_lp_str(packed, off1) else { break }
+        off = off2
+        upsert_override(mut entries, id, mode_u.to_i32(), label)
+    }
+    let ok = provide { std.sys.SystemFs } {
+        save_overrides_to_fs(path, entries)
+    }
+    if ok { 1 } else { 0 }
+}

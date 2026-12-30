@@ -1,7 +1,7 @@
 namespace blaunch
 
-// Blood std.sys.Fs atomic persistence and pure TSV/INI escaping & formatting.
-// Replaces write_utf8_file_atomic, unescape_text, and wbuf_append_escaped in native/store.c.
+// Blood std.sys.Fs atomic persistence and pure TSV escaping/unescaping.
+// Used by src/config_store.blood and native/store.c (write_utf8_file_atomic).
 
 @export("blaunch_write_file_atomic")
 pub fn write_file_atomic_c(path_u8: [u8], content_u8: [u8]) -> i32 {
@@ -29,78 +29,65 @@ pub fn ensure_dir_c(path_u8: [u8]) -> i32 {
     if ok { 1 } else { 0 }
 }
 
-// Escapes CR, LF, TAB, and backslash for single-line TSV storage.
-// Writes NUL-terminated UTF-16 into `out` and returns written length.
-@export("blaunch_escape_tsv")
-pub fn escape_tsv_c(src: [u16], mut out: [u16]) -> u32 {
-    if out.is_empty() { return 0u32 }
-    let max_w = out.len() - 1u64
-    let w: u64 = 0u64
+// Escapes CR, LF, TAB, and backslash for single-line UTF-8 TSV storage.
+// Collapses CRLF into a single \n escape (matching the original Windows behavior).
+pub fn escape_tsv_utf8(src: str) -> str {
+    let bytes = std.bytes.of_str(src)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
     let i: u64 = 0u64
-    while i < src.len() {
-        let c = src[i]
-        if c == 13u16 {
-            if i + 1u64 >= src.len() || src[i + 1u64] != 10u16 {
-                if w + 2u64 > max_w { break }
-                out[w] = 92u16
-                out[w + 1u64] = 110u16
-                w = w + 2u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 13u8 {
+            if i + 1u64 >= bytes.len() || bytes[i + 1u64] != 10u8 {
+                out.push_byte(92u8)
+                out.push_byte(110u8)
             }
-        } else if c == 10u16 {
-            if w + 2u64 > max_w { break }
-            out[w] = 92u16
-            out[w + 1u64] = 110u16
-            w = w + 2u64
-        } else if c == 9u16 {
-            if w + 2u64 > max_w { break }
-            out[w] = 92u16
-            out[w + 1u64] = 116u16
-            w = w + 2u64
-        } else if c == 92u16 {
-            if w + 2u64 > max_w { break }
-            out[w] = 92u16
-            out[w + 1u64] = 92u16
-            w = w + 2u64
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
         } else {
-            if w >= max_w { break }
-            out[w] = c
-            w = w + 1u64
+            out.push_byte(b)
         }
         i = i + 1u64
     }
-    out[w] = 0u16
-    w.to_u32()
+    std.text.from_utf8_lossy(out.view_of())
 }
 
-// Unescapes \\, \n, \t inside a UTF-16 TSV field.
-// Returns 1 on success (valid escape sequences and length bounds), 0 otherwise.
-@export("blaunch_unescape_tsv")
-pub fn unescape_tsv_c(src: [u16], allow_empty: i32, max_len: i32, mut out: [u16]) -> i32 {
-    if out.is_empty() { return 0 }
-    let max_w = std.num.min(out.len() - 1u64, std.num.max(max_len, 0).to_u64())
-    let w: u64 = 0u64
+// Unescapes \\, \n, \t inside a UTF-8 TSV field, enforcing max UTF-16 code units.
+// Returns .None on invalid/trailing escapes, empty when disallowed, or overflow.
+pub fn unescape_tsv_utf8(src: str, allow_empty: bool, max_u16_len: u64) -> Option<str> {
+    let bytes = std.bytes.of_str(src)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
     let i: u64 = 0u64
-    while i < src.len() {
-        let c = src[i]
-        if c == 92u16 {
-            if i + 1u64 >= src.len() { return 0 }
-            let nx = src[i + 1u64]
-            let decoded: u16 = if nx == 92u16 { 92u16 }
-                else if nx == 110u16 { 10u16 }
-                else if nx == 116u16 { 9u16 }
-                else { return 0 }
-            if w >= max_w { return 0 }
-            out[w] = decoded
-            w = w + 1u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 92u8 {
+            if i + 1u64 >= bytes.len() { return .None }
+            let nx = bytes[i + 1u64]
+            if nx == 92u8 { out.push_byte(92u8) }
+            else if nx == 110u8 { out.push_byte(10u8) }
+            else if nx == 116u8 { out.push_byte(9u8) }
+            else { return .None }
             i = i + 2u64
         } else {
-            if w >= max_w { return 0 }
-            out[w] = c
-            w = w + 1u64
+            out.push_byte(b)
             i = i + 1u64
         }
     }
-    out[w] = 0u16
-    if allow_empty == 0 && w == 0u64 { return 0 }
-    1
+    let decoded = std.text.from_utf8_slice(out.view_of()) catch {
+        std.Malformed { .. } => return .None
+    }
+    let u16_units: u64 = 0u64
+    for ch in decoded.chars() {
+        u16_units = u16_units + (if ch > 0xFFFFu32 { 2u64 } else { 1u64 })
+        if u16_units > max_u16_len { return .None }
+    }
+    if !allow_empty && u16_units == 0u64 { return .None }
+    .Some(decoded)
 }

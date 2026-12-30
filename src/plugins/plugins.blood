@@ -408,7 +408,6 @@ priv fn eval_math_expr(expr: [u16], mut st: MathState) -> f64 {
     lhs
 }
 
-@export("blaunch_eval_math")
 pub fn eval_math(expr: [u16], mut out_val: [f64]) -> i32 {
     let st = MathState { pos: 0, has_op: false, depth: 0, err: 0 }
     skip_math_ws(expr, mut st)
@@ -491,8 +490,7 @@ priv fn scan_gh_segment(url: [u16], start: u64) -> u64 {
     i
 }
 
-@export("blaunch_valid_plugin_id")
-pub fn valid_plugin_id(id: [u16]) -> i32 {
+pub fn valid_plugin_id_impl(id: [u16]) -> i32 {
     if id.is_empty() || id.len() > 64 { return 0 }
     if id[0] == 46 { return 0 }
     for i in 0..id.len() {
@@ -503,8 +501,12 @@ pub fn valid_plugin_id(id: [u16]) -> i32 {
     1
 }
 
-@export("blaunch_valid_github_url")
-pub fn valid_github_url(url: [u16]) -> i32 {
+@export("blaunch_valid_plugin_id")
+pub fn valid_plugin_id(id: [u16]) -> i32 {
+    valid_plugin_id_impl(id)
+}
+
+pub fn valid_github_url_impl(url: [u16]) -> i32 {
     if url.is_empty() || url.len() > 512 { return 0 }
     for i in 0..url.len() {
         if is_forbidden_url_char(url[i]) { return 0 }
@@ -550,14 +552,95 @@ pub fn valid_github_url(url: [u16]) -> i32 {
     1
 }
 
-@export("blaunch_valid_action_keyword")
-pub fn valid_action_keyword(kw: [u16]) -> i32 {
+priv fn push_u16_from_str(s: str, mut out: [u16]) -> u32 {
+    if out.is_empty() { return 0u32 }
+    let max_w = out.len() - 1u64
+    let pos: u64 = 0u64
+    for ch in s.chars() {
+        if ch <= 0xFFFFu32 {
+            if pos >= max_w { break }
+            out[pos] = ch.to_u16()
+            pos = pos + 1u64
+        } else {
+            if pos + 1u64 >= max_w { break }
+            let u = ch - 0x10000u32
+            out[pos] = (0xD800u32 + (u / 1024u32)).to_u16()
+            out[pos + 1u64] = (0xDC00u32 + (u % 1024u32)).to_u16()
+            pos = pos + 2u64
+        }
+    }
+    out[pos] = 0u16
+    pos.to_u32()
+}
+
+pub fn normalize_github_repo_str(input: str) -> Option<str> {
+    let t = input.trim()
+    if t.is_empty() { return .None }
+    let tu16: Vec<u16> = []
+    for ch in t.chars() {
+        if ch <= 0xFFFFu32 { tu16.push(ch.to_u16()) }
+    }
+    if valid_github_url_impl(tu16.view_of()) == 0 { return .None }
+    let lower = std.text.ascii_lower_str(t)
+    let rest = if lower.starts_with("https://github.com/") {
+        t[19..t.len()].clone()
+    } else if lower.starts_with("http://github.com/") {
+        t[18..t.len()].clone()
+    } else if lower.starts_with("github.com/") {
+        t[11..t.len()].clone()
+    } else {
+        t.clone()
+    }
+    let slash = rest.find("/") catch { NotFound { .. } => return .None }
+    if slash == 0u64 || slash >= 128u64 { return .None }
+    let owner = rest[0..slash].clone()
+    let after = rest[slash + 1u64..rest.len()].clone()
+    let rend: u64 = after.len()
+    let ab = std.bytes.of_str(after)
+    for i in 0..ab.len() {
+        let c = ab[i]
+        if c == 47u8 || c == 35u8 || c == 63u8 {
+            rend = i
+            break
+        }
+    }
+    if rend == 0u64 || rend >= 128u64 { return .None }
+    let repo_raw = after[0..rend].clone()
+    let repo_lo = std.text.ascii_lower_str(repo_raw)
+    let repo = if repo_lo.ends_with(".git") && repo_raw.len() > 4u64 {
+        repo_raw[0..repo_raw.len() - 4u64].clone()
+    } else {
+        repo_raw
+    }
+    if owner.is_empty() || repo.is_empty() { return .None }
+    .Some("${owner}/${repo}")
+}
+
+@export("blaunch_normalize_github_repo")
+pub fn normalize_github_repo_c(
+    input_u8: [u8],
+    mut owner_repo_out: [u16],
+    mut canonical_url_out: [u16],
+) -> i32 {
+    let input = std.text.from_utf8_lossy(input_u8)
+    let .Some(owner_repo) = normalize_github_repo_str(input) else { return 0 }
+    push_u16_from_str(owner_repo, mut owner_repo_out)
+    push_u16_from_str("https://github.com/${owner_repo}", mut canonical_url_out)
+    1
+}
+
+pub fn valid_action_keyword_impl(kw: [u16]) -> i32 {
     if kw.is_empty() || kw.len() > 16 { return 0 }
     for i in 0..kw.len() {
         let c = kw[i]
         if c < 33 || c > 126 { return 0 }
     }
     1
+}
+
+@export("blaunch_valid_action_keyword")
+pub fn valid_action_keyword(kw: [u16]) -> i32 {
+    valid_action_keyword_impl(kw)
 }
 
 @export("blaunch_calc_usage_boost")

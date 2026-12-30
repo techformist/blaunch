@@ -1,0 +1,164 @@
+namespace blaunch
+
+// Curated community plugin directory (pure Blood, offline metadata).
+// All listed plugins run strictly out-of-process via JSON-RPC over stdio.
+// Process separation and Windows Job Object cleanup are NOT a security sandbox.
+
+pub struct CuratedPlugin {
+    pub id: str
+    pub name: str
+    pub description: str
+    pub publisher: str
+    pub repo: str
+    pub url: str
+    pub runtime: str
+    pub category: str
+    pub notes: str
+}
+
+pub fn curated_plugins() -> Vec<CuratedPlugin> {
+    [
+        CuratedPlugin {
+            id: "2f4e384e-76ce-45c3-aea2-b16f5e5c328f"
+            name: "Hello World Python"
+            description: "Official Flow Launcher Python example demonstrating JSON-RPC over stdio."
+            publisher: "Flow-Launcher"
+            repo: "Flow-Launcher/Flow.Launcher.Plugin.HelloWorldPython"
+            url: "https://github.com/Flow-Launcher/Flow.Launcher.Plugin.HelloWorldPython"
+            runtime: "Python"
+            category: "Starter"
+            notes: "Requires Python on PATH. Good reference for writing custom plugins."
+        },
+        CuratedPlugin {
+            id: "taooceros.vscodeworkspace"
+            name: "VS Code Workspaces"
+            description: "Search and open recent Visual Studio Code folders and remote workspaces."
+            publisher: "taooceros"
+            repo: "taooceros/Flow.Plugin.VSCodeWorkspace"
+            url: "https://github.com/taooceros/Flow.Plugin.VSCodeWorkspace"
+            runtime: "Check repo"
+            category: "Developer"
+            notes: "Inspect repository README for runtime requirements before installing."
+        },
+        CuratedPlugin {
+            id: "alexandre-v1.obsidian"
+            name: "Obsidian Vault Search"
+            description: "Search notes, canvases, and files inside local Obsidian vaults."
+            publisher: "alexandre-v1"
+            repo: "alexandre-v1/Flow.Launcher.Plugin.Obsidian"
+            url: "https://github.com/alexandre-v1/Flow.Launcher.Plugin.Obsidian"
+            runtime: "Check repo"
+            category: "Notes"
+            notes: "Reads your configured Obsidian vault directory with your user permissions."
+        },
+        CuratedPlugin {
+            id: "aminsallah.notion"
+            name: "Notion Quick Capture"
+            description: "Search, create, and update Notion pages directly from the launcher."
+            publisher: "AminSallah"
+            repo: "AminSallah/Flow.Launcher.Plugin.Notion"
+            url: "https://github.com/AminSallah/Flow.Launcher.Plugin.Notion"
+            runtime: "Check repo"
+            category: "Notes"
+            notes: "Requires a Notion API token; review code before granting access."
+        },
+        CuratedPlugin {
+            id: "adielbm.weather"
+            name: "Weather"
+            description: "Look up current conditions and short forecasts from the search bar."
+            publisher: "adielbm"
+            repo: "adielbm/Flow.Launcher.Plugin.Weather"
+            url: "https://github.com/adielbm/Flow.Launcher.Plugin.Weather"
+            runtime: "Check repo"
+            category: "Utilities"
+            notes: "Makes outbound HTTPS requests to fetch weather data."
+        },
+        CuratedPlugin {
+            id: "deefrawley.currency"
+            name: "Currency Converter"
+            description: "Convert fiat currencies using online exchange rates."
+            publisher: "deefrawley"
+            repo: "deefrawley/Flow.Launcher.Plugin.Currency"
+            url: "https://github.com/deefrawley/Flow.Launcher.Plugin.Currency"
+            runtime: "Check repo"
+            category: "Utilities"
+            notes: "Makes outbound HTTPS requests for exchange rates."
+        },
+    ]
+}
+
+priv fn dir_contains_ci(hay: str, needle: str) -> bool {
+    let q = std.text.ascii_lower_str(needle.trim())
+    if q.is_empty() { return true }
+    std.text.ascii_lower_str(hay).contains(q)
+}
+
+pub fn filter_curated_plugins(query: str) -> Vec<CuratedPlugin> {
+    let all = curated_plugins()
+    let q = query.trim()
+    if q.is_empty() { return all }
+    let out: Vec<CuratedPlugin> = []
+    for p in all {
+        if dir_contains_ci(p.name, q)
+            || dir_contains_ci(p.description, q)
+            || dir_contains_ci(p.publisher, q)
+            || dir_contains_ci(p.repo, q)
+            || dir_contains_ci(p.category, q)
+            || dir_contains_ci(p.runtime, q)
+        {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+pub fn plugin_try_query(id: str, keyword: str) -> str {
+    if id == "blaunch.calc" { return "= (12 + 8) * 3.5" }
+    if id == "blaunch.web" { return "w weather" }
+    if id == "blaunch.sys" { return "sys " }
+    if id == "blaunch.win" { return "win " }
+    if id == "blaunch.clip" { return "clip " }
+    if id == "blaunch.self" { return "bl " }
+    if id == "blaunch.color" { return "#3b82f6" }
+    if id == "blaunch.units" { return "100 km to mi" }
+    if id == "blaunch.dev" { return "dev uuid" }
+    if id == "blaunch.password" { return "pw 16" }
+    if id == "blaunch.bookmarks" { return "bm " }
+    if id == "blaunch.emoji" { return ":fire" }
+    if id == "blaunch.files" { return "file " }
+    let kw = keyword.trim()
+    if kw.is_empty() || kw == "*" { "" } else { "${kw} " }
+}
+
+pub fn plugin_example_hint(id: str, keyword: str) -> str {
+    let q = plugin_try_query(id, keyword)
+    if q.is_empty() { "Runs globally (*)" } else { "Try: ${q.trim()}" }
+}
+
+pub fn keyword_collision_with(
+    ids: Vec<str>,
+    names: Vec<str>,
+    keywords: Vec<str>,
+    enabled: Vec<bool>,
+    idx: u64,
+) -> Option<str> {
+    if idx >= keywords.len() || idx >= enabled.len() || !enabled[idx] { return .None }
+    let kw = keywords[idx].trim()
+    if kw.is_empty() || kw == "*" { return .None }
+    let kw_lo = std.text.ascii_lower_str(kw)
+    for i in 0..keywords.len() {
+        if i == idx || i >= enabled.len() || !enabled[i] { continue }
+        let other = keywords[i].trim()
+        if std.text.ascii_lower_str(other) == kw_lo {
+            let label = if i < names.len() && !names[i].is_empty() {
+                names[i].clone()
+            } else if i < ids.len() {
+                ids[i].clone()
+            } else {
+                "another plugin"
+            }
+            return .Some(label)
+        }
+    }
+    .None
+}

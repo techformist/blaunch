@@ -1,0 +1,793 @@
+namespace blaunch
+
+// Pure Blood config directory seeding, INI (settings.ini, shortcuts.ini),
+// and TSV (commands.tsv, snippets.tsv) persistence using std.sys.Fs atomic writes.
+// Replaces seed_file, read/save settings, read/save hotkeys, and read/save
+// commands/snippets loops in native/store.c.
+
+pub const CONFIG_FILE_MAX_BYTES: u64 = 1048576u64
+pub const SETTING_INT_COUNT: u64 = 25u64
+pub const MAX_COMMANDS_STORE: u64 = 1024u64
+pub const MAX_SNIPPETS_STORE: u64 = 1024u64
+pub const MAX_CMD_TARGET_U16: u64 = 1024u64
+pub const MAX_CMD_ARGS_U16: u64 = 1024u64
+pub const MAX_EXPANSION_U16: u64 = 8192u64
+
+// Indices into SettingsInts array (shared with native/store.c).
+pub const SI_THEME: u64 = 0u64
+pub const SI_START_WITH_WINDOWS: u64 = 1u64
+pub const SI_START_HIDDEN_IN_TRAY: u64 = 2u64
+pub const SI_SHOW_TRAY_ICON: u64 = 3u64
+pub const SI_MAX_RESULTS: u64 = 4u64
+pub const SI_WINDOW_WIDTH: u64 = 5u64
+pub const SI_POSITION_MODE: u64 = 6u64
+pub const SI_LAST_X: u64 = 7u64
+pub const SI_LAST_Y: u64 = 8u64
+pub const SI_QUERY_DELAY_MS: u64 = 9u64
+pub const SI_WRAP_SELECTION: u64 = 10u64
+pub const SI_SHOW_ICONS: u64 = 11u64
+pub const SI_SHOW_SUBTITLES: u64 = 12u64
+pub const SI_SHOW_BADGES: u64 = 13u64
+pub const SI_SHOW_SHORTCUT_HINTS: u64 = 14u64
+pub const SI_SHOW_RESULT_NUMBERS: u64 = 15u64
+pub const SI_CALC_GLOBAL: u64 = 16u64
+pub const SI_USAGE_BOOST: u64 = 17u64
+pub const SI_SINGLE_CLICK_LAUNCH: u64 = 18u64
+pub const SI_COMPACT_EMPTY_QUERY: u64 = 19u64
+pub const SI_SEARCH_ENGINE: u64 = 20u64
+pub const SI_SNIPPET_GLOBAL_EXPAND: u64 = 21u64
+pub const SI_SNIPPET_TRIGGER_MODE: u64 = 22u64
+pub const SI_SNIPPET_PALETTE_INSERT: u64 = 23u64
+pub const SI_GAME_MODE: u64 = 24u64
+
+pub struct CommandRecord {
+    pub name: str
+    pub target: str
+    pub args: str
+}
+
+pub struct SnippetRecord {
+    pub trigger: str
+    pub expansion: str
+}
+
+pub struct SettingsData {
+    pub ints: [i32; 25]
+    pub theme_key: str
+    pub excluded_apps: str
+}
+
+pub fn default_settings_data() -> SettingsData {
+    SettingsData {
+        ints: [
+            0,   // theme (THEME_BLOOD)
+            0,   // start_with_windows
+            1,   // start_hidden_in_tray
+            1,   // show_tray_icon
+            7,   // max_results
+            660, // window_width
+            0,   // position_mode (POS_UPPER)
+            -1,  // last_x
+            -1,  // last_y
+            0,   // query_delay_ms
+            1,   // wrap_selection
+            1,   // show_icons
+            1,   // show_subtitles
+            0,   // show_badges
+            1,   // show_shortcut_hints
+            0,   // show_result_numbers
+            1,   // calc_global
+            1,   // usage_boost
+            1,   // single_click_launch
+            0,   // compact_empty_query
+            0,   // search_engine (google)
+            1,   // snippet_global_expand
+            0,   // snippet_trigger_mode (immediate)
+            1,   // snippet_palette_insert
+            0,   // game_mode
+        ],
+        theme_key: "blood",
+        excluded_apps: "",
+    }
+}
+
+priv fn str_to_u16_vec_cs(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for ch in s.chars() {
+        if ch <= 0xFFFFu32 {
+            out.push(ch.to_u16())
+        } else {
+            let u = ch - 0x10000u32
+            out.push((0xD800u32 + (u / 1024u32)).to_u16())
+            out.push((0xDC00u32 + (u % 1024u32)).to_u16())
+        }
+    }
+    out
+}
+
+priv fn lower_ascii_str(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+priv fn eq_str_ci_cs(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+priv fn trim_inline_ws_str(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let st: u64 = 0u64
+    let en = b.len()
+    while st < en && (b[st] == 32u8 || b[st] == 9u8) { st = st + 1u64 }
+    while en > st && (b[en - 1u64] == 32u8 || b[en - 1u64] == 9u8) { en = en - 1u64 }
+    if st == 0u64 && en == b.len() { s.clone() } else { std.text.from_utf8_lossy(b.view_of()[st..en]) }
+}
+
+priv fn split_lines_crlf(text: str) -> Vec<str> {
+    let b = std.bytes.of_str(text)
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 10u8 {
+            let end = if i > start && b[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            out.push(std.text.from_utf8_lossy(b.view_of()[start..end]))
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start <= b.len() {
+        let end = if b.len() > start && b[b.len() - 1u64] == 13u8 { b.len() - 1u64 } else { b.len() }
+        // Match C next_line: skip trailing empty line produced solely by final '\n'.
+        if start < b.len() {
+            out.push(std.text.from_utf8_lossy(b.view_of()[start..end]))
+        }
+    }
+    out
+}
+
+priv fn read_utf8_strict(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if !exists { return .None }
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if raw.len() > max_bytes { return .None }
+    for i in 0..raw.len() {
+        if raw[i] == 0u8 { return .None }
+    }
+    let start: u64 = if raw.len() >= 3u64 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+    let decoded = std.text.from_utf8_slice(raw.view_of()[start..raw.len()]) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(decoded)
+}
+
+priv fn write_bytes_atomic_str(path: str, data: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let bytes = std.bytes.of_str(data)
+    std.sys.Fs.write_atomic(path, bytes.view_of()) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+priv fn seed_if_missing(path: str, content: str) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    if exists { return true }
+    write_bytes_atomic_str(path, content)
+}
+
+pub fn position_mode_name(mode: i32) -> str {
+    if mode == 1 { "center" }
+    else if mode == 2 { "top-left" }
+    else if mode == 3 { "top-right" }
+    else if mode == 4 { "left" }
+    else if mode == 5 { "right" }
+    else if mode == 6 { "bottom-left" }
+    else if mode == 7 { "bottom-center" }
+    else if mode == 8 { "bottom-right" }
+    else { "upper" }
+}
+
+pub fn search_engine_name(engine: i32) -> str {
+    if engine == 1 { "duckduckgo" }
+    else if engine == 2 { "bing" }
+    else if engine == 3 { "github" }
+    else { "google" }
+}
+
+pub fn expander_trigger_mode_name(mode: i32) -> str {
+    if mode == 1 { "tab" }
+    else if mode == 2 { "space" }
+    else if mode == 3 { "enter" }
+    else if mode == 4 { "space_tab" }
+    else { "immediate" }
+}
+
+priv fn resolve_builtin_theme_idx(key: str) -> i32 {
+    let lookup = if eq_str_ci_cs(key, "white") { "light" } else { key }
+    let themes = builtin_themes()
+    for i in 0..themes.len() {
+        if eq_str_ci_cs(lookup, themes[i].key) || eq_str_ci_cs(lookup, themes[i].label) {
+            return i.to_i32()
+        }
+    }
+    0
+}
+
+priv fn push_kv_bool(mut b: std.bytes.Bytes, key: str, val: i32) {
+    b.push_str(key)
+    b.push_str(if val != 0 { "=true\r\n" } else { "=false\r\n" })
+}
+
+priv fn push_kv_str(mut b: std.bytes.Bytes, key: str, val: str) {
+    b.push_str(key)
+    b.push_byte(61u8)
+    b.push_str(val)
+    b.push_str("\r\n")
+}
+
+priv fn push_kv_int(mut b: std.bytes.Bytes, key: str, val: i32) {
+    b.push_str(key)
+    b.push_byte(61u8)
+    b.push_i64(val.to_i64())
+    b.push_str("\r\n")
+}
+
+pub fn format_settings_ini(s: SettingsData) -> str {
+    let max_r = clamp_int_impl(s.ints[SI_MAX_RESULTS], 5, 12)
+    let win_w = clamp_int_impl(s.ints[SI_WINDOW_WIDTH], 520, 920)
+    let delay = clamp_int_impl(s.ints[SI_QUERY_DELAY_MS], 0, 300)
+    let tkey = if s.theme_key.is_empty() {
+        let themes = builtin_themes()
+        let tidx = clamp_int_impl(s.ints[SI_THEME], 0, themes.len().to_i32() - 1).to_u64()
+        themes[tidx].key.clone()
+    } else {
+        s.theme_key.clone()
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("# BLaunch preferences. Unknown keys are ignored for future compatibility.\r\n")
+    push_kv_str(mut b, "theme", tkey)
+    push_kv_bool(mut b, "start_with_windows", s.ints[SI_START_WITH_WINDOWS])
+    push_kv_bool(mut b, "start_hidden_in_tray", s.ints[SI_START_HIDDEN_IN_TRAY])
+    push_kv_bool(mut b, "show_tray_icon", s.ints[SI_SHOW_TRAY_ICON])
+    push_kv_int(mut b, "max_results", max_r)
+    push_kv_int(mut b, "window_width", win_w)
+    push_kv_str(mut b, "position_mode", position_mode_name(s.ints[SI_POSITION_MODE]))
+    push_kv_int(mut b, "last_x", s.ints[SI_LAST_X])
+    push_kv_int(mut b, "last_y", s.ints[SI_LAST_Y])
+    push_kv_int(mut b, "query_delay_ms", delay)
+    push_kv_bool(mut b, "wrap_selection", s.ints[SI_WRAP_SELECTION])
+    push_kv_bool(mut b, "show_icons", s.ints[SI_SHOW_ICONS])
+    push_kv_bool(mut b, "show_subtitles", s.ints[SI_SHOW_SUBTITLES])
+    push_kv_bool(mut b, "show_badges", s.ints[SI_SHOW_BADGES])
+    push_kv_bool(mut b, "show_shortcut_hints", s.ints[SI_SHOW_SHORTCUT_HINTS])
+    push_kv_bool(mut b, "show_result_numbers", s.ints[SI_SHOW_RESULT_NUMBERS])
+    push_kv_bool(mut b, "calc_global", s.ints[SI_CALC_GLOBAL])
+    push_kv_bool(mut b, "usage_boost", s.ints[SI_USAGE_BOOST])
+    push_kv_bool(mut b, "single_click_launch", s.ints[SI_SINGLE_CLICK_LAUNCH])
+    push_kv_bool(mut b, "compact_empty_query", s.ints[SI_COMPACT_EMPTY_QUERY])
+    push_kv_str(mut b, "search_engine", search_engine_name(s.ints[SI_SEARCH_ENGINE]))
+    push_kv_bool(mut b, "snippet_global_expand", s.ints[SI_SNIPPET_GLOBAL_EXPAND])
+    push_kv_str(mut b, "snippet_trigger_mode", expander_trigger_mode_name(s.ints[SI_SNIPPET_TRIGGER_MODE]))
+    push_kv_bool(mut b, "snippet_palette_insert", s.ints[SI_SNIPPET_PALETTE_INSERT])
+    push_kv_str(mut b, "snippet_excluded_apps", s.excluded_apps)
+    push_kv_bool(mut b, "game_mode", s.ints[SI_GAME_MODE])
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn parse_settings_ini(text: str) -> SettingsData {
+    let s = default_settings_data()
+    let lines = split_lines_crlf(text)
+    let iv: [i32; 1] = [0]
+    for i in 0..lines.len() {
+        let line = trim_inline_ws_str(lines[i])
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") || line.starts_with("[") {
+            continue
+        }
+        let sep = line.find("=") catch {
+            NotFound { .. } => continue
+        }
+        let k = trim_inline_ws_str(line[0..sep].clone())
+        let v = trim_inline_ws_str(line[(sep + 1u64)..line.len()].clone())
+        let vu = str_to_u16_vec_cs(v)
+        let vv = vu.view_of()
+
+        if eq_str_ci_cs(k, "theme") {
+            if !v.is_empty() {
+                s.theme_key = lower_ascii_str(v)
+                s.ints[SI_THEME] = resolve_builtin_theme_idx(v)
+            }
+        } else if eq_str_ci_cs(k, "start_with_windows") {
+            s.ints[SI_START_WITH_WINDOWS] = parse_bool(vv, s.ints[SI_START_WITH_WINDOWS])
+        } else if eq_str_ci_cs(k, "start_hidden_in_tray") {
+            s.ints[SI_START_HIDDEN_IN_TRAY] = parse_bool(vv, s.ints[SI_START_HIDDEN_IN_TRAY])
+        } else if eq_str_ci_cs(k, "show_tray_icon") {
+            s.ints[SI_SHOW_TRAY_ICON] = parse_bool(vv, s.ints[SI_SHOW_TRAY_ICON])
+        } else if eq_str_ci_cs(k, "max_results") {
+            if parse_int(vv, mut iv) != 0 { s.ints[SI_MAX_RESULTS] = clamp_int_impl(iv[0], 5, 12) }
+        } else if eq_str_ci_cs(k, "window_width") {
+            if parse_int(vv, mut iv) != 0 { s.ints[SI_WINDOW_WIDTH] = clamp_int_impl(iv[0], 520, 920) }
+        } else if eq_str_ci_cs(k, "position_mode") {
+            s.ints[SI_POSITION_MODE] = parse_position_mode(vv, s.ints[SI_POSITION_MODE])
+        } else if eq_str_ci_cs(k, "last_x") {
+            if parse_int(vv, mut iv) != 0 { s.ints[SI_LAST_X] = iv[0] }
+        } else if eq_str_ci_cs(k, "last_y") {
+            if parse_int(vv, mut iv) != 0 { s.ints[SI_LAST_Y] = iv[0] }
+        } else if eq_str_ci_cs(k, "query_delay_ms") {
+            if parse_int(vv, mut iv) != 0 { s.ints[SI_QUERY_DELAY_MS] = clamp_int_impl(iv[0], 0, 300) }
+        } else if eq_str_ci_cs(k, "wrap_selection") {
+            s.ints[SI_WRAP_SELECTION] = parse_bool(vv, s.ints[SI_WRAP_SELECTION])
+        } else if eq_str_ci_cs(k, "show_icons") {
+            s.ints[SI_SHOW_ICONS] = parse_bool(vv, s.ints[SI_SHOW_ICONS])
+        } else if eq_str_ci_cs(k, "show_subtitles") {
+            s.ints[SI_SHOW_SUBTITLES] = parse_bool(vv, s.ints[SI_SHOW_SUBTITLES])
+        } else if eq_str_ci_cs(k, "show_badges") {
+            s.ints[SI_SHOW_BADGES] = parse_bool(vv, s.ints[SI_SHOW_BADGES])
+        } else if eq_str_ci_cs(k, "show_shortcut_hints") {
+            s.ints[SI_SHOW_SHORTCUT_HINTS] = parse_bool(vv, s.ints[SI_SHOW_SHORTCUT_HINTS])
+        } else if eq_str_ci_cs(k, "show_result_numbers") {
+            s.ints[SI_SHOW_RESULT_NUMBERS] = parse_bool(vv, s.ints[SI_SHOW_RESULT_NUMBERS])
+        } else if eq_str_ci_cs(k, "calc_global") {
+            s.ints[SI_CALC_GLOBAL] = parse_bool(vv, s.ints[SI_CALC_GLOBAL])
+        } else if eq_str_ci_cs(k, "usage_boost") {
+            s.ints[SI_USAGE_BOOST] = parse_bool(vv, s.ints[SI_USAGE_BOOST])
+        } else if eq_str_ci_cs(k, "single_click_launch") {
+            s.ints[SI_SINGLE_CLICK_LAUNCH] = parse_bool(vv, s.ints[SI_SINGLE_CLICK_LAUNCH])
+        } else if eq_str_ci_cs(k, "compact_empty_query") {
+            s.ints[SI_COMPACT_EMPTY_QUERY] = parse_bool(vv, s.ints[SI_COMPACT_EMPTY_QUERY])
+        } else if eq_str_ci_cs(k, "search_engine") {
+            s.ints[SI_SEARCH_ENGINE] = parse_search_engine(vv, s.ints[SI_SEARCH_ENGINE])
+        } else if eq_str_ci_cs(k, "snippet_global_expand") {
+            s.ints[SI_SNIPPET_GLOBAL_EXPAND] = parse_bool(vv, s.ints[SI_SNIPPET_GLOBAL_EXPAND])
+        } else if eq_str_ci_cs(k, "snippet_trigger_mode") {
+            s.ints[SI_SNIPPET_TRIGGER_MODE] = parse_expander_trigger_mode(vv, s.ints[SI_SNIPPET_TRIGGER_MODE])
+        } else if eq_str_ci_cs(k, "snippet_palette_insert") {
+            s.ints[SI_SNIPPET_PALETTE_INSERT] = parse_bool(vv, s.ints[SI_SNIPPET_PALETTE_INSERT])
+        } else if eq_str_ci_cs(k, "snippet_excluded_apps") {
+            s.excluded_apps = v
+        } else if eq_str_ci_cs(k, "game_mode") {
+            s.ints[SI_GAME_MODE] = parse_bool(vv, s.ints[SI_GAME_MODE])
+        }
+    }
+    s
+}
+
+pub fn seed_config_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    let ok_dirs = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "plugins"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "plugin-data"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "themes"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok_dirs { return false }
+
+    let cmds_ok = seed_if_missing(
+        std.path.join(dir, "commands.tsv"),
+        "# Name<TAB>Target<TAB>OptionalArgs. Save as UTF-8.\r\n# Add custom commands, URLs, scripts, or shortcuts here, or press Ctrl+N in BLaunch.\r\n",
+    )
+    let snips_ok = seed_if_missing(
+        std.path.join(dir, "snippets.tsv"),
+        "# Trigger<TAB>Text. Save as UTF-8.\r\n;thanks\tThanks for your help!\r\n;brb\tBe right back.\r\n;sign\tBest,\\nYour name\r\n",
+    )
+    let keys_ok = seed_if_missing(
+        std.path.join(dir, "shortcuts.ini"),
+        "# Save and choose Reload configuration in the tray, or configure in Settings > Shortcuts.\r\nlauncher=Shift+Esc\r\n",
+    )
+    let prefs_ok = seed_if_missing(
+        std.path.join(dir, "settings.ini"),
+        format_settings_ini(default_settings_data()),
+    )
+    let plg_ok = seed_if_missing(
+        std.path.join(dir, "plugins.ini"),
+        "# BLaunch plugin configuration.\r\n# First-party (1P) plugins are built-in, out-of-the-box (OOB), and officially supported.\r\n# Third-party (3P) plugins are external JSON-RPC extensions in plugins\\; they are user-managed and unsupported.\r\n# Format: <plugin_id><Tab><enabled 0|1><Tab><action_keyword>\r\n",
+    )
+    cmds_ok && snips_ok && keys_ok && prefs_ok && plg_ok
+}
+
+pub fn format_shortcuts_ini(mods: u32, vk: u32) -> str {
+    let hk_buf: [u16; 64] = [0u16; 64]
+    let n = format_hotkey_impl(mods, vk, 0, mut hk_buf)
+    let sb = std.bytes.Bytes.new()
+    for i in 0..n.to_u64() {
+        sb.push_byte(hk_buf[i].to_u8())
+    }
+    let hk_str = std.text.from_utf8_lossy(sb.view_of())
+    "# Save and choose Reload configuration in the tray, or configure in Settings > Shortcuts.\r\nlauncher=${hk_str}\r\n"
+}
+
+pub fn parse_shortcuts_ini(text: str) -> Option<(u32, u32)> {
+    let lines = split_lines_crlf(text)
+    let seen_launcher = false
+    let seen_snippets = false
+    let out_mv: [u32; 2] = [0u32, 0u32]
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.is_empty() || line.starts_with("#") { continue }
+        let sep = line.find("=") catch {
+            NotFound { .. } => return .None
+        }
+        let k = line[0..sep]
+        let v = line[(sep + 1u64)..line.len()]
+        if eq_str_ci_cs(k, "launcher") {
+            if seen_launcher { return .None }
+            let vu = str_to_u16_vec_cs(v)
+            if parse_hotkey_impl(vu.view_of(), mut out_mv) == 0 { return .None }
+            seen_launcher = true
+        } else if eq_str_ci_cs(k, "snippets") {
+            if seen_snippets { return .None }
+            // Legacy snippets= key is ignored; Text Expander has no separate hotkey.
+            seen_snippets = true
+        } else {
+            return .None
+        }
+    }
+    if seen_launcher { .Some((out_mv[0], out_mv[1])) } else { .None }
+}
+
+priv fn sort_commands(mut items: Vec<CommandRecord>) {
+    if items.len() < 2u64 { return }
+    std.sort.sort_by_key(mut items.items.slice_mut(0u64, items.len())) { a => std.text.ascii_lower_str(a.name) }
+}
+
+priv fn sort_snippets(mut items: Vec<SnippetRecord>) {
+    if items.len() < 2u64 { return }
+    std.sort.sort_by_key(mut items.items.slice_mut(0u64, items.len())) { a => std.text.ascii_lower_str(a.trigger) }
+}
+
+// Returns (ok, bad_line_1based, records).
+pub fn parse_commands_tsv(text: str) -> (bool, u32, Vec<CommandRecord>) {
+    let out: Vec<CommandRecord> = []
+    let lines = split_lines_crlf(text)
+    for i in 0..lines.len() {
+        let line_no = (i + 1u64).to_u32()
+        let line = lines[i]
+        if line.is_empty() || line.starts_with("#") { continue }
+        let tab1 = line.find("\t") catch {
+            NotFound { .. } => return (false, line_no, [])
+        }
+        let name = line[0..tab1]
+        let rest = line[(tab1 + 1u64)..line.len()]
+        let tab2_opt: Option<u64> = try {
+            .Some(rest.find("\t")?)
+        } catch {
+            NotFound { .. } => .None
+        }
+        let target_esc = match tab2_opt {
+            .Some(tab2) => rest[0..tab2]
+            .None => rest
+        }
+        let args_esc = match tab2_opt {
+            .Some(tab2) => rest[(tab2 + 1u64)..rest.len()]
+            .None => ""
+        }
+        let name_u16 = str_to_u16_vec_cs(name)
+        if out.len() >= MAX_COMMANDS_STORE || valid_command_name_impl(name_u16.view_of()) == 0 {
+            return (false, line_no, [])
+        }
+        let .Some(target) = unescape_tsv_utf8(target_esc, false, MAX_CMD_TARGET_U16) else {
+            return (false, line_no, [])
+        }
+        let .Some(args) = unescape_tsv_utf8(args_esc, true, MAX_CMD_ARGS_U16) else {
+            return (false, line_no, [])
+        }
+        for j in 0..out.len() {
+            if eq_str_ci_cs(name, out[j].name) {
+                return (false, line_no, [])
+            }
+        }
+        out.push(CommandRecord { name: name.clone(), target: target, args: args })
+    }
+    sort_commands(mut out)
+    (true, 0u32, out)
+}
+
+pub fn format_commands_tsv(items: [CommandRecord]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("# Name<TAB>Target<TAB>OptionalArgs. Save as UTF-8.\r\n")
+    b.push_str("# Managed by BLaunch. Press Ctrl+N in the launcher to add a command.\r\n")
+    for i in 0..items.len() {
+        b.push_str(items[i].name)
+        b.push_byte(9u8)
+        b.push_str(escape_tsv_utf8(items[i].target))
+        if !items[i].args.is_empty() {
+            b.push_byte(9u8)
+            b.push_str(escape_tsv_utf8(items[i].args))
+        }
+        b.push_str("\r\n")
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+// Returns (ok, bad_line_1based, records).
+pub fn parse_snippets_tsv(text: str) -> (bool, u32, Vec<SnippetRecord>) {
+    let out: Vec<SnippetRecord> = []
+    let lines = split_lines_crlf(text)
+    for i in 0..lines.len() {
+        let line_no = (i + 1u64).to_u32()
+        let line = lines[i]
+        if line.is_empty() || line.starts_with("#") { continue }
+        let tab = line.find("\t") catch {
+            NotFound { .. } => return (false, line_no, [])
+        }
+        let trig = line[0..tab]
+        let exp_esc = line[(tab + 1u64)..line.len()]
+        let trig_u16 = str_to_u16_vec_cs(trig)
+        if out.len() >= MAX_SNIPPETS_STORE || valid_trigger_impl(trig_u16.view_of()) == 0 {
+            return (false, line_no, [])
+        }
+        let .Some(exp) = unescape_tsv_utf8(exp_esc, false, MAX_EXPANSION_U16) else {
+            return (false, line_no, [])
+        }
+        for j in 0..out.len() {
+            if eq_str_ci_cs(trig, out[j].trigger) {
+                return (false, line_no, [])
+            }
+        }
+        out.push(SnippetRecord { trigger: trig.clone(), expansion: exp })
+    }
+    sort_snippets(mut out)
+    (true, 0u32, out)
+}
+
+pub fn format_snippets_tsv(items: [SnippetRecord]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("# Trigger<TAB>Text. Save as UTF-8.\r\n")
+    for i in 0..items.len() {
+        b.push_str(items[i].trigger)
+        b.push_byte(9u8)
+        b.push_str(escape_tsv_utf8(items[i].expansion))
+        b.push_str("\r\n")
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+// --- Binary record packing helpers (zero escaping ambiguity across C boundary) ---
+
+priv fn read_u32_le(buf: [u8], off: u64) -> Option<u32> {
+    if off + 4u64 > buf.len() { return .None }
+    let v = buf[off].to_u32() |
+            (buf[off + 1u64].to_u32() << 8u32) |
+            (buf[off + 2u64].to_u32() << 16u32) |
+            (buf[off + 3u64].to_u32() << 24u32)
+    .Some(v)
+}
+
+priv fn read_lp_str(buf: [u8], off: u64) -> Option<(str, u64)> {
+    let .Some(len_u32) = read_u32_le(buf, off) else { return .None }
+    let len = len_u32.to_u64()
+    let start = off + 4u64
+    if start + len > buf.len() { return .None }
+    let s = std.text.from_utf8_slice(buf[start..(start + len)]) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some((s, start + len))
+}
+
+priv fn copy_bytes_to_out(src: [u8], mut out: [u8]) -> i32 {
+    if out.is_empty() { return 0 }
+    if src.len() > out.len() { return -1 }
+    for i in 0..src.len() { out[i] = src[i] }
+    src.len().to_i32()
+}
+
+priv fn copy_str_to_c_u8(s: str, mut out: [u8]) -> i32 {
+    if out.is_empty() { return 0 }
+    let sb = std.bytes.of_str(s)
+    let n = std.num.min(sb.len(), out.len() - 1u64)
+    for i in 0..n { out[i] = sb[i] }
+    out[n] = 0u8
+    n.to_i32()
+}
+
+pub fn pack_commands(items: [CommandRecord]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(items.len().to_u32())
+    for i in 0..items.len() {
+        let nb = std.bytes.of_str(items[i].name)
+        let tb = std.bytes.of_str(items[i].target)
+        let ab = std.bytes.of_str(items[i].args)
+        b.push_u32_le(nb.len().to_u32())
+        b.push_bytes(nb.view_of())
+        b.push_u32_le(tb.len().to_u32())
+        b.push_bytes(tb.view_of())
+        b.push_u32_le(ab.len().to_u32())
+        b.push_bytes(ab.view_of())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn unpack_commands(buf: [u8]) -> Option<Vec<CommandRecord>> {
+    let .Some(count_u32) = read_u32_le(buf, 0u64) else { return .None }
+    let count = count_u32.to_u64()
+    if count > MAX_COMMANDS_STORE { return .None }
+    let off: u64 = 4u64
+    let out: Vec<CommandRecord> = []
+    for _ in 0..count {
+        let .Some((name, o1)) = read_lp_str(buf, off) else { return .None }
+        let .Some((target, o2)) = read_lp_str(buf, o1) else { return .None }
+        let .Some((args, o3)) = read_lp_str(buf, o2) else { return .None }
+        off = o3
+        out.push(CommandRecord { name: name.clone(), target: target, args: args })
+    }
+    .Some(out)
+}
+
+pub fn pack_snippets(items: [SnippetRecord]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(items.len().to_u32())
+    for i in 0..items.len() {
+        let tb = std.bytes.of_str(items[i].trigger)
+        let eb = std.bytes.of_str(items[i].expansion)
+        b.push_u32_le(tb.len().to_u32())
+        b.push_bytes(tb.view_of())
+        b.push_u32_le(eb.len().to_u32())
+        b.push_bytes(eb.view_of())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn unpack_snippets(buf: [u8]) -> Option<Vec<SnippetRecord>> {
+    let .Some(count_u32) = read_u32_le(buf, 0u64) else { return .None }
+    let count = count_u32.to_u64()
+    if count > MAX_SNIPPETS_STORE { return .None }
+    let off: u64 = 4u64
+    let out: Vec<SnippetRecord> = []
+    for _ in 0..count {
+        let .Some((trig, o1)) = read_lp_str(buf, off) else { return .None }
+        let .Some((exp, o2)) = read_lp_str(buf, o1) else { return .None }
+        off = o2
+        out.push(SnippetRecord { trigger: trig.clone(), expansion: exp })
+    }
+    .Some(out)
+}
+
+// --- C FFI exports (mirrored in package.blood and native/blaunch.h) ---
+
+@export("blaunch_seed_config_dir")
+pub fn seed_config_dir_c(dir_u8: [u8]) -> i32 {
+    let dir = std.text.from_utf8_lossy(dir_u8)
+    let ok = provide { std.sys.SystemFs } { seed_config_dir(dir) }
+    if ok { 1 } else { 0 }
+}
+
+@export("blaunch_load_settings_file")
+pub fn load_settings_file_c(
+    path_u8: [u8],
+    mut out_ints: [i32],
+    mut theme_out: [u8],
+    mut excl_out: [u8],
+) -> i32 {
+    let path = std.text.from_utf8_lossy(path_u8)
+    let parsed = provide { std.sys.SystemFs } {
+        read_utf8_strict(path, CONFIG_FILE_MAX_BYTES)
+    }
+    let found = parsed is .Some(_)
+    let data = match move parsed {
+        .Some(text) => parse_settings_ini(text)
+        .None => default_settings_data()
+    }
+    let n = std.num.min(out_ints.len(), SETTING_INT_COUNT)
+    for i in 0..n {
+        out_ints[i] = data.ints[i]
+    }
+    let _ = copy_str_to_c_u8(data.theme_key, mut theme_out)
+    let _ = copy_str_to_c_u8(data.excluded_apps, mut excl_out)
+    if found { 1 } else { 0 }
+}
+
+@export("blaunch_save_settings_file")
+pub fn save_settings_file_c(
+    path_u8: [u8],
+    vals: [i32],
+    theme_u8: [u8],
+    excl_u8: [u8],
+) -> i32 {
+    let path = std.text.from_utf8_lossy(path_u8)
+    let data = default_settings_data()
+    let n = std.num.min(vals.len(), SETTING_INT_COUNT)
+    for i in 0..n {
+        data.ints[i] = vals[i]
+    }
+    data.theme_key = std.text.from_utf8_lossy(theme_u8)
+    data.excluded_apps = std.text.from_utf8_lossy(excl_u8)
+    let text = format_settings_ini(data)
+    let ok = provide { std.sys.SystemFs } { write_bytes_atomic_str(path, text) }
+    if ok { 1 } else { 0 }
+}
+
+@export("blaunch_load_hotkeys_file")
+pub fn load_hotkeys_file_c(path_u8: [u8], mut out_mods_vk: [u32]) -> i32 {
+    let path = std.text.from_utf8_lossy(path_u8)
+    let raw = provide { std.sys.SystemFs } {
+        read_utf8_strict(path, CONFIG_FILE_MAX_BYTES)
+    }
+    let .Some(text) = raw else { return 0 }
+    let .Some((mods, vk)) = parse_shortcuts_ini(text) else { return 0 }
+    if out_mods_vk.len() >= 2u64 {
+        out_mods_vk[0] = mods
+        out_mods_vk[1] = vk
+    }
+    1
+}
+
+@export("blaunch_save_hotkeys_file")
+pub fn save_hotkeys_file_c(path_u8: [u8], mods: u32, vk: u32) -> i32 {
+    let path = std.text.from_utf8_lossy(path_u8)
+    let text = format_shortcuts_ini(mods, vk)
+    let ok = provide { std.sys.SystemFs } { write_bytes_atomic_str(path, text) }
+    if ok { 1 } else { 0 }
+}
+
+@export("blaunch_load_commands_file")
+pub fn load_commands_file_c(
+    path_u8: [u8],
+    mut out_packed: [u8],
+    mut out_bad_line: [u32],
+) -> i32 {
+    if !out_bad_line.is_empty() { out_bad_line[0] = 0u32 }
+    let path = std.text.from_utf8_lossy(path_u8)
+    let raw = provide { std.sys.SystemFs } {
+        read_utf8_strict(path, CONFIG_FILE_MAX_BYTES)
+    }
+    let .Some(text) = raw else { return -1 }
+    let (ok, bad_line, items) = parse_commands_tsv(text)
+    if !ok {
+        if !out_bad_line.is_empty() { out_bad_line[0] = bad_line }
+        return -1
+    }
+    let packed = pack_commands(items.view_of())
+    copy_bytes_to_out(packed.view_of(), mut out_packed)
+}
+
+@export("blaunch_save_commands_file")
+pub fn save_commands_file_c(path_u8: [u8], packed: [u8]) -> i32 {
+    let path = std.text.from_utf8_lossy(path_u8)
+    let .Some(items) = unpack_commands(packed) else { return 0 }
+    let text = format_commands_tsv(items.view_of())
+    let ok = provide { std.sys.SystemFs } { write_bytes_atomic_str(path, text) }
+    if ok { 1 } else { 0 }
+}
+
+@export("blaunch_load_snippets_file")
+pub fn load_snippets_file_c(
+    path_u8: [u8],
+    mut out_packed: [u8],
+    mut out_bad_line: [u32],
+) -> i32 {
+    if !out_bad_line.is_empty() { out_bad_line[0] = 0u32 }
+    let path = std.text.from_utf8_lossy(path_u8)
+    let raw = provide { std.sys.SystemFs } {
+        read_utf8_strict(path, CONFIG_FILE_MAX_BYTES)
+    }
+    let .Some(text) = raw else { return -1 }
+    let (ok, bad_line, items) = parse_snippets_tsv(text)
+    if !ok {
+        if !out_bad_line.is_empty() { out_bad_line[0] = bad_line }
+        return -1
+    }
+    let packed = pack_snippets(items.view_of())
+    copy_bytes_to_out(packed.view_of(), mut out_packed)
+}
+
+@export("blaunch_save_snippets_file")
+pub fn save_snippets_file_c(path_u8: [u8], packed: [u8]) -> i32 {
+    let path = std.text.from_utf8_lossy(path_u8)
+    let .Some(items) = unpack_snippets(packed) else { return 0 }
+    let text = format_snippets_tsv(items.view_of())
+    let ok = provide { std.sys.SystemFs } { write_bytes_atomic_str(path, text) }
+    if ok { 1 } else { 0 }
+}

@@ -21,6 +21,7 @@ pub struct PaletteTokens {
     pub accent: ui.Color
     pub accent_soft: ui.Color
     pub accent_text: ui.Color
+    pub on_accent: ui.Color
     pub danger: ui.Color
     pub warn: ui.Color
     pub warn_soft: ui.Color
@@ -34,41 +35,50 @@ pub struct PaletteTokens {
     pub tile_adhoc: ui.Color
 }
 
-// 0=Obsidian Crimson (Blood), 1=Graphite Slate (Charcoal), 2=Midnight OLED (Black), 3=Paper (Light)
+// 10 curated built-in themes: 6 Dark (0..5) + 4 Light (6..9).
+// Community palettes adapted under their MIT Licenses:
+// - Nord (nordtheme/nord, MIT)
+// - Catppuccin Mocha & Latte (catppuccin/palette, MIT)
+// - Tokyo Night (folke/tokyonight.nvim, MIT)
+// - Solarized Light (altercation/solarized, MIT)
+// - Rosé Pine Dawn (rose-pine/rose-pine-theme, MIT)
+// Keep indices aligned with blaunch.builtin_themes() in src/themes.blood and ThemeId in native/blaunch.h.
+
+pub fn theme_count() -> u64 { 10u64 }
+
+pub fn theme_name(idx: u64) -> str {
+    if idx == 1u64 { "Graphite Slate" }
+    else if idx == 2u64 { "Midnight OLED" }
+    else if idx == 3u64 { "Nord" }
+    else if idx == 4u64 { "Catppuccin Mocha" }
+    else if idx == 5u64 { "Tokyo Night" }
+    else if idx == 6u64 { "Paper Light" }
+    else if idx == 7u64 { "Catppuccin Latte" }
+    else if idx == 8u64 { "Solarized Light" }
+    else if idx == 9u64 { "Rosé Pine Dawn" }
+    else { "Obsidian Crimson" }
+}
+
+pub fn theme_subtitle(idx: u64) -> str {
+    if idx == 1u64 { "Cool neutral slate" }
+    else if idx == 2u64 { "True near-black" }
+    else if idx == 3u64 { "Arctic frost · MIT" }
+    else if idx == 4u64 { "Soothing pastel · MIT" }
+    else if idx == 5u64 { "Deep indigo · MIT" }
+    else if idx == 6u64 { "Crisp neutral white" }
+    else if idx == 7u64 { "Soft daylight · MIT" }
+    else if idx == 8u64 { "Warm cream · MIT" }
+    else if idx == 9u64 { "Warm rose ivory · MIT" }
+    else { "BLaunch default" }
+}
+
+pub fn theme_is_dark(idx: u64) -> bool {
+    idx < 6u64
+}
+
 pub fn tokens_for(theme_idx: u64) -> PaletteTokens {
-    if theme_idx == 3u64 {
-        // Paper Light
-        PaletteTokens {
-            is_dark: false
-            ui_theme: ui.tokens.Theme.Light
-            canvas: ui.Color.from_rgb(0xfafafau32, 1.0)
-            surface: ui.Color.from_rgb(0xffffffu32, 1.0)
-            surface_elevated: ui.Color.from_rgb(0xf4f4f5u32, 1.0)
-            hover: ui.Color.from_rgb(0xf4f4f5u32, 1.0)
-            selected: ui.Color.from_rgb(0xededf0u32, 1.0)
-            selected_border: ui.Color.from_rgb(0xd4d4d8u32, 1.0)
-            border: ui.Color.from_rgb(0xe4e4e7u32, 1.0)
-            border_subtle: ui.Color.from_rgb(0xebebefu32, 1.0)
-            text: ui.Color.from_rgb(0x18181bu32, 1.0)
-            text_secondary: ui.Color.from_rgb(0x52525bu32, 1.0)
-            text_muted: ui.Color.from_rgb(0x71717au32, 1.0)
-            accent: ui.Color.from_rgb(0xdc2626u32, 1.0)
-            accent_soft: ui.Color.over_srgb(ui.Color.from_rgb(0xffffffu32, 1.0), ui.Color.from_rgb(0xdc2626u32, 1.0), 0.10)
-            accent_text: ui.Color.from_rgb(0xb91c1cu32, 1.0)
-            danger: ui.Color.from_rgb(0xdc2626u32, 1.0)
-            warn: ui.Color.from_rgb(0xd97706u32, 1.0)
-            warn_soft: ui.Color.over_srgb(ui.Color.from_rgb(0xffffffu32, 1.0), ui.Color.from_rgb(0xd97706u32, 1.0), 0.10)
-            success: ui.Color.from_rgb(0x16a34au32, 1.0)
-            keycap_bg: ui.Color.from_rgb(0xf4f4f5u32, 1.0)
-            keycap_border: ui.Color.from_rgb(0xd4d4d8u32, 1.0)
-            tile_app: ui.Color.from_rgb(0xeef2ffu32, 1.0)
-            tile_cmd: ui.Color.from_rgb(0xfef2f2u32, 1.0)
-            tile_snip: ui.Color.from_rgb(0xf0fdf4u32, 1.0)
-            tile_plugin: ui.Color.from_rgb(0xfaf5ffu32, 1.0)
-            tile_adhoc: ui.Color.from_rgb(0xfefce8u32, 1.0)
-        }
-    } else if theme_idx == 1u64 {
-        // Graphite Slate
+    if theme_idx == 1u64 {
+        // 1: Graphite Slate
         let acc = ui.Color.from_rgb(0x5e9bffu32, 1.0)
         let bg = ui.Color.from_rgb(0x121316u32, 1.0)
         PaletteTokens {
@@ -88,6 +98,7 @@ pub fn tokens_for(theme_idx: u64) -> PaletteTokens {
             accent: acc
             accent_soft: ui.Color.over_srgb(bg, acc, 0.14)
             accent_text: ui.Color.from_rgb(0x8bb8ffu32, 1.0)
+            on_accent: ui.Color.from_rgb(0x0b1220u32, 1.0)
             danger: ui.Color.from_rgb(0xef4444u32, 1.0)
             warn: ui.Color.from_rgb(0xf59e0bu32, 1.0)
             warn_soft: ui.Color.over_srgb(bg, ui.Color.from_rgb(0xf59e0bu32, 1.0), 0.14)
@@ -101,7 +112,7 @@ pub fn tokens_for(theme_idx: u64) -> PaletteTokens {
             tile_adhoc: ui.Color.from_rgb(0x2d281du32, 1.0)
         }
     } else if theme_idx == 2u64 {
-        // Midnight OLED
+        // 2: Midnight OLED
         let acc = ui.Color.from_rgb(0xdc2626u32, 1.0)
         let bg = ui.Color.from_rgb(0x09090bu32, 1.0)
         PaletteTokens {
@@ -121,6 +132,7 @@ pub fn tokens_for(theme_idx: u64) -> PaletteTokens {
             accent: acc
             accent_soft: ui.Color.over_srgb(bg, acc, 0.14)
             accent_text: ui.Color.from_rgb(0xff7d81u32, 1.0)
+            on_accent: ui.Color.from_rgb(0xffffffu32, 1.0)
             danger: ui.Color.from_rgb(0xf87171u32, 1.0)
             warn: ui.Color.from_rgb(0xfbbf24u32, 1.0)
             warn_soft: ui.Color.over_srgb(bg, ui.Color.from_rgb(0xfbbf24u32, 1.0), 0.14)
@@ -133,8 +145,246 @@ pub fn tokens_for(theme_idx: u64) -> PaletteTokens {
             tile_plugin: ui.Color.from_rgb(0x231d2bu32, 1.0)
             tile_adhoc: ui.Color.from_rgb(0x28231au32, 1.0)
         }
+    } else if theme_idx == 3u64 {
+        // 3: Nord (MIT, nordtheme/nord)
+        let acc = ui.Color.from_rgb(0x88c0d0u32, 1.0)
+        let bg = ui.Color.from_rgb(0x242933u32, 1.0)
+        PaletteTokens {
+            is_dark: true
+            ui_theme: ui.tokens.Theme.Dark
+            canvas: bg
+            surface: ui.Color.from_rgb(0x2e3440u32, 1.0)
+            surface_elevated: ui.Color.from_rgb(0x353c4au32, 1.0)
+            hover: ui.Color.from_rgb(0x3b4252u32, 1.0)
+            selected: ui.Color.from_rgb(0x434c5eu32, 1.0)
+            selected_border: ui.Color.from_rgb(0x4c566au32, 1.0)
+            border: ui.Color.from_rgb(0x3f4756u32, 1.0)
+            border_subtle: ui.Color.from_rgb(0x343b48u32, 1.0)
+            text: ui.Color.from_rgb(0xeceff4u32, 1.0)
+            text_secondary: ui.Color.from_rgb(0xd8dee9u32, 1.0)
+            text_muted: ui.Color.from_rgb(0x8f9ab0u32, 1.0)
+            accent: acc
+            accent_soft: ui.Color.over_srgb(bg, acc, 0.16)
+            accent_text: ui.Color.from_rgb(0xa3d1dfu32, 1.0)
+            on_accent: ui.Color.from_rgb(0x1e2430u32, 1.0)
+            danger: ui.Color.from_rgb(0xbf616au32, 1.0)
+            warn: ui.Color.from_rgb(0xebcb8bu32, 1.0)
+            warn_soft: ui.Color.over_srgb(bg, ui.Color.from_rgb(0xebcb8bu32, 1.0), 0.15)
+            success: ui.Color.from_rgb(0xa3be8cu32, 1.0)
+            keycap_bg: ui.Color.from_rgb(0x3b4252u32, 1.0)
+            keycap_border: ui.Color.from_rgb(0x4c566au32, 1.0)
+            tile_app: ui.Color.from_rgb(0x364156u32, 1.0)
+            tile_cmd: ui.Color.from_rgb(0x423845u32, 1.0)
+            tile_snip: ui.Color.from_rgb(0x33443fu32, 1.0)
+            tile_plugin: ui.Color.from_rgb(0x3e394eu32, 1.0)
+            tile_adhoc: ui.Color.from_rgb(0x464137u32, 1.0)
+        }
+    } else if theme_idx == 4u64 {
+        // 4: Catppuccin Mocha (MIT, catppuccin/palette)
+        let acc = ui.Color.from_rgb(0xcba6f7u32, 1.0)
+        let bg = ui.Color.from_rgb(0x181825u32, 1.0)
+        PaletteTokens {
+            is_dark: true
+            ui_theme: ui.tokens.Theme.Dark
+            canvas: bg
+            surface: ui.Color.from_rgb(0x1e1e2eu32, 1.0)
+            surface_elevated: ui.Color.from_rgb(0x252538u32, 1.0)
+            hover: ui.Color.from_rgb(0x2c2c42u32, 1.0)
+            selected: ui.Color.from_rgb(0x313244u32, 1.0)
+            selected_border: ui.Color.from_rgb(0x45475au32, 1.0)
+            border: ui.Color.from_rgb(0x313244u32, 1.0)
+            border_subtle: ui.Color.from_rgb(0x272738u32, 1.0)
+            text: ui.Color.from_rgb(0xcdd6f4u32, 1.0)
+            text_secondary: ui.Color.from_rgb(0xa6adc8u32, 1.0)
+            text_muted: ui.Color.from_rgb(0x7f849cu32, 1.0)
+            accent: acc
+            accent_soft: ui.Color.over_srgb(bg, acc, 0.15)
+            accent_text: ui.Color.from_rgb(0xdec4fau32, 1.0)
+            on_accent: ui.Color.from_rgb(0x11111bu32, 1.0)
+            danger: ui.Color.from_rgb(0xf38ba8u32, 1.0)
+            warn: ui.Color.from_rgb(0xf9e2afu32, 1.0)
+            warn_soft: ui.Color.over_srgb(bg, ui.Color.from_rgb(0xf9e2afu32, 1.0), 0.14)
+            success: ui.Color.from_rgb(0xa6e3a1u32, 1.0)
+            keycap_bg: ui.Color.from_rgb(0x292a3au32, 1.0)
+            keycap_border: ui.Color.from_rgb(0x45475au32, 1.0)
+            tile_app: ui.Color.from_rgb(0x292d46u32, 1.0)
+            tile_cmd: ui.Color.from_rgb(0x382838u32, 1.0)
+            tile_snip: ui.Color.from_rgb(0x243832u32, 1.0)
+            tile_plugin: ui.Color.from_rgb(0x342b47u32, 1.0)
+            tile_adhoc: ui.Color.from_rgb(0x3a3428u32, 1.0)
+        }
+    } else if theme_idx == 5u64 {
+        // 5: Tokyo Night (MIT, folke/tokyonight.nvim)
+        let acc = ui.Color.from_rgb(0x7aa2f7u32, 1.0)
+        let bg = ui.Color.from_rgb(0x16161eu32, 1.0)
+        PaletteTokens {
+            is_dark: true
+            ui_theme: ui.tokens.Theme.Dark
+            canvas: bg
+            surface: ui.Color.from_rgb(0x1a1b26u32, 1.0)
+            surface_elevated: ui.Color.from_rgb(0x212332u32, 1.0)
+            hover: ui.Color.from_rgb(0x24283bu32, 1.0)
+            selected: ui.Color.from_rgb(0x292e42u32, 1.0)
+            selected_border: ui.Color.from_rgb(0x3b4261u32, 1.0)
+            border: ui.Color.from_rgb(0x292e42u32, 1.0)
+            border_subtle: ui.Color.from_rgb(0x212434u32, 1.0)
+            text: ui.Color.from_rgb(0xc0caf5u32, 1.0)
+            text_secondary: ui.Color.from_rgb(0x9aa5ceu32, 1.0)
+            text_muted: ui.Color.from_rgb(0x6c7498u32, 1.0)
+            accent: acc
+            accent_soft: ui.Color.over_srgb(bg, acc, 0.16)
+            accent_text: ui.Color.from_rgb(0x96b6fau32, 1.0)
+            on_accent: ui.Color.from_rgb(0x15161eu32, 1.0)
+            danger: ui.Color.from_rgb(0xf7768eu32, 1.0)
+            warn: ui.Color.from_rgb(0xe0af68u32, 1.0)
+            warn_soft: ui.Color.over_srgb(bg, ui.Color.from_rgb(0xe0af68u32, 1.0), 0.14)
+            success: ui.Color.from_rgb(0x9ece6au32, 1.0)
+            keycap_bg: ui.Color.from_rgb(0x24283bu32, 1.0)
+            keycap_border: ui.Color.from_rgb(0x3b4261u32, 1.0)
+            tile_app: ui.Color.from_rgb(0x232b45u32, 1.0)
+            tile_cmd: ui.Color.from_rgb(0x362436u32, 1.0)
+            tile_snip: ui.Color.from_rgb(0x213430u32, 1.0)
+            tile_plugin: ui.Color.from_rgb(0x2f2644u32, 1.0)
+            tile_adhoc: ui.Color.from_rgb(0x383124u32, 1.0)
+        }
+    } else if theme_idx == 6u64 {
+        // 6: Paper Light
+        let acc = ui.Color.from_rgb(0xdc2626u32, 1.0)
+        let bg = ui.Color.from_rgb(0xfafafau32, 1.0)
+        PaletteTokens {
+            is_dark: false
+            ui_theme: ui.tokens.Theme.Light
+            canvas: bg
+            surface: ui.Color.from_rgb(0xffffffu32, 1.0)
+            surface_elevated: ui.Color.from_rgb(0xf4f4f5u32, 1.0)
+            hover: ui.Color.from_rgb(0xf4f4f5u32, 1.0)
+            selected: ui.Color.from_rgb(0xededf0u32, 1.0)
+            selected_border: ui.Color.from_rgb(0xd4d4d8u32, 1.0)
+            border: ui.Color.from_rgb(0xe4e4e7u32, 1.0)
+            border_subtle: ui.Color.from_rgb(0xebebefu32, 1.0)
+            text: ui.Color.from_rgb(0x18181bu32, 1.0)
+            text_secondary: ui.Color.from_rgb(0x52525bu32, 1.0)
+            text_muted: ui.Color.from_rgb(0x71717au32, 1.0)
+            accent: acc
+            accent_soft: ui.Color.over_srgb(ui.Color.from_rgb(0xffffffu32, 1.0), acc, 0.10)
+            accent_text: ui.Color.from_rgb(0xb91c1cu32, 1.0)
+            on_accent: ui.Color.from_rgb(0xffffffu32, 1.0)
+            danger: ui.Color.from_rgb(0xdc2626u32, 1.0)
+            warn: ui.Color.from_rgb(0xd97706u32, 1.0)
+            warn_soft: ui.Color.over_srgb(ui.Color.from_rgb(0xffffffu32, 1.0), ui.Color.from_rgb(0xd97706u32, 1.0), 0.10)
+            success: ui.Color.from_rgb(0x16a34au32, 1.0)
+            keycap_bg: ui.Color.from_rgb(0xf4f4f5u32, 1.0)
+            keycap_border: ui.Color.from_rgb(0xd4d4d8u32, 1.0)
+            tile_app: ui.Color.from_rgb(0xeef2ffu32, 1.0)
+            tile_cmd: ui.Color.from_rgb(0xfef2f2u32, 1.0)
+            tile_snip: ui.Color.from_rgb(0xf0fdf4u32, 1.0)
+            tile_plugin: ui.Color.from_rgb(0xfaf5ffu32, 1.0)
+            tile_adhoc: ui.Color.from_rgb(0xfefce8u32, 1.0)
+        }
+    } else if theme_idx == 7u64 {
+        // 7: Catppuccin Latte (MIT, catppuccin/palette)
+        let acc = ui.Color.from_rgb(0x8839efu32, 1.0)
+        let surf = ui.Color.from_rgb(0xffffffu32, 1.0)
+        PaletteTokens {
+            is_dark: false
+            ui_theme: ui.tokens.Theme.Light
+            canvas: ui.Color.from_rgb(0xeff1f5u32, 1.0)
+            surface: surf
+            surface_elevated: ui.Color.from_rgb(0xe6e9efu32, 1.0)
+            hover: ui.Color.from_rgb(0xe6e9efu32, 1.0)
+            selected: ui.Color.from_rgb(0xdce0e8u32, 1.0)
+            selected_border: ui.Color.from_rgb(0xbcc0ccu32, 1.0)
+            border: ui.Color.from_rgb(0xd1d5deu32, 1.0)
+            border_subtle: ui.Color.from_rgb(0xe1e4ecu32, 1.0)
+            text: ui.Color.from_rgb(0x4c4f69u32, 1.0)
+            text_secondary: ui.Color.from_rgb(0x5c5f77u32, 1.0)
+            text_muted: ui.Color.from_rgb(0x6c6f85u32, 1.0)
+            accent: acc
+            accent_soft: ui.Color.over_srgb(surf, acc, 0.10)
+            accent_text: ui.Color.from_rgb(0x6d28d9u32, 1.0)
+            on_accent: ui.Color.from_rgb(0xffffffu32, 1.0)
+            danger: ui.Color.from_rgb(0xd20f39u32, 1.0)
+            warn: ui.Color.from_rgb(0xdf8e1du32, 1.0)
+            warn_soft: ui.Color.over_srgb(surf, ui.Color.from_rgb(0xdf8e1du32, 1.0), 0.11)
+            success: ui.Color.from_rgb(0x40a02bu32, 1.0)
+            keycap_bg: ui.Color.from_rgb(0xe6e9efu32, 1.0)
+            keycap_border: ui.Color.from_rgb(0xbcc0ccu32, 1.0)
+            tile_app: ui.Color.from_rgb(0xe5ecffu32, 1.0)
+            tile_cmd: ui.Color.from_rgb(0xfce7eeu32, 1.0)
+            tile_snip: ui.Color.from_rgb(0xe6f6e4u32, 1.0)
+            tile_plugin: ui.Color.from_rgb(0xf1e8ffu32, 1.0)
+            tile_adhoc: ui.Color.from_rgb(0xfbf2dfu32, 1.0)
+        }
+    } else if theme_idx == 8u64 {
+        // 8: Solarized Light (MIT, altercation/solarized)
+        let acc = ui.Color.from_rgb(0x268bd2u32, 1.0)
+        let surf = ui.Color.from_rgb(0xf5eedbu32, 1.0)
+        PaletteTokens {
+            is_dark: false
+            ui_theme: ui.tokens.Theme.Light
+            canvas: ui.Color.from_rgb(0xfdf6e3u32, 1.0)
+            surface: surf
+            surface_elevated: ui.Color.from_rgb(0xeee8d5u32, 1.0)
+            hover: ui.Color.from_rgb(0xece4ceu32, 1.0)
+            selected: ui.Color.from_rgb(0xe3d9bfu32, 1.0)
+            selected_border: ui.Color.from_rgb(0xc6bba0u32, 1.0)
+            border: ui.Color.from_rgb(0xdcd3bau32, 1.0)
+            border_subtle: ui.Color.from_rgb(0xe8e0c9u32, 1.0)
+            text: ui.Color.from_rgb(0x073642u32, 1.0)
+            text_secondary: ui.Color.from_rgb(0x586e75u32, 1.0)
+            text_muted: ui.Color.from_rgb(0x657b83u32, 1.0)
+            accent: acc
+            accent_soft: ui.Color.over_srgb(surf, acc, 0.12)
+            accent_text: ui.Color.from_rgb(0x1b6da8u32, 1.0)
+            on_accent: ui.Color.from_rgb(0xffffffu32, 1.0)
+            danger: ui.Color.from_rgb(0xdc322fu32, 1.0)
+            warn: ui.Color.from_rgb(0xb58900u32, 1.0)
+            warn_soft: ui.Color.over_srgb(surf, ui.Color.from_rgb(0xb58900u32, 1.0), 0.12)
+            success: ui.Color.from_rgb(0x859900u32, 1.0)
+            keycap_bg: ui.Color.from_rgb(0xeee8d5u32, 1.0)
+            keycap_border: ui.Color.from_rgb(0xc6bba0u32, 1.0)
+            tile_app: ui.Color.from_rgb(0xe2edf3u32, 1.0)
+            tile_cmd: ui.Color.from_rgb(0xf6e2dfu32, 1.0)
+            tile_snip: ui.Color.from_rgb(0xe8eed8u32, 1.0)
+            tile_plugin: ui.Color.from_rgb(0xeee3eeu32, 1.0)
+            tile_adhoc: ui.Color.from_rgb(0xf5ebd0u32, 1.0)
+        }
+    } else if theme_idx == 9u64 {
+        // 9: Rosé Pine Dawn (MIT, rose-pine/rose-pine-theme)
+        let acc = ui.Color.from_rgb(0xb4637au32, 1.0)
+        let surf = ui.Color.from_rgb(0xfffaf3u32, 1.0)
+        PaletteTokens {
+            is_dark: false
+            ui_theme: ui.tokens.Theme.Light
+            canvas: ui.Color.from_rgb(0xfaf4edu32, 1.0)
+            surface: surf
+            surface_elevated: ui.Color.from_rgb(0xf2e9e1u32, 1.0)
+            hover: ui.Color.from_rgb(0xf2e9e1u32, 1.0)
+            selected: ui.Color.from_rgb(0xe8dfd9u32, 1.0)
+            selected_border: ui.Color.from_rgb(0xcecacdu32, 1.0)
+            border: ui.Color.from_rgb(0xdfdad9u32, 1.0)
+            border_subtle: ui.Color.from_rgb(0xebe3dcu32, 1.0)
+            text: ui.Color.from_rgb(0x575279u32, 1.0)
+            text_secondary: ui.Color.from_rgb(0x797593u32, 1.0)
+            text_muted: ui.Color.from_rgb(0x8c879au32, 1.0)
+            accent: acc
+            accent_soft: ui.Color.over_srgb(surf, acc, 0.11)
+            accent_text: ui.Color.from_rgb(0x91425bu32, 1.0)
+            on_accent: ui.Color.from_rgb(0xffffffu32, 1.0)
+            danger: ui.Color.from_rgb(0xb4637au32, 1.0)
+            warn: ui.Color.from_rgb(0xea9d34u32, 1.0)
+            warn_soft: ui.Color.over_srgb(surf, ui.Color.from_rgb(0xea9d34u32, 1.0), 0.12)
+            success: ui.Color.from_rgb(0x56949fu32, 1.0)
+            keycap_bg: ui.Color.from_rgb(0xf2e9e1u32, 1.0)
+            keycap_border: ui.Color.from_rgb(0xcecacdu32, 1.0)
+            tile_app: ui.Color.from_rgb(0xe6eff2u32, 1.0)
+            tile_cmd: ui.Color.from_rgb(0xf7e6e9u32, 1.0)
+            tile_snip: ui.Color.from_rgb(0xe4eff0u32, 1.0)
+            tile_plugin: ui.Color.from_rgb(0xeee8f4u32, 1.0)
+            tile_adhoc: ui.Color.from_rgb(0xfaeedau32, 1.0)
+        }
     } else {
-        // Obsidian Crimson (default Blood theme — refined, calm, high-contrast, matches Settings)
+        // 0: Obsidian Crimson (default BLaunch theme — refined, calm, high-contrast)
         let acc = ui.Color.from_rgb(0xdc2626u32, 1.0)
         let bg = ui.Color.from_rgb(0x111113u32, 1.0)
         PaletteTokens {
@@ -154,6 +404,7 @@ pub fn tokens_for(theme_idx: u64) -> PaletteTokens {
             accent: acc
             accent_soft: ui.Color.over_srgb(bg, acc, 0.14)
             accent_text: ui.Color.from_rgb(0xff7d81u32, 1.0)
+            on_accent: ui.Color.from_rgb(0xffffffu32, 1.0)
             danger: ui.Color.from_rgb(0xf87171u32, 1.0)
             warn: ui.Color.from_rgb(0xfbbf24u32, 1.0)
             warn_soft: ui.Color.over_srgb(bg, ui.Color.from_rgb(0xfbbf24u32, 1.0), 0.14)
@@ -169,32 +420,6 @@ pub fn tokens_for(theme_idx: u64) -> PaletteTokens {
     }
 }
 
-pub fn theme_count() -> u64 { 4u64 }
-
-pub fn theme_name(idx: u64) -> str {
-    if idx == 1u64 {
-        "Graphite Slate"
-    } else if idx == 2u64 {
-        "Midnight OLED"
-    } else if idx == 3u64 {
-        "Paper Light"
-    } else {
-        "Obsidian Crimson"
-    }
-}
-
-pub fn theme_swatch(idx: u64) -> ui.Color {
-    if idx == 1u64 {
-        ui.Color.from_rgb(0x5e9bffu32, 1.0)
-    } else if idx == 2u64 {
-        ui.Color.from_rgb(0x09090bu32, 1.0)
-    } else if idx == 3u64 {
-        ui.Color.from_rgb(0xfafafau32, 1.0)
-    } else {
-        ui.Color.from_rgb(0xdc2626u32, 1.0)
-    }
-}
-
 pub fn font_title() -> ui.Font { ui.Font.sized(19.5, ui.FACE_SEMIBOLD) }
 pub fn font_query() -> ui.Font { ui.Font.sized(18.5, ui.FACE_REGULAR) }
 pub fn font_calc_hero() -> ui.Font { ui.Font.sized(28.0, ui.FACE_SEMIBOLD) }
@@ -203,7 +428,6 @@ pub fn font_row_title() -> ui.Font { ui.Font.sized(14.0, ui.FACE_MEDIUM) }
 pub fn font_row_title_bold() -> ui.Font { ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }
 pub fn font_body() -> ui.Font { ui.Font.sized(13.0, ui.FACE_REGULAR) }
 pub fn font_sub() -> ui.Font { ui.Font.sized(12.0, ui.FACE_REGULAR) }
-pub fn font_clock() -> ui.Font { ui.Font.sized(13.5, ui.FACE_REGULAR) }
 pub fn font_section() -> ui.Font { ui.Font.sized(10.5, ui.FACE_SEMIBOLD) }
 pub fn font_keycap() -> ui.Font { ui.Font.sized(10.5, ui.FACE_MEDIUM) }
 pub fn font_mono() -> ui.Font { ui.Font.sized(12.0, ui.FACE_MONO) }
@@ -286,7 +510,7 @@ pub fn primary_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, t: Palette
         radius: 6.0
         pad: ui.Insets.xy(13.0, 6.0)
         font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
-        color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0))
+        color: .Some(t.on_accent)
     })
     v.button_styled(key, label, st, move msg)
 }
@@ -422,11 +646,11 @@ pub fn nav_item<Msg>(mut v: ui.View<Msg>, key: str, label: str, active: bool, t:
         hover_bg: .Some(t.hover)
         pressed_bg: .Some(t.selected)
         radius: 6.0
-        pad: ui.Insets.xy(10.0, 7.0)
+        pad: ui.Insets.xy(10.0, 0.0)
         font: ui.Font.sized(13.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
         color: .Some(if active { t.text } else { t.text_secondary })
     })
-    v.row(key, ui.Box { w: .Fill, align: .Center, gap: 8.0, style: st }) { mut v =>
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 29.0 }, align: .Center, gap: 8.0, style: st }) { mut v =>
         if active {
             let bar = v.style(ui.Style { bg: .Some(t.accent), radius: 2.0 })
             v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 14.0 }, style: bar })
@@ -493,6 +717,46 @@ pub fn icon_close<Msg>(mut v: ui.View<Msg>, key: str, size: f32, color: ui.Color
         c.line(ui.canvas.Pt { x: p0, y: p0 }, ui.canvas.Pt { x: p1, y: p1 }, st)
         c.line(ui.canvas.Pt { x: p1, y: p0 }, ui.canvas.Pt { x: p0, y: p1 }, st)
     }
+}
+
+pub fn icon_x_twitter<Msg>(mut v: ui.View<Msg>, key: str, size: f32, color: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        let sw: f32 = if size * 0.085 < 1.05 { 1.05 } else { size * 0.085 }
+        let st = ui.canvas.StrokeStyle { width: sw, ink: color, caps: 1u32 }
+        let lx0 = size * 0.14
+        let lx1 = size * 0.35
+        let rx0 = size * 0.65
+        let rx1 = size * 0.86
+        let yt = size * 0.14
+        let yb = size * 0.86
+        // Hollow main diagonal + top/bottom caps
+        c.line(ui.canvas.Pt { x: lx0, y: yt }, ui.canvas.Pt { x: rx0, y: yb }, st)
+        c.line(ui.canvas.Pt { x: lx1, y: yt }, ui.canvas.Pt { x: rx1, y: yb }, st)
+        c.line(ui.canvas.Pt { x: lx0, y: yt }, ui.canvas.Pt { x: lx1, y: yt }, st)
+        c.line(ui.canvas.Pt { x: rx0, y: yb }, ui.canvas.Pt { x: rx1, y: yb }, st)
+        // Crossing diagonal
+        c.line(ui.canvas.Pt { x: size * 0.16, y: yb }, ui.canvas.Pt { x: size * 0.84, y: yt }, st)
+    }
+}
+
+pub fn text_link<Msg>(mut v: ui.View<Msg>, key: str, label: str, t: PaletteTokens, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: font_body()
+        color: .Some(t.accent_text)
+        hover_color: .Some(t.text)
+        pressed_color: .Some(t.accent)
+        inherit_hover: true
+    })
+    let line_st = v.style(ui.Style {
+        bg: .Some(t.accent_text.with_alpha(0.55))
+        hover_bg: .Some(t.text)
+        inherit_hover: true
+    })
+    v.col(key, ui.Box { w: .Hug, h: .Hug, gap: 0.0 }) { mut v =>
+        v.text("lbl", label, st)
+        v.rect("ul", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+    }
+    v.on_click(move msg)
 }
 
 // Lucide-style app-window fallback icon (rounded frame, header rule, two dots).

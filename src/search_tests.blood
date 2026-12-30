@@ -21,6 +21,187 @@ test "empty query lists entries and mismatches are excluded" {
     assert rank([233], [233, 110]) > 0
 }
 
+// Helper: convert ASCII string to Vec<u16> for readable relevance fixtures.
+priv fn ascii_u16(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in 0..s.len() {
+        out.push(s.byte(i).to_u16())
+    }
+    out
+}
+
+test "relevance fixture: exact, prefix, initials, and multiword queries" {
+    let q_notepad = ascii_u16("notepad")
+    let n_notepad = ascii_u16("Notepad")
+    let n_notepad_pp = ascii_u16("Notepad++")
+    let n_my_note = ascii_u16("My Notepad App")
+    let n_win_notepad = ascii_u16("Windows Notepad")
+    let n_mid_note = ascii_u16("XNotepad")
+    assert rank(q_notepad.view_of(), n_notepad.view_of()) == 50000
+    assert rank(q_notepad.view_of(), n_notepad.view_of()) > rank(q_notepad.view_of(), n_notepad_pp.view_of())
+    assert rank(q_notepad.view_of(), n_notepad_pp.view_of()) > rank(q_notepad.view_of(), n_my_note.view_of())
+    assert rank(q_notepad.view_of(), n_my_note.view_of()) > rank(q_notepad.view_of(), n_win_notepad.view_of())
+    assert rank(q_notepad.view_of(), n_win_notepad.view_of()) > rank(q_notepad.view_of(), n_mid_note.view_of())
+
+    // Initials: "npd" -> Notepad beats looser subsequence
+    let q_npd = ascii_u16("npd")
+    let n_demo = ascii_u16("No Padding Demo")
+    let s_npd_notepad = rank(q_npd.view_of(), n_notepad.view_of())
+    let s_npd_demo = rank(q_npd.view_of(), n_demo.view_of())
+    assert s_npd_notepad > 0
+    assert s_npd_notepad > s_npd_demo
+
+    // Multiword queries
+    let q_vs_full = ascii_u16("visual studio")
+    let q_studio_code = ascii_u16("studio code")
+    let q_vs_code = ascii_u16("vs code")
+    let n_vscode = ascii_u16("Visual Studio Code")
+    let s_vs_prefix = rank(q_vs_full.view_of(), n_vscode.view_of())
+    let s_vs_word = rank(q_studio_code.view_of(), n_vscode.view_of())
+    let s_vs_subseq = rank(q_vs_code.view_of(), n_vscode.view_of())
+    assert s_vs_prefix > s_vs_word
+    assert s_vs_word > s_vs_subseq
+    assert s_vs_subseq > 0
+}
+
+test "relevance fixture: explicit paths and executable aliases" {
+    let q_path = ascii_u16("C:\\Windows")
+    assert is_adhoc_input(q_path.view_of()) == 1
+    assert rank(q_path.view_of(), q_path.view_of()) == 50000
+    let q_win = ascii_u16("windows")
+    let s_path_word = rank(q_win.view_of(), q_path.view_of())
+    assert s_path_word >= 28976 && s_path_word <= 29998
+
+    // Executable alias matching: "notepad.exe" matches "Notepad", exact "notepad.exe" still wins
+    let q_exe = ascii_u16("notepad.exe")
+    let n_notepad = ascii_u16("Notepad")
+    let n_notepad_exe = ascii_u16("notepad.exe")
+    let n_notepad_pp = ascii_u16("Notepad++")
+    let n_paint = ascii_u16("Paint")
+    let s_exact_exe = rank(q_exe.view_of(), n_notepad_exe.view_of())
+    let s_alias_app = rank(q_exe.view_of(), n_notepad.view_of())
+    let s_alias_pref = rank(q_exe.view_of(), n_notepad_pp.view_of())
+    assert s_exact_exe == 50000
+    assert s_alias_app == 49000
+    assert s_exact_exe > s_alias_app
+    assert s_alias_app > s_alias_pref
+    assert s_alias_pref > 0
+    assert rank(q_exe.view_of(), n_paint.view_of()) == 0
+
+    // Reverse alias: "notepad" matches "notepad.exe" above "Notepad++" but below exact "Notepad"
+    let q_notepad = ascii_u16("notepad")
+    let s_rev_exact = rank(q_notepad.view_of(), n_notepad.view_of())
+    let s_rev_exe = rank(q_notepad.view_of(), n_notepad_exe.view_of())
+    let s_rev_pp = rank(q_notepad.view_of(), n_notepad_pp.view_of())
+    assert s_rev_exact > s_rev_exe
+    assert s_rev_exe > s_rev_pp
+
+    // Bare ".exe" must not strip to empty and match everything
+    let q_bare_exe = ascii_u16(".exe")
+    assert rank(q_bare_exe.view_of(), n_paint.view_of()) == 0
+
+    // Highlight span works for ".exe" query against app name
+    let sl: [i32; 2] = [-1, 0]
+    assert fuzzy_match_span_c(q_exe.view_of(), n_notepad.view_of(), mut sl) == 1
+    assert sl[0] == 0 && sl[1] == 7
+}
+
+test "relevance fixture: bounded typo and transposition matching" {
+    let n_notepad = ascii_u16("Notepad")
+    let n_win_notepad = ascii_u16("Windows Notepad")
+    let n_wordpad = ascii_u16("WordPad")
+    let n_paint = ascii_u16("Paint")
+    let n_chrome = ascii_u16("Chrome")
+    let n_terminal = ascii_u16("Windows Terminal")
+
+    // Single adjacent transposition (DL=1): "notpead" -> Notepad, "chorme" -> Chrome
+    let q_notpead = ascii_u16("notpead")
+    let q_chorme = ascii_u16("chorme")
+    let q_terimnal = ascii_u16("terimnal")
+    let s_dl1 = rank(q_notpead.view_of(), n_notepad.view_of())
+    let s_dl1_word = rank(q_notpead.view_of(), n_win_notepad.view_of())
+    assert s_dl1 >= 1100 && s_dl1 <= 1996
+    assert s_dl1 > s_dl1_word
+    assert rank(q_chorme.view_of(), n_chrome.view_of()) >= 1100
+    assert rank(q_terimnal.view_of(), n_terminal.view_of()) >= 1100
+
+    // Displaced transposition (DL=2, len >= 6): "notpaed" -> Notepad
+    let q_notpaed = ascii_u16("notpaed")
+    let s_dl2 = rank(q_notpaed.view_of(), n_notepad.view_of())
+    assert s_dl2 >= 100 && s_dl2 <= 994
+    assert s_dl1 > s_dl2
+    assert rank(q_notpaed.view_of(), n_win_notepad.view_of()) > 0
+    assert rank(q_notpaed.view_of(), n_wordpad.view_of()) == 0
+    assert rank(q_notpaed.view_of(), n_paint.view_of()) == 0
+
+    // Typo with ".exe" suffix still resolves to Notepad
+    let q_notpaed_exe = ascii_u16("notpaed.exe")
+    assert rank(q_notpaed_exe.view_of(), n_notepad.view_of()) > 0
+
+    // Subsequence match beats typo even with max usage boost on the typo
+    let max_boost = calc_usage_boost(100, 0)
+    let q_npd = ascii_u16("npd")
+    assert rank(q_npd.view_of(), n_notepad.view_of()) > s_dl1 + max_boost
+    assert rank(q_npd.view_of(), n_notepad.view_of()) > s_dl2 + max_boost
+
+    // Short queries (< 4 chars) and nonsense strings never trigger typo matching
+    let q_short = ascii_u16("not")
+    let n_node = ascii_u16("Node")
+    let q_nonsense = ascii_u16("zzqxzqx")
+    assert rank(q_short.view_of(), n_node.view_of()) == 0
+    assert rank(q_nonsense.view_of(), n_notepad.view_of()) == 0
+    assert rank(q_nonsense.view_of(), n_chrome.view_of()) == 0
+}
+
+test "relevance fixture: unicode and case folding" {
+    // ASCII mixed case
+    let q_mixed = ascii_u16("NoTePaD")
+    let n_lower = ascii_u16("notepad")
+    assert rank(q_mixed.view_of(), n_lower.view_of()) == 50000
+
+    // Latin-1 uppercase "Café" (C, a, f, é=233) vs "CAFÉ" (C, A, F, É=201)
+    assert rank([67, 65, 70, 201], [67, 97, 102, 233]) == 50000
+    assert rank([201], [233, 110]) > 0
+
+    // CJK / non-ASCII exact & prefix match (e.g. "メモ帳" = [12513, 12514, 24115])
+    assert rank([12513, 12514, 24115], [12513, 12514, 24115]) == 50000
+    assert rank([12513, 12514], [12513, 12514, 24115]) > 39000
+    assert rank([12513, 24115], [12513, 12514, 24115]) > 0
+
+    // Case-insensitive highlight mask: "No" vs "note"
+    let m4: [u8; 4] = [0, 0, 0, 0]
+    assert fuzzy_match_mask([78, 111], [110, 111, 116, 101], mut m4) == 2
+    assert m4[0] == 1 && m4[1] == 1 && m4[2] == 0 && m4[3] == 0
+}
+
+test "relevance fixture: colliding names keep exact match above weak fuzzy and usage boost" {
+    let max_boost = calc_usage_boost(100, 0)
+    assert max_boost == 7500
+
+    let q_app = ascii_u16("note")
+    let n_exact = ascii_u16("Note")
+    let n_prefix = ascii_u16("Notepad")
+    let n_word = ascii_u16("My Note")
+    let n_substr = ascii_u16("Keynote")
+    let n_fuzzy = ascii_u16("N.o.t.e")
+    let n_typo = ascii_u16("Noet")
+
+    let s_exact = rank(q_app.view_of(), n_exact.view_of())
+    let s_prefix = rank(q_app.view_of(), n_prefix.view_of())
+    let s_word = rank(q_app.view_of(), n_word.view_of())
+    let s_substr = rank(q_app.view_of(), n_substr.view_of())
+    let s_fuzzy = rank(q_app.view_of(), n_fuzzy.view_of())
+    let s_typo = rank(q_app.view_of(), n_typo.view_of())
+
+    // Every tier strictly beats the tier below it even with maximum usage boost
+    assert s_exact > s_prefix + max_boost
+    assert s_prefix > s_word + max_boost
+    assert s_word > s_substr + max_boost
+    assert s_substr > s_fuzzy + max_boost
+    assert s_fuzzy > s_typo + max_boost
+    assert s_typo > 0
+}
+
 test "snippet triggers require a semicolon and a portable name" {
     assert valid_trigger([59, 66, 114, 98, 45, 49, 95]) == 1
     assert valid_trigger([59]) == 0
@@ -180,29 +361,29 @@ test "valid_plugin_id enforces safe length and character set" {
     assert valid_plugin_id([97, 32, 98]) == 0
 }
 
-test "valid_github_url accepts owner/repo and https github URLs and rejects unsafe strings" {
+test "valid_github_url_impl accepts owner/repo and https github URLs and rejects unsafe strings" {
     // "owner/repo"
-    assert valid_github_url([111, 119, 110, 101, 114, 47, 114, 101, 112, 111]) == 1
+    assert valid_github_url_impl([111, 119, 110, 101, 114, 47, 114, 101, 112, 111]) == 1
     // "https://github.com/owner/repo"
-    assert valid_github_url([
+    assert valid_github_url_impl([
         104, 116, 116, 112, 115, 58, 47, 47,
         103, 105, 116, 104, 117, 98, 46, 99, 111, 109, 47,
         111, 119, 110, 101, 114, 47, 114, 101, 112, 111
     ]) == 1
     // "HTTPS://GitHub.com/owner/repo/" (case-insensitive + trailing slash)
-    assert valid_github_url([
+    assert valid_github_url_impl([
         72, 84, 84, 80, 83, 58, 47, 47,
         71, 105, 116, 72, 117, 98, 46, 99, 111, 109, 47,
         111, 119, 110, 101, 114, 47, 114, 101, 112, 111, 47
     ]) == 1
     // "https://github.com/owner/repo.git"
-    assert valid_github_url([
+    assert valid_github_url_impl([
         104, 116, 116, 112, 115, 58, 47, 47,
         103, 105, 116, 104, 117, 98, 46, 99, 111, 109, 47,
         111, 119, 110, 101, 114, 47, 114, 101, 112, 111, 46, 103, 105, 116
     ]) == 1
     // "https://github.com/owner/repo/releases/a.zip"
-    assert valid_github_url([
+    assert valid_github_url_impl([
         104, 116, 116, 112, 115, 58, 47, 47,
         103, 105, 116, 104, 117, 98, 46, 99, 111, 109, 47,
         111, 119, 110, 101, 114, 47, 114, 101, 112, 111, 47,
@@ -210,17 +391,17 @@ test "valid_github_url accepts owner/repo and https github URLs and rejects unsa
     ]) == 1
 
     // Rejected: empty, non-github host, http, extra segment, traversal, injection chars
-    assert valid_github_url([]) == 0
-    assert valid_github_url([104, 116, 116, 112, 58, 47, 47, 103, 105, 116, 104, 117, 98, 46, 99, 111, 109, 47, 97, 47, 98]) == 0
-    assert valid_github_url([104, 116, 116, 112, 115, 58, 47, 47, 101, 118, 105, 108, 46, 99, 111, 109, 47, 97, 47, 98]) == 0
-    assert valid_github_url([97, 47, 98, 47, 99]) == 0
-    assert valid_github_url([97, 47, 46, 46]) == 0
-    assert valid_github_url([97, 47, 98, 59, 120]) == 0
-    assert valid_github_url([97, 47, 98, 124, 120]) == 0
-    assert valid_github_url([97, 47, 98, 36, 120]) == 0
-    assert valid_github_url([97, 47, 98, 32, 120]) == 0
-    assert valid_github_url([97, 47, 98, 96, 120]) == 0
-    assert valid_github_url([
+    assert valid_github_url_impl([]) == 0
+    assert valid_github_url_impl([104, 116, 116, 112, 58, 47, 47, 103, 105, 116, 104, 117, 98, 46, 99, 111, 109, 47, 97, 47, 98]) == 0
+    assert valid_github_url_impl([104, 116, 116, 112, 115, 58, 47, 47, 101, 118, 105, 108, 46, 99, 111, 109, 47, 97, 47, 98]) == 0
+    assert valid_github_url_impl([97, 47, 98, 47, 99]) == 0
+    assert valid_github_url_impl([97, 47, 46, 46]) == 0
+    assert valid_github_url_impl([97, 47, 98, 59, 120]) == 0
+    assert valid_github_url_impl([97, 47, 98, 124, 120]) == 0
+    assert valid_github_url_impl([97, 47, 98, 36, 120]) == 0
+    assert valid_github_url_impl([97, 47, 98, 32, 120]) == 0
+    assert valid_github_url_impl([97, 47, 98, 96, 120]) == 0
+    assert valid_github_url_impl([
         104, 116, 116, 112, 115, 58, 47, 47,
         103, 105, 116, 104, 117, 98, 46, 99, 111, 109, 47,
         97, 47, 98, 47, 46, 46, 47, 99
@@ -310,6 +491,15 @@ test "fuzzy_match_mask zeroes mismatches, rejects empty or long queries, and gua
     let short2: [u8; 2] = [9, 9]
     assert fuzzy_match_mask([110, 116], [110, 46, 111, 116, 101], mut short2) == 1
     assert short2[0] == 1 && short2[1] == 0
+}
+
+test "normalize_github_repo_str normalizes owner/repo and full URLs and rejects invalid input" {
+    assert normalize_github_repo_str("  owner/repo  ") is .Some(r1) && r1 == "owner/repo"
+    assert normalize_github_repo_str("https://github.com/owner/repo.git") is .Some(r2) && r2 == "owner/repo"
+    assert normalize_github_repo_str("HTTPS://GITHUB.COM/owner/repo/releases/latest") is .Some(r3) && r3 == "owner/repo"
+    assert normalize_github_repo_str("http://github.com/owner/repo").is_none()
+    assert normalize_github_repo_str("https://evil.com/owner/repo").is_none()
+    assert normalize_github_repo_str("owner/repo/../x").is_none()
 }
 
 test "expand_template expands tokens case-insensitively, tracks cursor, and guards bounds" {

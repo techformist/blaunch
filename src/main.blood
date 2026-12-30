@@ -8,15 +8,31 @@ fn word_break(c: u16) -> bool {
     c == 32 || c == 45 || c == 46 || c == 47 || c == 92 || c == 95
 }
 
-@export("blaunch_rank")
-pub fn rank(query: [u16], name: [u16]) -> i32 {
+priv fn to_lower_u16(c: u16) -> u16 {
+    if (c >= 65 && c <= 90) || (c >= 192 && c <= 214) || (c >= 216 && c <= 222) {
+        c + 32
+    } else {
+        c
+    }
+}
+
+priv fn ends_exe_ci(s: [u16]) -> bool {
+    if s.len() <= 4 { return false }
+    let off = s.len() - 4
+    s[off] == 46 &&
+    to_lower_ascii(s[off + 1]) == 101 &&
+    to_lower_ascii(s[off + 2]) == 120 &&
+    to_lower_ascii(s[off + 3]) == 101
+}
+
+priv fn rank_core(query: [u16], name: [u16]) -> i32 {
     if query.is_empty() { return 1 }
     if query.len() > name.len() { return 0 }
     let penalty = std.num.min(name.len(), 512).to_i32()
     let score: i32 = 0
     for start in 0..(name.len() - query.len() + 1) {
         let i: u64 = 0
-        while i < query.len() && query[i] == name[start + i] {
+        while i < query.len() && to_lower_u16(query[i]) == to_lower_u16(name[start + i]) {
             i = i + 1
         }
         if i == query.len() {
@@ -33,7 +49,7 @@ pub fn rank(query: [u16], name: [u16]) -> i32 {
     let matched: u64 = 0
     let first: u64 = 0
     for i in 0..name.len() {
-        if name[i] == query[matched] {
+        if to_lower_u16(name[i]) == to_lower_u16(query[matched]) {
             if matched == 0 { first = i }
             matched = matched + 1
             if matched == query.len() {
@@ -45,8 +61,134 @@ pub fn rank(query: [u16], name: [u16]) -> i32 {
     0
 }
 
-@export("blaunch_valid_trigger")
-pub fn valid_trigger(trigger: [u16]) -> i32 {
+// Bounded Optimal String Alignment (Damerau-Levenshtein) distance with stack buffers.
+// Returns max_dist + 1 if inputs exceed length cap or distance exceeds max_dist.
+priv fn bounded_dl_dist(a: [u16], b: [u16], max_dist: i32) -> i32 {
+    let alen = a.len()
+    let blen = b.len()
+    if alen > 64 || blen > 64 || max_dist < 0 { return max_dist + 1 }
+    let diff = if alen >= blen { alen - blen } else { blen - alen }
+    if diff > max_dist.to_u64() { return max_dist + 1 }
+    let prev2: [i32; 65] = [0; 65]
+    let prev1: [i32; 65] = [0; 65]
+    let curr: [i32; 65] = [0; 65]
+    for j in 0..(blen + 1) {
+        prev1[j] = j.to_i32()
+    }
+    for i in 1..(alen + 1) {
+        curr[0] = i.to_i32()
+        let row_min = curr[0]
+        let ai = to_lower_u16(a[i - 1])
+        for j in 1..(blen + 1) {
+            let bj = to_lower_u16(b[j - 1])
+            let cost: i32 = if ai == bj { 0 } else { 1 }
+            let del_cost = prev1[j] + 1
+            let ins_cost = curr[j - 1] + 1
+            let sub_cost = prev1[j - 1] + cost
+            let v = std.num.min(std.num.min(del_cost, ins_cost), sub_cost)
+            if i > 1 && j > 1 &&
+               ai == to_lower_u16(b[j - 2]) &&
+               to_lower_u16(a[i - 2]) == bj {
+                v = std.num.min(v, prev2[j - 2] + 1)
+            }
+            curr[j] = v
+            if v < row_min { row_min = v }
+        }
+        if row_min > max_dist { return max_dist + 1 }
+        for k in 0..(blen + 1) {
+            prev2[k] = prev1[k]
+            prev1[k] = curr[k]
+        }
+    }
+    prev1[blen]
+}
+
+priv fn typo_score_for_span(query: [u16], target: [u16], offset: i32, penalty: i32) -> i32 {
+    if query.len() < 4 || target.len() < 4 || query.len() > 64 || target.len() > 64 {
+        return 0
+    }
+    let max_d: i32 = if query.len() >= 6 && target.len() >= 6 { 2 } else { 1 }
+    let dl = bounded_dl_dist(query, target, max_d)
+    if dl > max_d { return 0 }
+    if dl == 1 {
+        return 2000 - std.num.min(offset + penalty, 900)
+    }
+    if dl == 2 {
+        return 1000 - std.num.min(offset + penalty, 900)
+    }
+    0
+}
+
+// Bounded typo fallback scored strictly below exact, prefix, word, substring, and
+// typical subsequence matches (DL=1: 1100..1996, DL=2: 100..994).
+priv fn typo_score(query: [u16], name: [u16]) -> i32 {
+    if query.len() < 4 || query.len() > 64 || name.is_empty() { return 0 }
+    let penalty = std.num.min(name.len(), 512).to_i32()
+    let best: i32 = 0
+    if name.len() <= 64 {
+        best = std.num.max(best, typo_score_for_span(query, name, 0, penalty))
+        if best >= 1100 { return best }
+    }
+    let pos: u64 = 0
+    while pos < name.len() {
+        while pos < name.len() && word_break(name[pos]) {
+            pos = pos + 1
+        }
+        let w_start = pos
+        while pos < name.len() && !word_break(name[pos]) {
+            pos = pos + 1
+        }
+        let w_end = pos
+        if w_end > w_start && !(w_start == 0 && w_end == name.len()) {
+            let offset = std.num.min(w_start, 512).to_i32()
+            let cand = typo_score_for_span(query, name[w_start..w_end], offset, penalty)
+            best = std.num.max(best, cand)
+        }
+    }
+    best
+}
+
+pub fn rank_impl(query: [u16], name: [u16]) -> i32 {
+    if query.is_empty() { return 1 }
+    if name.is_empty() { return 0 }
+    let raw_score = rank_core(query, name)
+    if raw_score == 50000 { return 50000 }
+
+    let q_has_exe = ends_exe_ci(query)
+    let n_has_exe = ends_exe_ci(name)
+    let best = raw_score
+    if q_has_exe || n_has_exe {
+        let q_base = if q_has_exe { query[0..(query.len() - 4)] } else { query }
+        let n_base = if n_has_exe { name[0..(name.len() - 4)] } else { name }
+        let alias_raw = rank_core(q_base, n_base)
+        if alias_raw > 0 {
+            let alias_score: i32 = if alias_raw == 50000 {
+                49000
+            } else {
+                std.num.max(alias_raw - 200, 1)
+            }
+            best = std.num.max(best, alias_score)
+        }
+    }
+    if best > 0 { return best }
+
+    let t_raw = typo_score(query, name)
+    if t_raw > 0 { return t_raw }
+    if q_has_exe || n_has_exe {
+        let q_base = if q_has_exe { query[0..(query.len() - 4)] } else { query }
+        let n_base = if n_has_exe { name[0..(name.len() - 4)] } else { name }
+        let t_alias = typo_score(q_base, n_base)
+        if t_alias > 0 { return std.num.max(t_alias - 50, 1) }
+    }
+    0
+}
+
+@export("blaunch_rank")
+pub fn rank(query: [u16], name: [u16]) -> i32 {
+    rank_impl(query, name)
+}
+
+pub fn valid_trigger_impl(trigger: [u16]) -> i32 {
     if trigger.len() < 2 || trigger.len() > 64 || trigger[0] != 59 { return 0 }
     for i in 1..trigger.len() {
         let c = trigger[i]
@@ -54,6 +196,11 @@ pub fn valid_trigger(trigger: [u16]) -> i32 {
              (c >= 48 && c <= 57) || c == 45 || c == 95) { return 0 }
     }
     1
+}
+
+@export("blaunch_valid_trigger")
+pub fn valid_trigger(trigger: [u16]) -> i32 {
+    valid_trigger_impl(trigger)
 }
 
 fn is_ascii_alpha(c: u16) -> bool {
@@ -68,8 +215,7 @@ fn to_lower_ascii(c: u16) -> u16 {
     if c >= 65 && c <= 90 { c + 32 } else { c }
 }
 
-@export("blaunch_valid_command_name")
-pub fn valid_command_name(name: [u16]) -> i32 {
+pub fn valid_command_name_impl(name: [u16]) -> i32 {
     if name.len() < 1 || name.len() > 128 { return 0 }
     let has_visible = false
     for i in 0..name.len() {
@@ -78,6 +224,11 @@ pub fn valid_command_name(name: [u16]) -> i32 {
         if c != 32 { has_visible = true }
     }
     if has_visible { 1 } else { 0 }
+}
+
+@export("blaunch_valid_command_name")
+pub fn valid_command_name(name: [u16]) -> i32 {
+    valid_command_name_impl(name)
 }
 
 @export("blaunch_is_adhoc_input")
@@ -133,19 +284,14 @@ pub fn is_adhoc_input(query: [u16]) -> i32 {
     0
 }
 
-@export("blaunch_fuzzy_match_mask")
-pub fn fuzzy_match_mask(query: [u16], name: [u16], mut mask: [u8]) -> i32 {
-    let clear_len = std.num.min(mask.len(), name.len())
-    for i in 0..clear_len {
-        mask[i] = 0
-    }
+priv fn fuzzy_match_mask_core(query: [u16], name: [u16], mut mask: [u8]) -> i32 {
     if query.is_empty() || query.len() > name.len() { return 0 }
     let penalty = std.num.min(name.len(), 512).to_i32()
     let best_score: i32 = 0
     let best_start: u64 = 0
     for start in 0..(name.len() - query.len() + 1) {
         let i: u64 = 0
-        while i < query.len() && query[i] == name[start + i] {
+        while i < query.len() && to_lower_u16(query[i]) == to_lower_u16(name[start + i]) {
             i = i + 1
         }
         if i == query.len() {
@@ -176,13 +322,13 @@ pub fn fuzzy_match_mask(query: [u16], name: [u16], mut mask: [u8]) -> i32 {
     }
     let matched: u64 = 0
     for i in 0..name.len() {
-        if name[i] == query[matched] {
+        if to_lower_u16(name[i]) == to_lower_u16(query[matched]) {
             matched = matched + 1
             if matched == query.len() {
                 let m: u64 = 0
                 let count: i32 = 0
                 for j in 0..name.len() {
-                    if name[j] == query[m] {
+                    if to_lower_u16(name[j]) == to_lower_u16(query[m]) {
                         if j < mask.len() {
                             mask[j] = 1
                             count = count + 1
@@ -196,6 +342,47 @@ pub fn fuzzy_match_mask(query: [u16], name: [u16], mut mask: [u8]) -> i32 {
         }
     }
     0
+}
+
+pub fn fuzzy_match_mask(query: [u16], name: [u16], mut mask: [u8]) -> i32 {
+    let clear_len = std.num.min(mask.len(), name.len())
+    for i in 0..clear_len {
+        mask[i] = 0
+    }
+    let count = fuzzy_match_mask_core(query, name, mut mask)
+    if count > 0 { return count }
+    if ends_exe_ci(query) {
+        return fuzzy_match_mask_core(query[0..(query.len() - 4)], name, mut mask)
+    }
+    0
+}
+
+// Computes the first contiguous highlighted span [start, len] for a fuzzy match.
+// Returns 1 if matched with a non-empty span, 0 otherwise.
+@export("blaunch_fuzzy_match_span")
+pub fn fuzzy_match_span_c(query: [u16], name: [u16], mut out_sl: [i32]) -> i32 {
+    if out_sl.len() < 2u64 { return 0 }
+    out_sl[0] = -1
+    out_sl[1] = 0
+    if query.is_empty() || name.is_empty() { return 0 }
+    if query.len() > name.len() && !ends_exe_ci(query) { return 0 }
+    let mask: [u8; 512] = [0u8; 512]
+    let mlen = std.num.min(name.len(), 512u64)
+    let matched = fuzzy_match_mask(query, name, mut mask[0..mlen])
+    if matched <= 0 { return 0 }
+    let first: i32 = -1
+    let run: i32 = 0
+    for i in 0..mlen {
+        if mask[i] != 0u8 {
+            if first < 0 { first = i.to_i32() }
+            run = run + 1
+        } else if first >= 0 {
+            break
+        }
+    }
+    out_sl[0] = first
+    out_sl[1] = run
+    if run > 0 { 1 } else { 0 }
 }
 
 priv fn match_token_ci(s: [u16], start: u64, token_lower: [u16]) -> bool {

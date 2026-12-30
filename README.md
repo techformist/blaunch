@@ -25,11 +25,14 @@ palette.
 - **Ad-hoc execution** — Type a URL (`https://...`, `mailto:...`,
   `ms-settings:...`), a local or network path (`C:\...`, `\\server\share`), or
   an explicit shell command (`>ipconfig`) and press `Enter` to run it.
-- **Smart keyboard-first search** — Fuzzy, prefix, and word-break matching with
-  highlighted match characters, usage boost for frequent items, query history
-  (`Alt+Up` / `Alt+Down`), `Alt+1`–`Alt+9` quick launch, `Tab` autocomplete,
-  `Ctrl+K` / `Ctrl+O` inline action panel (including **Run as Administrator**),
-  and `F1` preview pane.
+- **Smart keyboard-first search** — Fuzzy, prefix, word-break, `.exe` alias,
+  and bounded typo-tolerant matching with highlighted match characters, usage
+  boost for frequent items, query history (`Alt+Up` / `Alt+Down`),
+  `Alt+1`–`Alt+9` quick launch, `Tab` / `Shift+Tab` result navigation,
+  `Ctrl+K` / `Ctrl+O` inline action panel (including **Run as Administrator**,
+  context-accurate copy labels, and **Toggle Preview**), zero-query footer
+  hints (`? Tools · = Calculator · ; Snippets`), mode-specific empty states,
+  distinct calculator error styling, and `F1` Help & FAQ.
 
 ### 12 built-in plugins (ready out of the box)
 
@@ -45,17 +48,17 @@ a custom trigger keyword in **Settings → Plugins**.
 | **Clipboard & Time** (`blaunch.clip`) | `clip` | Generates UUID v4 and ISO-8601/Unix timestamps; transforms clipboard text (case, trim, URL encode, word count). | `clip`, `clip uuid` |
 | **BLaunch Self** (`blaunch.self`) | `bl` | Jumps to Settings tabs, opens Library, reloads config & apps, and switches themes live. | `bl plugins`, `bl reload` |
 | **Color Converter** (`blaunch.color`) | `color` *(also inline)* | Converts HEX, RGB, HSL, and normalized floats with live swatches and WCAG contrast ratios. | `#3b82f6`, `color coral` |
-| **Unit & Base Converter** (`blaunch.units`) | `conv` *(also inline)* | Converts length, weight, temperature, data, time, speed, volume, percentages, and dec/hex/bin/oct. | `100 km to mi`, `72 f to c`, `255 to hex`, `15% of 240` |
+| **Unit & Base Converter** (`blaunch.units`) | `conv` *(also inline)* | Converts length, weight, temperature, data, time, speed, volume, percentages, and dec/hex/bin/oct. Displays ≤ 4 decimals (trailing zeros stripped); copies full precision. | `100 km to mi`, `72 f to c`, `255 to hex`, `15% of 240` |
 | **Developer Toolkit** (`blaunch.dev`) | `dev` | Base64 encode/decode, JWT decode (unverified), JSON format/minify, URL encode/decode, UUID v4, epoch ↔ ISO-8601, hex, FNV-1a checksums. | `dev uuid`, `dev b64 hello`, `dev epoch 1735689600` |
 | **Password Generator** (`blaunch.password`) | `pw` | Generates passwords, alphanumeric strings, passphrases, hex tokens, and PINs with entropy estimates. | `pw`, `pw 24`, `pw words 5`, `pw pin 6` |
-| **Chromium Bookmarks** (`blaunch.bookmarks`) | `bm` | Searches local Chrome, Edge, and Brave bookmarks (`http`/`https` only). | `bm github`, `bm docs` |
+| **Chromium Bookmarks** (`blaunch.bookmarks`) | `bm` | Searches local Chrome, Edge, and Brave bookmarks (`http`/`https` only) via a 4 MiB bounded read with leading-`{` JSON pre-filtering. | `bm github`, `bm docs` |
 | **Emoji & Symbols** (`blaunch.emoji`) | `emoji` *(also `:name`)* | Searches curated emojis and Unicode symbols; `Enter` copies the glyph. | `:fire`, `:arrow`, `emoji check` |
 
 ### Expand text snippets anywhere
 
-- **Palette mode** (`Ctrl+Alt+E` or `Ctrl+Shift+Space`) — Search saved
-  abbreviations such as `;thanks` and press `Enter` to restore focus to the
-  previous app and insert multiline Unicode text.
+- **Palette mode** (`Ctrl+Shift+Space` inside the palette or `--snippets`) —
+  Search saved abbreviations such as `;thanks` and press `Enter` to restore
+  focus to the previous app and insert multiline Unicode text.
 - **Global typing expansion** (optional, on by default) — Expand typed triggers
   directly in other apps using `immediate`, `tab`, `space`, `enter`, or
   `space_tab` trigger modes, with per-app exclusions (`snippet_excluded_apps`).
@@ -67,30 +70,32 @@ a custom trigger keyword in **Settings → Plugins**.
 
 ### Customize look, feel & behavior
 
-- **6-section Settings (`Ctrl+,`)** — **General**, **Appearance**, **Search**,
-  **Shortcuts**, **Plugins**, and **Automation & CLI**.
+- **8-section Settings (`Ctrl+,`)** — **General**, **Appearance**, **Results**,
+  **Shortcuts**, **Plugins**, **Automation & CLI**, **Help**, and **About**.
 - **Library / Manager** — Add, edit, and delete **Commands**, **Snippets**, and
   browse discovered **Apps**.
-- **Themes & Windows 11 chrome** — Choose from 4 UI themes (**Obsidian
-  Crimson**, **Graphite Slate**, **Midnight OLED**, **Paper Light**) or load
-  custom JSON themes from `themes\*.json`, plus Windows 11 DWM backdrops
-  (`none`, `mica`, `acrylic`, `tabbed`), corner styles, opacity, monitor
-  placement, and drag-to-remember positioning.
+- **Themes & placement** — Choose from 10 built-in UI themes (6 dark + 4 light:
+  **Obsidian Crimson**, **Graphite Slate**, **Midnight OLED**, **Nord**,
+  **Catppuccin Mocha**, **Tokyo Night**, **Paper Light**, **Catppuccin Latte**,
+  **Solarized Light**, and **Rosé Pine Dawn**) or load custom JSON themes from
+  `themes\*.json`, plus a 3×3 monitor placement picker and drag-to-remember
+  positioning.
 - **Game Mode** — Temporarily pause global hotkeys from the tray menu or
   **Settings → General** without quitting BLaunch.
 
 ![BLaunch Library and Settings window with the unified left rail and General settings tab](docs/images/blaunch-windows-settings.png)
 
-### Automate with CLI & third-party plugins
+### Automate with CLI & community plugins
 
 - **CLI / Named Pipe IPC** — Drive modes, queries, saved commands, snippets,
   and Settings/Library tabs from Stream Deck, AutoHotkey, or scripts.
-- **Third-party plugins (optional)** — Extend BLaunch with Flow
+- **Community plugins (optional)** — Extend BLaunch with Flow
   Launcher-compatible JSON-RPC plugins over stdio (Python, Node.js, PowerShell,
   or native executables). Install from a `.zip`, local folder, or GitHub URL in
-  **Settings → Plugins**. Third-party plugins run out-of-process with timeouts
-  and zip-slip protection; they execute external code and are strictly
-  user-managed / unsupported. See [docs/plugins.md](docs/plugins.md).
+  **Settings → Plugins**. Community plugins run out-of-process with timeouts
+  and zip-slip protection; they execute external code with your user
+  permissions and are strictly user-managed / unsupported. See
+  [docs/plugins.md](docs/plugins.md).
 
 ## Getting started
 
@@ -115,33 +120,33 @@ To start with the palette open immediately:
 
 - Press **`Shift+Esc`** to open the launcher and type an app name, `100 km to mi`,
   `#3b82f6`, `pw 24`, `:fire`, or `= (12 + 8) * 3.5`.
-- Press **`Ctrl+Alt+E`** to open the text expander (or **`Ctrl+Shift+Space`**
-  inside the palette to switch between Launcher and Expander modes).
+- Press **`Ctrl+Shift+Space`** inside the palette (or run `--snippets`) to
+  switch between Launcher and Text Expander modes.
 - Press **`Ctrl+,`** (or click the gear icon / tray menu) to open **Settings**
   and customize themes, hotkeys, plugins, and text expansion.
 - Press **`Ctrl+K`** (or right-click any row) to see extra actions such as
-  **Run as Administrator**, copy path, or open file location.
-- Press **`F1`** to toggle the preview pane for long snippets, commands, or
-  plugin results.
+  **Run as Administrator**, copy value/path/expansion, open file location, or
+  **Toggle Preview** (`Ctrl+P`).
+- Press **`F1`** to open **Help & FAQ** with focus on the help search bar.
 
 ### Keyboard shortcuts
 
 | Shortcut | Context | Action |
 | --- | --- | --- |
 | `Shift+Esc` | Global | Open App Launcher *(configurable in Settings → Shortcuts)* |
-| `Ctrl+Alt+E` | Global | Open Text Expander *(configurable in Settings → Shortcuts)* |
 | `Ctrl+Shift+Space` | Palette | Toggle between App Launcher and Text Expander modes |
 | `Up` / `Down` | Palette | Move through results *(wraps when enabled)* |
+| `Tab` / `Shift+Tab` | Palette | Move to next / previous result *(wraps when enabled)* |
 | `PageUp` / `PageDown` / `Home` / `End` | Palette | Jump through the visible result list |
 | `Enter` | Palette | Open app, run command/ad-hoc/plugin result, or insert snippet |
 | `Alt+Enter` / `Ctrl+Shift+Enter` | Palette | Run selected command or app as Administrator |
-| `Alt+1`–`Alt+9` | Palette | Quick-launch the 1st–9th visible result immediately |
-| `Tab` | Palette | Autocomplete query from the selected item or plugin keyword |
-| `Ctrl+K` / `Ctrl+O` | Palette | Toggle inline action panel *(or right-click a row)* |
-| `F1` | Palette | Toggle preview pane |
-| `Ctrl+Shift+C` | Palette | Copy selected item's target or path |
+| `Alt+1`–`Alt+9` | Palette | Quick-launch the 1st–9th visible result immediately *(number badges off by default; enable in Settings → Appearance)* |
+| `Ctrl+K` / `Ctrl+O` | Palette | Toggle inline action panel *(context actions and community plugin actions)* |
+| `Ctrl+P` | Palette | Toggle preview pane *(side-by-side when width ≥ 720 pt, stacked below on narrower palettes)* |
+| `F1` | Palette / Hub | Open **Help & FAQ** with search bar focused |
+| `Ctrl+Shift+C` | Palette | Copy selected item's path/target *(or expansion for snippets)* |
 | `Ctrl+,` | Palette | Open Settings |
-| `Esc` | Palette | Clear query first *(if enabled)*, otherwise hide the palette |
+| `Esc` | Palette | Close open overlays *(Actions / Preview)*, or clear query and hide the palette |
 
 ### CLI & automation
 
@@ -152,7 +157,7 @@ BLaunch.exe --open                           # Show the launcher palette
 BLaunch.exe --toggle                         # Toggle palette visibility
 BLaunch.exe --snippets                       # Open in Text Expander mode
 BLaunch.exe --query "w blood lang"           # Open with a pre-filled query
-BLaunch.exe --settings appearance            # Open a Settings tab (general|appearance|search|shortcuts|plugins|automation)
+BLaunch.exe --settings appearance            # Open a Settings tab (general|appearance|search|shortcuts|plugins|automation; 'search' opens Results)
 BLaunch.exe --plugins                        # Open Settings -> Plugins
 BLaunch.exe --automation                     # Open Settings -> Automation & CLI
 BLaunch.exe --manager snippets               # Open Library (commands|snippets|apps)
@@ -171,9 +176,9 @@ are written atomically as UTF-8, and blank lines or `#` comments are ignored.
 
 - `commands.tsv` — Saved custom commands (`name<Tab>target` or `name<Tab>target<Tab>args`)
 - `snippets.tsv` — Text expander snippets (`;trigger<Tab>text`)
-- `shortcuts.ini` — Global hotkeys (`launcher=` and `snippets=`)
-- `settings.ini` — All 33 UX, theme, search, window, and expander settings (see [docs/ux-and-themes.md](docs/ux-and-themes.md))
-- `plugins.ini` — Enabled state and action keyword overrides for built-in and 3P plugins
+- `shortcuts.ini` — Global launcher hotkey (`launcher=`)
+- `settings.ini` — All 25 UX, theme, results, window, and expander settings (see [docs/ux-and-themes.md](docs/ux-and-themes.md))
+- `plugins.ini` — Enabled state and action keyword overrides for built-in and community plugins
 - `history.tsv` — Recent launcher queries (up to 50)
 - `usage.tsv` — Launch counts and recency timestamps for `usage_boost`
 - `plugins/` — Installed third-party plugins (`<plugin-id>\plugin.json`)
@@ -256,9 +261,15 @@ blood build -o build\BLaunch.exe
 2. **Full verification gate:** `blood check`, `blood lint`, `blood test`, and
    `.\scripts\build.ps1 -Verify`
 3. **Interactive desktop smoke test:** Close any running BLaunch instance and
-   Character Map, then run `.\scripts\test-desktop.ps1` (optional
-   `-CaptureDirectory <dir>` saves screenshots). Leave the keyboard alone while
-   it runs.
+   run:
+   ```powershell
+   .\scripts\test-desktop.ps1 -ExePath build\BLaunch.exe -Cycles 5 -CaptureDirectory .\captures
+   ```
+   Verifies PID-owned `BloodUiWindowClass` + `BLaunch.TrayHost` startup,
+   open/dismiss latency, `--settings` window isolation, and clean `--quit`
+   exit. All parameters (`-ExePath`, `-Cycles`, `-CaptureDirectory`,
+   `-TimeoutMs`) are optional; `-CaptureDirectory` saves `palette.png` and
+   `settings.png`. Leave the keyboard alone while it runs.
 
 ## Documentation
 
@@ -266,11 +277,11 @@ blood build -o build\BLaunch.exe
   metrics, file-by-file map, FFI boundary, threading/IPC model, and migration
   roadmap.
 - **[UX Customizations & Themes](docs/ux-and-themes.md)** — Settings guide,
-  complete `settings.ini` reference (all 33 keys), custom JSON theme format,
+  complete `settings.ini` reference (all 25 keys), custom JSON theme format,
   Game Mode, text expander options, and shortcuts.
-- **[Plugin Ecosystem](docs/plugins.md)** — Built-in 1P plugins, third-party 3P
-  plugin installation, `plugin.json` schema, JSON-RPC stdio protocol, security
-  boundary, and a minimal Python example.
+- **[Plugin Ecosystem](docs/plugins.md)** — Built-in plugins, community
+  (out-of-process) plugin installation, `plugin.json` schema, JSON-RPC stdio
+  protocol, security boundary, and a minimal Python example.
 - **[Comparisons](docs/flow-comparison.md)** — How BLaunch compares with
   [Flow Launcher](docs/flow-comparison.md) and
   [Flux Launcher](docs/flux-comparison.md).

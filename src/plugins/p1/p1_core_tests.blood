@@ -1,0 +1,55 @@
+namespace blaunch
+
+test "p1_calc_query handles empty, global non-math, hero result, and divide by zero" {
+    let hint = p1_calc_query("", true)
+    assert hint.len() == 1u64
+    assert hint[0].title == "Calculator"
+    assert hint[0].local_action == "noop"
+
+    assert p1_calc_query("notepad", false).is_empty()
+    assert p1_calc_query("", false).is_empty()
+
+    let ok = p1_calc_query("(12+8)*3.5", false)
+    assert ok.len() == 1u64
+    assert ok[0].title == "70"
+    assert ok[0].local_action == "calc_copy"
+    assert (ok[0].flags & P1_FLAG_CALC_HERO) != 0
+
+    let dz = p1_calc_query("8/0", true)
+    assert dz.len() == 1u64
+    assert dz[0].title == "Cannot divide by zero"
+    assert dz[0].local_action == "noop"
+}
+
+test "p1_web_query resolves default engine, alias prefix, and URL-encodes query" {
+    let hint = p1_web_query("", 0)
+    assert hint.len() == 1u64
+    assert hint[0].title == "Search the web"
+
+    let rows = p1_web_query("gh blood lang", 0)
+    assert rows.len() == 6u64
+    assert rows[0].title == "Search GitHub for \"blood lang\""
+    assert rows[0].local_arg == "https://github.com/search?q=blood%20lang"
+
+    let ddg = p1_web_query("rust", 1)
+    assert ddg.len() == 6u64
+    assert ddg[0].title == "Search DuckDuckGo for \"rust\""
+}
+
+test "p1_sys_query and p1_self_fixed_query list all items and filter by rank" {
+    let all_sys = p1_sys_query("")
+    assert all_sys.len() == 10u64
+    assert all_sys[0].local_action == "sys_lock"
+
+    let lock = p1_sys_query("lock")
+    assert !lock.is_empty()
+    assert lock[0].title == "Lock PC"
+
+    let all_self = p1_self_fixed_query("")
+    assert all_self.len() == 7u64
+    assert all_self[0].title == "Open Settings"
+
+    let rel = p1_self_fixed_query("reload")
+    assert rel.len() == 1u64
+    assert rel[0].local_action == "self_reload"
+}

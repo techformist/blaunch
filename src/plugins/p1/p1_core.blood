@@ -1,0 +1,233 @@
+namespace blaunch
+
+// Pure-Blood 1P query builders migrated from native/plugins.c:
+//   - blaunch.calc  (inline / global arithmetic via eval_math + format_calc_number_str)
+//   - blaunch.web   (web search engine alias resolution + std.url.encode_component)
+//   - blaunch.sys   (Windows system action rows + ranking)
+//   - blaunch.self  (fixed BLaunch shortcut rows + ranking; dynamic themes appended in C)
+
+priv fn core_str_to_u16(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for ch in s.chars() {
+        if ch <= 0xFFFFu32 {
+            out.push(ch.to_u16())
+        } else {
+            let u = ch - 0x10000u32
+            out.push((0xD800u32 + (u / 1024u32)).to_u16())
+            out.push((0xDC00u32 + (u % 1024u32)).to_u16())
+        }
+    }
+    out
+}
+
+priv fn core_rank_title(query: str, title: str) -> i32 {
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.is_empty() { return 1 }
+    let t = std.text.ascii_lower_str(title)
+    let qu = core_str_to_u16(q)
+    let tu = core_str_to_u16(t)
+    rank_impl(qu.view_of(), tu.view_of())
+}
+
+pub fn p1_calc_query(expr: str, explicit_kw: bool) -> Vec<P1Row> {
+    if expr.is_empty() {
+        if explicit_kw {
+            return [P1Row {
+                title: "Calculator",
+                subtitle: "Type an arithmetic expression, e.g. = (12 + 8) * 3",
+                autocomplete: "",
+                local_action: "noop",
+                local_arg: "",
+                badge: "Calc",
+                context_data: "",
+                score: 60000,
+                flags: 0,
+                swatch_rgb: 0,
+            }]
+        }
+        return []
+    }
+    let expr_u16 = core_str_to_u16(expr)
+    if !explicit_kw && looks_like_math(expr_u16.view_of()) == 0 {
+        return []
+    }
+    let out_val: [f64; 1] = [0.0]
+    let rc = eval_math(expr_u16.view_of(), mut out_val)
+    if rc == 0 {
+        return []
+    }
+    let score = if explicit_kw { 62000 } else { 48000 }
+    let val = out_val[0]
+    let is_finite = val == val && (val - val) == 0.0
+    if rc != 1 || !is_finite {
+        return [P1Row {
+            title: "Cannot divide by zero",
+            subtitle: "Expression: ${expr}",
+            autocomplete: "",
+            local_action: "noop",
+            local_arg: "",
+            badge: "Calc",
+            context_data: "",
+            score: score,
+            flags: 0,
+            swatch_rgb: 0,
+        }]
+    }
+    let formatted = format_calc_number_str(val)
+    [P1Row {
+        title: formatted.clone(),
+        subtitle: "${expr} · Press Enter to copy result",
+        autocomplete: formatted.clone(),
+        local_action: "calc_copy",
+        local_arg: formatted,
+        badge: "Calc",
+        context_data: expr.clone(),
+        score: score,
+        flags: P1_FLAG_CALC_HERO,
+        swatch_rgb: 0,
+    }]
+}
+
+pub fn p1_web_query(arg: str, default_engine_id: i32) -> Vec<P1Row> {
+    let engines = web_engines()
+    if arg.is_empty() || engines.is_empty() {
+        return [P1Row {
+            title: "Search the web",
+            subtitle: "Type: w <query> or w gh|yt|wiki|ddg|g|b <query>",
+            autocomplete: "",
+            local_action: "noop",
+            local_arg: "",
+            badge: "Web",
+            context_data: "",
+            score: 60000,
+            flags: 0,
+            swatch_rgb: 0,
+        }]
+    }
+    let arg_u16 = core_str_to_u16(arg)
+    let term_start_buf: [i32; 1] = [0]
+    let primary_idx = resolve_web_engine_c(arg_u16.view_of(), default_engine_id, mut term_start_buf)
+    if primary_idx < 0 || primary_idx.to_u64() >= engines.len() {
+        primary_idx = 0
+    }
+    let ts = if term_start_buf[0] > 0 { term_start_buf[0].to_u64() } else { 0u64 }
+    let search_term = if ts > 0u64 && ts < arg_u16.len() {
+        // Alias prefixes are pure ASCII + space, so byte offset equals UTF-16 offset.
+        if ts <= arg.len() { arg[ts..arg.len()].clone() } else { arg.clone() }
+    } else {
+        arg.clone()
+    }
+    let encoded: str = ""
+    std.url.encode_component(mut encoded, search_term)
+
+    let out: Vec<P1Row> = []
+    let p_idx = primary_idx.to_u64()
+    let emitted: i32 = 0
+    for step in 0..engines.len() {
+        let i = if step == 0u64 {
+            p_idx
+        } else {
+            let k = step - 1u64
+            if k >= p_idx { k + 1u64 } else { k }
+        }
+        if i >= engines.len() { continue }
+        let e = engines[i]
+        let url = "${e.url_tpl}${encoded}"
+        let sub = if !e.domain.is_empty() {
+            "Open in default browser · ${e.domain}"
+        } else {
+            "Open in default browser"
+        }
+        out.push(P1Row {
+            title: "Search ${e.name} for \"${search_term}\"",
+            subtitle: sub,
+            autocomplete: "",
+            local_action: "open_url",
+            local_arg: url.clone(),
+            badge: "Web",
+            context_data: url,
+            score: 60000 - emitted * 200,
+            flags: 0,
+            swatch_rgb: 0,
+        })
+        emitted = emitted + 1
+    }
+    out
+}
+
+priv struct CoreActionDef {
+    title: str
+    subtitle: str
+    action: str
+    arg: str
+}
+
+priv fn sys_action_defs() -> Vec<CoreActionDef> {
+    [
+        CoreActionDef { title: "Lock PC", subtitle: "Lock the Windows workstation", action: "sys_lock", arg: "" },
+        CoreActionDef { title: "Sleep", subtitle: "Put the PC to sleep", action: "sys_sleep", arg: "" },
+        CoreActionDef { title: "Restart PC", subtitle: "Restart Windows (asks for confirmation)", action: "sys_restart", arg: "" },
+        CoreActionDef { title: "Shutdown PC", subtitle: "Shut down Windows (asks for confirmation)", action: "sys_shutdown", arg: "" },
+        CoreActionDef { title: "Sign Out", subtitle: "Sign out current user (asks for confirmation)", action: "sys_logoff", arg: "" },
+        CoreActionDef { title: "Empty Recycle Bin", subtitle: "Empty Recycle Bin (asks for confirmation)", action: "sys_empty_bin", arg: "" },
+        CoreActionDef { title: "Toggle Dark/Light Theme", subtitle: "Switch between Blood dark and Light themes", action: "sys_toggle_theme", arg: "" },
+        CoreActionDef { title: "Reload BLaunch", subtitle: "Reload settings, commands, snippets, plugins", action: "sys_reload", arg: "" },
+        CoreActionDef { title: "Open Config Folder", subtitle: "Open BLaunch configuration directory", action: "sys_open_dir", arg: "config" },
+        CoreActionDef { title: "Open Plugins Folder", subtitle: "Open BLaunch plugins directory", action: "sys_open_dir", arg: "plugins" },
+    ]
+}
+
+priv fn self_fixed_defs() -> Vec<CoreActionDef> {
+    [
+        CoreActionDef { title: "Open Settings", subtitle: "General BLaunch settings", action: "self_settings", arg: "0" },
+        CoreActionDef { title: "Appearance & Themes", subtitle: "Customize theme, width, and rows", action: "self_settings", arg: "1" },
+        CoreActionDef { title: "Search & UX", subtitle: "Customize ranking, icons, calculator", action: "self_settings", arg: "2" },
+        CoreActionDef { title: "Shortcuts", subtitle: "Configure launcher hotkey", action: "self_settings", arg: "3" },
+        CoreActionDef { title: "Plugins", subtitle: "Manage 1P and 3P plugins", action: "self_settings", arg: "4" },
+        CoreActionDef { title: "Manager", subtitle: "Manage custom commands and snippets", action: "self_manager", arg: "0" },
+        CoreActionDef { title: "Reload Config & Apps", subtitle: "Reload settings, apps, themes, plugins", action: "self_reload", arg: "" },
+    ]
+}
+
+priv fn query_core_actions(
+    arg: str,
+    move defs: Vec<CoreActionDef>,
+    badge: str,
+    base_score: i32,
+    step_penalty: i32,
+) -> Vec<P1Row> {
+    let trimmed = arg.trim()
+    let has_filter = !trimmed.is_empty()
+    let out: Vec<P1Row> = []
+    let i: u64 = 0u64
+    for d in move defs {
+        let score = if has_filter {
+            core_rank_title(trimmed, d.title)
+        } else {
+            base_score - i.to_i32() * step_penalty
+        }
+        i = i + 1u64
+        if score <= 0 { continue }
+        out.push(P1Row {
+            title: d.title,
+            subtitle: d.subtitle,
+            autocomplete: "",
+            local_action: d.action,
+            local_arg: d.arg,
+            badge: badge.clone(),
+            context_data: "",
+            score: score,
+            flags: 0,
+            swatch_rgb: 0,
+        })
+    }
+    out
+}
+
+pub fn p1_sys_query(arg: str) -> Vec<P1Row> {
+    query_core_actions(arg, move sys_action_defs(), "Sys", 55000, 10)
+}
+
+pub fn p1_self_fixed_query(arg: str) -> Vec<P1Row> {
+    query_core_actions(arg, move self_fixed_defs(), "BL", 58000, 15)
+}

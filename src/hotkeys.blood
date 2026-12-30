@@ -169,8 +169,7 @@ priv fn push_ascii_to_u16(mut out: [u16], pos: u64, s: str) -> u64 {
     w
 }
 
-@export("blaunch_validate_hotkey")
-pub fn validate_hotkey_c(mods: u32, vk: u32, mut err_out: [u16]) -> i32 {
+pub fn validate_hotkey_impl(mods: u32, vk: u32, mut err_out: [u16]) -> i32 {
     if !err_out.is_empty() { err_out[0] = 0u16 }
     if vk == 0u32 || is_modifier_vk(vk) {
         let _w = push_ascii_to_u16(mut err_out, 0u64, "Press a non-modifier key together with a modifier (or Shift+Esc / F1-F12).")
@@ -213,8 +212,12 @@ pub fn validate_hotkey_c(mods: u32, vk: u32, mut err_out: [u16]) -> i32 {
     0
 }
 
-@export("blaunch_parse_hotkey")
-pub fn parse_hotkey_c(value: [u16], mut out_mods_vk: [u32]) -> i32 {
+@export("blaunch_validate_hotkey")
+pub fn validate_hotkey_c(mods: u32, vk: u32, mut err_out: [u16]) -> i32 {
+    validate_hotkey_impl(mods, vk, mut err_out)
+}
+
+pub fn parse_hotkey_impl(value: [u16], mut out_mods_vk: [u32]) -> i32 {
     let trimmed = trim_u16_inline(value)
     if trimmed.is_empty() { return 0 }
     let mods: u32 = 0u32
@@ -268,7 +271,7 @@ pub fn parse_hotkey_c(value: [u16], mut out_mods_vk: [u32]) -> i32 {
     }
     if !matched { return 0 }
     let dummy_err: [u16; 1] = [0u16]
-    if validate_hotkey_c(mods, vk, mut dummy_err) == 0 { return 0 }
+    if validate_hotkey_impl(mods, vk, mut dummy_err) == 0 { return 0 }
     if out_mods_vk.len() >= 2u64 {
         out_mods_vk[0] = mods
         out_mods_vk[1] = vk
@@ -276,8 +279,12 @@ pub fn parse_hotkey_c(value: [u16], mut out_mods_vk: [u32]) -> i32 {
     1
 }
 
-@export("blaunch_format_hotkey")
-pub fn format_hotkey_c(mods: u32, vk: u32, spaced: i32, mut out: [u16]) -> u32 {
+@export("blaunch_parse_hotkey")
+pub fn parse_hotkey_c(value: [u16], mut out_mods_vk: [u32]) -> i32 {
+    parse_hotkey_impl(value, mut out_mods_vk)
+}
+
+pub fn format_hotkey_impl(mods: u32, vk: u32, spaced: i32, mut out: [u16]) -> u32 {
     if out.is_empty() { return 0u32 }
     let sep = if spaced != 0 { " + " } else { "+" }
     let w: u64 = 0u64
@@ -307,4 +314,9 @@ pub fn format_hotkey_c(mods: u32, vk: u32, spaced: i32, mut out: [u16]) -> u32 {
     }
     out[w] = 0u16
     w.to_u32()
+}
+
+@export("blaunch_format_hotkey")
+pub fn format_hotkey_c(mods: u32, vk: u32, spaced: i32, mut out: [u16]) -> u32 {
+    format_hotkey_impl(mods, vk, spaced, mut out)
 }

@@ -129,3 +129,97 @@ test "p1_bookmarks_from_json handles malformed JSON, empty input, BOM, and exces
     let deep_str = std.text.from_utf8_lossy(deep.view_of())
     assert p1_bookmarks_from_json(deep_str, "Chrome", "").is_empty()
 }
+
+test "p1_bookmarks_from_json handles large trees beyond max entry cap and empty/missing fields" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"roots\":{\"bookmark_bar\":{\"name\":\"Bar\",\"type\":\"folder\",\"children\":[")
+    for i in 0u64..530u64 {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str("{\"type\":\"url\",\"name\":\"Entry ")
+        b.push_u64(i)
+        b.push_str("\",\"url\":\"https://large.example.com/")
+        b.push_u64(i)
+        b.push_str("\"}")
+    }
+    b.push_str("]}}}")
+    let json = std.text.from_utf8_lossy(b.view_of())
+
+    // Empty query stops early at 24 rows while preserving order.
+    let empty_rows = p1_bookmarks_from_json(json, "Chrome", "")
+    assert empty_rows.len() == 24u64
+    assert empty_rows[0].title == "Entry 0"
+    assert empty_rows[23].title == "Entry 23"
+
+    // Entry beyond P1_BM_MAX_ENTRIES (512) is not indexed, bounding work on huge trees.
+    assert p1_bookmarks_from_json(json, "Chrome", "Entry 525").is_empty()
+    let found_early = p1_bookmarks_from_json(json, "Chrome", "Entry 500")
+    assert found_early.len() == 1u64
+    assert found_early[0].title == "Entry 500"
+
+    // Missing/empty fields, non-object array elements, and folders with empty names skip cleanly.
+    let sparse = "{\"roots\":{\"bookmark_bar\":{\"name\":\"\",\"type\":\"folder\",\"children\":[null,42,\"bad\",{\"type\":\"url\"},{\"type\":\"url\",\"name\":\"No URL\",\"url\":\"\"},{\"type\":\"folder\",\"name\":\"\",\"children\":[{\"type\":\"url\",\"name\":\"Kept\",\"url\":\"https://kept.example.com\"}]},{\"type\":\"unknown\",\"name\":\"Ignored\",\"url\":\"https://ignored.example.com\"}]}}}"
+    let sparse_rows = p1_bookmarks_from_json(sparse, "Edge", "")
+    assert sparse_rows.len() == 1u64
+    assert sparse_rows[0].title == "Kept"
+    assert sparse_rows[0].subtitle == "Bookmarks Bar · https://kept.example.com"
+}
+
+test "p1_bookmarks enforces size guard and handles truncated JSON, ranking precedence, and MemFs reads" {
+    let sample = p1_bm_sample_json()
+    let blocked: Vec<P1BmEntry> = []
+    // Size guard skips parsing when input exceeds max_bytes.
+    p1_bm_collect_from_json_with_limit(sample, "Chrome", P1_BM_MAX_ENTRIES, 16u64, mut blocked)
+    assert blocked.is_empty()
+
+    // Non-object JSON with leading whitespace is rejected by the fast pre-filter.
+    let ws_bad: Vec<P1BmEntry> = []
+    p1_bm_collect_from_json_with_limit("   \r\n\t  123", "Chrome", P1_BM_MAX_ENTRIES, P1_BM_MAX_FILE_BYTES, mut ws_bad)
+    assert ws_bad.is_empty()
+
+    // Truncated array is rejected safely without panicking or emitting corrupt rows.
+    let partial = "{\"roots\":{\"bookmark_bar\":{\"name\":\"Bar\",\"type\":\"folder\",\"children\":[{\"type\":\"url\",\"name\":\"Before Cut\",\"url\":\"https://ok.example.com\"},{\"type\":\"url\",\"name\":\"Cut"
+    let partial_rows = p1_bookmarks_from_json(partial, "Chrome", "")
+    assert partial_rows.is_empty()
+
+    // Exact title > prefix title > URL match > folder match > fuzzy match.
+    let rank_doc = "{\"roots\":{\"bookmark_bar\":{\"name\":\"Bar\",\"type\":\"folder\",\"children\":[{\"type\":\"url\",\"name\":\"Zeta\",\"url\":\"https://other.example.com/a\"},{\"type\":\"url\",\"name\":\"Alpha Note\",\"url\":\"https://z.example.com\"},{\"type\":\"url\",\"name\":\"Other\",\"url\":\"https://alpha.example.com\"},{\"type\":\"url\",\"name\":\"Alpha\",\"url\":\"https://home.example.com\"},{\"type\":\"folder\",\"name\":\"Alpha Folder\",\"children\":[{\"type\":\"url\",\"name\":\"Nested\",\"url\":\"https://nested.example.com\"}]},{\"type\":\"url\",\"name\":\"A l p h a\",\"url\":\"https://spaced.example.com\"}]}}}"
+    let ranked = p1_bookmarks_from_json(rank_doc, "Chrome", "alpha")
+    assert ranked.len() == 5u64
+    assert ranked[0].title == "Alpha"
+    assert ranked[1].title == "Alpha Note"
+    assert ranked[2].title == "Other"
+    assert ranked[3].title == "Nested"
+    assert ranked[4].title == "A l p h a"
+    assert ranked[0].score > ranked[1].score
+    assert ranked[1].score > ranked[2].score
+    assert ranked[2].score > ranked[3].score
+    assert ranked[3].score > ranked[4].score
+
+    // Bounded file read helper handles missing, empty, valid, and invalid UTF-8 files in MemFs.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("bm")?
+        std.sys.Fs.write_atomic("bm/empty.json", std.bytes.of_str("").view_of())?
+        std.sys.Fs.write_atomic("bm/ok.json", std.bytes.of_str("{\"roots\":{}}").view_of())?
+        std.sys.Fs.write_atomic("bm/bad.json", [255u8, 254u8, 253u8])?
+        assert p1_bm_read_file_opt("bm/missing.json").is_none()
+        assert p1_bm_read_file_opt("bm/empty.json").is_none()
+        assert p1_bm_read_file_opt("bm/bad.json").is_none()
+        let ok = p1_bm_read_file_opt("bm/ok.json")
+        assert ok is .Some(t) && t == "{\"roots\":{}}"
+    }
+}
+
+test "p1_bookmarks pack/unpack round-trips entries cleanly for mtime cache" {
+    let entries: Vec<P1BmEntry> = []
+    p1_bm_collect_from_json_with_limit(p1_bm_sample_json(), "Chrome", P1_BM_MAX_ENTRIES, P1_BM_MAX_FILE_BYTES, mut entries)
+    assert entries.len() == 6u64
+    let packed = p1_bm_pack_entries(entries)
+    let unpacked = p1_bm_unpack_entries(packed)
+    assert unpacked.len() == 6u64
+    assert unpacked[0].name == "GitHub"
+    assert unpacked[0].source == "Chrome"
+    assert unpacked[1].folder == "Bookmarks bar / Dev Tools"
+    let ranked = p1_bm_rank_entries(unpacked, "rust")
+    assert ranked.len() == 1u64
+    assert ranked[0].title == "Rust Docs"
+}

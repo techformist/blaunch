@@ -15,43 +15,40 @@ code slated to move into Blood next.
 Measured across source files (excluding `.git`, `.blood`, `build`, scripts, and
 markdown):
 
-| Category | Files | Total lines | Non-empty lines | Share (total) |
-| --- | ---: | ---: | ---: | ---: |
-| **Blood (`.blood`)** — all | 33 | 10,956 | 10,330 | **58.8%** |
-| — Production (`src/*.blood` + `package.blood`) | 20 | 9,494 | 9,051 | — |
-| — Tests (`src/*_tests.blood`) | 13 | 1,462 | 1,279 | — |
-| **C / H (`.c` + `.h`)** | 5 | 7,666 | 7,126 | **41.2%** |
-| — [native/os_bridge.c](../native/os_bridge.c) | 1 | 3,044 | 2,846 | 16.3% |
-| — [native/plugins.c](../native/plugins.c) | 1 | 2,502 | 2,302 | 13.4% |
-| — [native/store.c](../native/store.c) | 1 | 1,293 | 1,209 | 6.9% |
-| — [native/blaunch.h](../native/blaunch.h) | 1 | 502 | 472 | 2.7% |
-| — [native/host.c](../native/host.c) | 1 | 325 | 297 | 1.7% |
-| **Total (Blood + C/H)** | **38** | **18,622** | **17,456** | **100.0%** |
-
-*(If also counting `scripts/*.ps1` (316 lines) and `scripts/*.py` (188 lines),
-Blood is 57.3%, C/H is 40.1%, and scripts are 2.6%.)*
+| Category | Files | Total lines | Share (total) |
+| --- | ---: | ---: | ---: |
+| **Blood (`.blood`)** — all | 54 | 20,038 | **72.3%** |
+| — Production (`src/*.blood` + `package.blood`) | 31 | 16,604 | — |
+| — Tests (`src/*_tests.blood`) | 23 | 3,434 | — |
+| **C / H (`.c` + `.h`)** | 5 | 7,690 | **27.7%** |
+| — [native/os_bridge.c](../native/os_bridge.c) | 1 | 3,451 | 12.4% |
+| — [native/plugins.c](../native/plugins.c) | 1 | 2,279 | 8.2% |
+| — [native/store.c](../native/store.c) | 1 | 1,113 | 4.0% |
+| — [native/blaunch.h](../native/blaunch.h) | 1 | 512 | 1.8% |
+| — [native/host.c](../native/host.c) | 1 | 335 | 1.2% |
+| **Total (Blood + C/H)** | 59 | **27,728** | **100.0%** |
 
 ### High-level architecture
 
 ```mermaid
 flowchart TB
-    subgraph Blood["Blood (src/*.blood — 10,956 lines / 58.8%)"]
+    subgraph Blood["Blood (src/*.blood + package.blood — 20,038 lines / 72.3%)"]
         UI["pkg/ui Windows (D3D12 + DirectWrite)\napp, palette_ui, settings_ui, manager_ui, ui_theme"]
-        Logic["Pure Logic & Codecs\nmain, config, plugins, plugins_1p, plugin_runtime,\nthemes, hotkeys, cli_cmd, json_manifest"]
-        IO["Blood Std / Package IO\nstore_io (std.sys.Fs atomic writes),\nhistory_usage, plugin_zip (pkg/zip),\nplugin_stdio (std.sys.spawn_io + Job Object)"]
+        Logic["Pure Logic & Codecs\nmain, config, config_store, plugins, plugins_1p, runtime,\nthemes, hotkeys, cli_cmd, json_manifest, p1/*"]
+        IO["Blood Std / Package IO\nstore_io (std.sys.Fs atomic writes),\nhistory_usage, fs_ops, plugin_zip (pkg/zip),\nplugin_stdio (std.sys.spawn_io + Job Object)"]
     end
 
-    FFI["FFI Boundary (package.blood ffi.symbols)\n69 extern service BLaunchOs (Blood -> C)\n61 @export functions (C -> Blood)"]
+    FFI["FFI Boundary (package.blood ffi.symbols — 146 total)\n77 extern service BLaunchOs (Blood -> C)\n69 @export functions (C -> Blood)"]
 
-    subgraph Native["Win32 C Shim (native/*.c + blaunch.h — 7,666 lines / 41.2%)"]
-        Bridge["os_bridge.c (3,044 lines)\nTray, hotkeys, WH_KEYBOARD_LL + SendInput,\nNamed Pipe IPC, icons, query/catalog bridge"]
-        PluginsC["plugins.c (2,502 lines)\n1P Win32 hooks, 3P registry/orchestration,\nGitHub HTTPS download via PowerShell"]
-        StoreC["store.c (1,293 lines)\nConfig load/save loops, FOLDERID_AppsFolder COM,\nautostart registry, RegisterHotKey"]
-        HostC["host.c (325 lines)\nGlobals, theme cache, uxtheme dark menu,\nclipboard, ShellExecuteW, IFileOpenDialog"]
+    subgraph Native["Win32 C Shim (native/*.c + blaunch.h — 7,690 lines / 27.7%)"]
+        Bridge["os_bridge.c (3,451 lines)\nTray, hotkeys, WH_KEYBOARD_LL + SendInput,\nNamed Pipe IPC, icons, query/catalog bridge"]
+        PluginsC["plugins.c (2,279 lines)\n1P Win32 hooks, 3P registry/orchestration,\nGitHub HTTPS download via PowerShell"]
+        StoreC["store.c (1,113 lines)\nFOLDERID_AppsFolder COM (SHGDN_FORPARSING dedup),\nautostart registry, RegisterHotKey helpers"]
+        HostC["host.c (335 lines)\nGlobals, theme cache, uxtheme dark menu,\nclipboard, ShellExecuteW, IFileOpenDialog"]
     end
 
     OS["Windows OS APIs\nShell, COM, DWM, Registry, Hooks, Pipes"]
-    P3["3P Plugins (Out-of-Process)\nJSON-RPC over stdio (Job Object kill-on-close)"]
+    P3["3P Plugins (Out-of-Process)\nJSON-RPC over stdio (Job Object tree cleanup)"]
 
     UI -->|"BLaunchOs.*"| FFI
     FFI --> Bridge
@@ -75,43 +72,43 @@ flowchart TB
 
 ### Blood (`src/*.blood`)
 
-| Area | Modules | Lines | Responsibility |
+| Area | Modules | Responsibility |
 | --- | --- | ---: | --- |
-| **UI (`pkg/ui` + `ui.app`)** | `app.blood`, `palette_ui.blood`, `settings_ui.blood`, `manager_ui.blood`, `ui_theme.blood` | 5,507 | Multi-window coordinator, floating palette (highlights, `Ctrl+K` actions, `F1` preview, calc hero card), 6-section left-rail Settings (incl. Automation & CLI), Library/Manager, shared 4-theme design tokens & vector icons. |
-| **Core logic & validation** | `main.blood`, `config.blood`, `themes.blood`, `hotkeys.blood`, `cli_cmd.blood`, `plugins/{plugins,plugins_1p,runtime}.blood`, `plugins/p1/*.blood` | 2,547 | Fuzzy/prefix/word-break ranking + match mask, template expansion (`{date}`, `{time}`, `{clipboard}`, `{cursor}`), app indexing filter, math evaluator, keyword/ID/URL validation, usage boost, settings/enum/color/expander parsers, theme registry & JSON parser, hotkey parse/validate/format, CLI/IPC parser, UUID v4, web engines, URL encode, text transforms. |
-| **Codecs & safe IO** | `store_io.blood`, `history_usage.blood`, `plugins/{json_manifest,zip,stdio}.blood` | 1,113 | `std.json` `plugin.json` manifest & Flow Launcher JSON-RPC codec, `std.sys.Fs` atomic file writes & TSV escaping, MRU history/usage TSV persistence, `pkg/zip` extractor with zip-slip/size limits, `std.sys.spawn_io` 3P stdio runner with cancellation & Job Object kill-on-close. |
-| **FFI & manifest** | `os_bridge.blood`, `package.blood` | 327 | `extern service BLaunchOs` declarations (69 calls), `ffi.symbols` (130), deps (`ui`, `ui.app`, `zip`), Windows icon/PE metadata & linker flags. |
-| **Tests** | `*_tests.blood` (13 files) | 1,462 | Unit tests for search, config, themes, hotkeys, history/usage (`MemFs`), 1P helpers, JSON manifest/RPC, TSV escaping, runtime helpers, CLI quoting, zip extraction, stdio runner, plus headless `pkg/ui` tests for `SettingsUiState`. |
+| **UI (`pkg/ui` + `ui.app`)** | `app.blood`, `palette_ui.blood`, `settings_ui.blood`, `manager_ui.blood`, `ui_theme.blood` | Multi-window coordinator (packed `blaunch_os_hits_pack` loading with `stable_id` selection preservation), floating palette (highlights, `Ctrl+K` actions, adaptive `Ctrl+P` preview, calc hero card & error styling, zero-query hint), 8-section left-rail Settings (incl. Results, Automation & CLI, Help, About), Library/Manager, shared 10-theme design tokens & vector icons. |
+| **Core logic & validation** | `main.blood`, `config.blood`, `themes.blood`, `hotkeys.blood`, `cli_cmd.blood`, `plugins/{plugins,plugins_1p,runtime}.blood`, `plugins/p1/*.blood` | Fuzzy/prefix/word-break ranking + `.exe` alias matching + bounded Damerau-Levenshtein typo fallback + match mask, template expansion (`{date}`, `{time}`, `{clipboard}`, `{cursor}`), app indexing filter, math evaluator, keyword/ID/URL validation, usage boost, settings/enum/color/expander parsers, 10 built-in themes + JSON theme parser, hotkey parse/validate/format, CLI/IPC parser, UUID v4, web engines, URL encode, text transforms, bounded bookmarks, unit display precision. |
+| **Codecs & safe IO** | `store_io.blood`, `config_store.blood`, `history_usage.blood`, `plugins/{json_manifest,zip,stdio,fs_ops}.blood` | `std.json` `plugin.json` manifest & Flow Launcher JSON-RPC codec, `std.sys.Fs` atomic config/INI/TSV writes & directory ops, MRU history/usage TSV persistence, `pkg/zip` extractor with zip-slip/size limits, `std.sys.spawn_io` 3P stdio runner with cancellation & Job Object child-tree cleanup. |
+| **FFI & manifest** | `os_bridge.blood`, `package.blood` | `extern service BLaunchOs` declarations (77 calls), `ffi.symbols` (146), deps (`ui`, `ui.app`, `ui.tokens`, `zip`), Windows icon/PE metadata & linker flags. |
+| **Tests** | `*_tests.blood` (23 files) | Unit tests for search (incl. `.exe` alias & typo fallback), config, themes, hotkeys, history/usage (`MemFs`), 1P helpers (incl. bounded bookmarks & unit rounding), JSON manifest/RPC, TSV escaping, runtime helpers, CLI quoting, zip extraction, stdio runner, plus headless `pkg/ui` tests for `PaletteState` and `SettingsUiState`. |
 
 ### Win32 C shim (`native/*.c` + `native/blaunch.h`)
 
 | File | Lines | Irreducible Windows OS shims (must stay or await Blood std/pkg) | Remaining logic movable to Blood |
 | --- | ---: | --- | --- |
-| [os_bridge.c](../native/os_bridge.c) | 3,044 | `Shell_NotifyIconW` tray icon & menu, `RegisterHotKey`/`UnregisterHotKey`, Game Mode hotkey pause, `WH_KEYBOARD_LL` global text expander + `SendInput` Unicode insertion, `\\.\pipe\BLaunch.Cmd.<user>` Named Pipe IPC, `IShellItemImageFactory` async shell icon extraction, `GetLocalTime`. | Query hit ranking/assembly/formatting, result list buffering, catalog state, hotkey/setting string marshaling, plugin op job wrapper. |
-| [plugins.c](../native/plugins.c) | 2,502 | `EnumWindows` window switcher, power APIs (`LockWorkStation`, `SetSuspendState`), `SHEmptyRecycleBinW`, GitHub archive HTTPS download (`Invoke-RestMethod` / `Invoke-WebRequest`). | 1P plugin query builders (`calc`, `web`, `sys`, `win`, `clip`, `self`), 3P plugin registry & `plugins.ini` overrides, directory copy/delete, async worker queue orchestration. |
-| [store.c](../native/store.c) | 1,293 | COM `SHGetKnownFolderIDList(&FOLDERID_AppsFolder)` Start Menu scan, `HKCU\...\Run` autostart registry key, Windows key-name helpers. | `commands.tsv` / `snippets.tsv` / `settings.ini` / `shortcuts.ini` load/save loops, `Catalog` memory management, history/usage in-memory caches. |
-| [host.c](../native/host.c) | 325 | `uxtheme` dark menu hook, Win32 clipboard read/write, `ShellExecuteW`, `IFileOpenDialog` file/folder/zip pickers (blocked on `ui.desktop` in Blood `0.0.25`), `MessageBoxW`. | Theme table caching (already backed by `src/themes.blood`). |
-| [blaunch.h](../native/blaunch.h) | 502 | Shared C structs, limits, enums, and 61 Blood `@export` prototypes. | Shrinks automatically as C modules migrate into Blood. |
+| [os_bridge.c](../native/os_bridge.c) | 3,451 | `Shell_NotifyIconW` tray icon & menu (with live hotkey status), `RegisterHotKey`/`UnregisterHotKey`, Game Mode hotkey pause, `WH_KEYBOARD_LL` global text expander + `SendInput` Unicode insertion, `\\.\pipe\BLaunch.Cmd.<user>` Named Pipe IPC, `IShellItemImageFactory` async shell icon extraction, `GetLocalTime`. | Query hit ranking/assembly/formatting (currently top-`MAX_TOTAL_HITS` admission via `admit_hit_slot` + FNV-1a `stable_id`), result list buffering, catalog state, hotkey/setting string marshaling, plugin op job wrapper. |
+| [plugins.c](../native/plugins.c) | 2,279 | `EnumWindows` window switcher, power APIs (`LockWorkStation`, `SetSuspendState`), `SHEmptyRecycleBinW`, GitHub archive HTTPS download (`Invoke-RestMethod` / `Invoke-WebRequest`). | Remaining 1P hit orchestration (`win`, `clip`, `self`), 3P plugin registry, trailing-debounce async worker queue orchestration. |
+| [store.c](../native/store.c) | 1,113 | COM `SHGetKnownFolderIDList(&FOLDERID_AppsFolder)` Start Menu scan with normalized `SHGDN_FORPARSING` identity deduplication, `HKCU\...\Run` autostart registry key, Windows key-name helpers. | `Catalog` memory management, history/usage in-memory caches (config file IO already backed by `src/config_store.blood`). |
+| [host.c](../native/host.c) | 335 | `uxtheme` dark menu hook, Win32 clipboard read/write, `ShellExecuteW`, `IFileOpenDialog` file/folder/zip pickers (blocked on `ui.desktop` in Blood `0.0.25`), `MessageBoxW`. | Theme table caching (already backed by `src/themes.blood`). |
+| [blaunch.h](../native/blaunch.h) | 512 | Shared C structs, limits, enums, 63 Blood `@export` prototypes, and 4 `blaunch_os_*` C helper declarations. | Shrinks automatically as C modules migrate into Blood. |
 
 ## Project layout
 
 ```text
 BLaunch/
-├── package.blood                 # Manifest, 130 FFI symbols, deps (ui, ui.app, zip), Windows PE config
+├── package.blood                 # Manifest, 146 FFI symbols, deps (ui, ui.app, zip), Windows PE config
 ├── README.md
 ├── AGENTS.md                     # Blood-first contributor and agent instructions
 ├── docs/
 │   ├── architecture.md           # This document
 │   ├── ux-and-themes.md          # UX customizations, settings.ini, themes, shortcuts
 │   └── plugins.md                # 1P/3P plugin policy, OOB plugins, JSON-RPC schema & example
-├── src/                          # Blood source (19 prod + 13 test files)
-│   ├── main.blood                # Entry point, ranking, fuzzy mask, template expansion, app filter
-│   ├── app.blood                 # Multi-window pkg/ui coordinator (Palette, Settings, Library)
+├── src/                          # Blood source (30 prod + 23 test files)
+│   ├── main.blood                # Entry point, ranking (.exe alias + typo fallback), fuzzy mask, template expansion, app filter
+│   ├── app.blood                 # Multi-window pkg/ui coordinator (Palette, Settings, Library; packed hit loading)
 │   ├── palette_ui.blood          # Floating palette UI
-│   ├── settings_ui.blood         # 6-section left-rail Settings UI
+│   ├── settings_ui.blood         # 8-section left-rail Settings UI
 │   ├── manager_ui.blood          # Library/Manager UI (Commands, Snippets, Apps)
-│   ├── ui_theme.blood            # 4 UI themes, typography, vector icons
-│   ├── os_bridge.blood           # extern service BLaunchOs (69 symbols)
+│   ├── ui_theme.blood            # 10 UI themes, typography, vector icons
+│   ├── os_bridge.blood           # extern service BLaunchOs (77 symbols)
 │   ├── cli_cmd.blood             # Pure Blood CLI / Named Pipe IPC parser & formatter
 │   ├── config.blood              # Settings/enum/int/bool/hex-color/theme-key/expander parsers
 │   ├── themes.blood              # Built-in theme metadata & custom JSON theme parser
@@ -165,18 +162,19 @@ Moving C into Blood happens in three clear tiers:
    - Replace the C `WBuf` / `read_commands` / `read_snippets` / `save_settings` / `save_hotkeys` loops with Blood modules backed by `std.sys.Fs.write_atomic` and the existing `config.blood` / `hotkeys.blood` / `store_io.blood` parsers.
    - Keep `store.c` focused solely on COM `FOLDERID_AppsFolder` scanning and `HKCU\...\Run` autostart.
 3. **Move query hit assembly & catalog state out of `native/os_bridge.c` (~3,044 lines):**
-   - Hold `Catalog` lists (apps, commands, snippets), hit ranking, recent/frequent sectioning, and toast/mode state in Blood so `app.blood` stops round-tripping strings over `blaunch_os_hit_field` / `blaunch_os_catalog_field`.
+   - Hold `Catalog` lists (apps, commands, snippets), hit ranking, recent/frequent sectioning, and toast/mode state in Blood so `app.blood` stops round-tripping strings over `blaunch_os_catalog_field` (palette hits are already packed into one `blaunch_os_hits_pack` call).
    - Keep `os_bridge.c` as a pure OS adapter (tray, hotkeys, `WH_KEYBOARD_LL` + `SendInput`, Named Pipe IPC, `IShellItemImageFactory` icons, `GetLocalTime`).
 
 ### Tier 2 — Waiting on Blood std / `ui.desktop` support on Windows
 
 - **File, folder, and `.zip` pickers (`host.c`):** `ui.desktop` is currently
-  blocked on Blood `0.0.25` Windows (the verifier rejects `win/desktop_win.c`
+  blocked on Blood `0.0.27` Windows (the verifier rejects `win/desktop_win.c`
   for inline assembly `__asm__` on MSVC x86 targets). Once resolved upstream,
   remove `pick_file_modern` / `pick_folder_modern` and `blaunch_os_pick_*`.
-- **Clipboard, local clock, and HTTPS client:** Can drop `copy_text_to_clipboard` /
-  `read_text_from_clipboard`, `GetLocalTime`, and the PowerShell GitHub download
-  helper once native Blood equivalents are available and audited on Windows.
+- **Clipboard & HTTPS client:** Can drop `copy_text_to_clipboard` /
+  `read_text_from_clipboard` and the PowerShell GitHub download helper once
+  native Blood equivalents are available and audited on Windows (`GetLocalTime`
+  and `GetSystemTime*` already migrated to Blood `std.time` on `0.0.27`).
 
 ### Tier 3 — Irreducible thin Win32 OS shim
 
@@ -194,40 +192,73 @@ a dedicated Blood Windows interop package later):
 
 ## Blood ↔ Win32 C FFI boundary
 
-All **133** cross-language symbols are declared in
+All **140** cross-language symbols are declared in
 [package.blood](../package.blood) (`ffi.symbols`), mirrored in
 [src/os_bridge.blood](../src/os_bridge.blood) (`extern service BLaunchOs`,
-**69** symbols) and [native/blaunch.h](../native/blaunch.h) (`@export`,
-**64** symbols).
+**71** symbols) and [native/blaunch.h](../native/blaunch.h) (`@export`,
+**69** symbols, plus 5 internal `blaunch_os_*` C helper prototypes).
 
-### `extern service BLaunchOs` (Blood → C, 69 symbols in `native/os_bridge.c`)
+Key recent FFI & matching contracts:
+
+- **`blaunch_os_hotkey_status(slot, out_err)`** returns
+  `HOTKEY_STATUS_ACTIVE` (`1`), `HOTKEY_STATUS_PAUSED_GAME_MODE` (`2`), or
+  `HOTKEY_STATUS_FAILED` (`0`), writing the Win32 error code (such as `1409`
+  for `ERROR_HOTKEY_ALREADY_REGISTERED`) to `out_err[0]` on failure. Both the
+  Settings Shortcuts tab and the tray menu/tooltip surface this state.
+- **`blaunch_os_hits_pack(max_rows, out, out_meta)`** packs up to `max_rows`
+  results (metadata, match span, 6 display/expansion strings, and the
+  deterministic FNV-1a `stable_id` key `app:`, `cmd:`, `snip:`, `adhoc:`,
+  `plugin:`) in a single little-endian FFI call, replacing 7 per-field/per-row
+  round-trips. `src/app.blood` uses the unpacked `stable_id` to preserve row
+  selection accurately when async plugin results or refreshes reorder the list.
+- **Bounded top-`MAX_TOTAL_HITS` admission** (`admit_hit_slot` in
+  `native/os_bridge.c`) retains the best `50` candidates using the exact
+  `cmp_bridge_hits` ordering (`score`, `last_ts`, case-insensitive `title`)
+  before sorting, preventing high-scoring late items from being dropped.
+- **Ranking (`src/main.blood`)**: Adds case-insensitive `.exe` alias matching
+  (exact `.exe` alias scores `49000`, non-exact penalized by `200`) and a
+  bounded Optimal String Alignment / Damerau-Levenshtein typo fallback (stack
+  buffers capped at `64` UTF-16 code units; `DL=1` scores `1100..1996`, `DL=2`
+  scores `100..994`), strictly below exact/prefix/word/substring matches.
+- **App deduplication (`native/store.c`)**: Normalizes `SHGDN_FORPARSING`
+  identities (trimmed, `/` → `\`, trailing slash stripped except drive roots,
+  folded) so distinct apps sharing a display name are preserved; display-name
+  deduplication is used only when neither item exposes a parsing identity.
+
+### `extern service BLaunchOs` (Blood → C, 71 symbols in `native/os_bridge.c`)
 
 | Group | Symbols |
 | --- | --- |
-| **Lifecycle & events** | `blaunch_os_init`, `blaunch_os_shutdown`, `blaunch_os_poll_event`, `blaunch_os_last_msg`, `blaunch_os_take_cmd_payload`, `blaunch_os_take_plugin_op_msg`, `blaunch_os_plugin_op_busy`, `blaunch_os_exe_path`, `blaunch_os_reload_all`, `blaunch_os_open_config_dir`, `blaunch_os_refresh_apps`, `blaunch_os_is_indexing` |
-| **Query & hits** | `blaunch_os_query`, `blaunch_os_query_has_async`, `blaunch_os_take_async`, `blaunch_os_hit_count`, `blaunch_os_hit_is_recent_section`, `blaunch_os_hit_kind`, `blaunch_os_hit_flags`, `blaunch_os_hit_swatch_rgb`, `blaunch_os_hit_match_span`, `blaunch_os_hit_field`, `blaunch_os_hit_execute`, `blaunch_os_hit_copy`, `blaunch_os_hit_open_location`, `blaunch_os_hit_delete`, `blaunch_os_hit_context_count`, `blaunch_os_hit_context_field`, `blaunch_os_hit_context_exec` |
-| **Settings, hotkeys & UI host** | `blaunch_os_setting_get`, `blaunch_os_setting_set`, `blaunch_os_settings_save`, `blaunch_os_settings_reset_defaults`, `blaunch_os_hotkey_display`, `blaunch_os_hotkey_set`, `blaunch_os_hotkey_ok`, `blaunch_os_clear_history`, `blaunch_os_clear_usage`, `blaunch_os_clock_text`, `blaunch_os_game_mode_get`, `blaunch_os_game_mode_set`, `blaunch_os_begin_window_drag`, `blaunch_os_palette_origin` |
+| **Lifecycle & events** | `blaunch_os_init`, `blaunch_os_shutdown`, `blaunch_os_poll_event`, `blaunch_os_last_msg`, `blaunch_os_take_cmd_payload`, `blaunch_os_take_plugin_op_msg`, `blaunch_os_plugin_op_busy`, `blaunch_os_exe_path`, `blaunch_os_reload_all`, `blaunch_os_open_config_dir`, `blaunch_os_refresh_apps`, `blaunch_os_set_wake_hwnd` |
+| **Query & hits** | `blaunch_os_query`, `blaunch_os_query_has_async`, `blaunch_os_take_async`, `blaunch_os_hits_pack`, `blaunch_os_hit_execute`, `blaunch_os_hit_copy`, `blaunch_os_hit_open_location`, `blaunch_os_hit_delete`, `blaunch_os_hit_context_count`, `blaunch_os_hit_context_field`, `blaunch_os_hit_context_exec` |
+| **Overrides** | `blaunch_os_override_set`, `blaunch_os_override_count`, `blaunch_os_override_field`, `blaunch_os_override_clear` |
+| **Settings, hotkeys & UI host** | `blaunch_os_setting_get`, `blaunch_os_setting_set`, `blaunch_os_setting_str_get`, `blaunch_os_setting_str_set`, `blaunch_os_settings_save`, `blaunch_os_settings_reset_defaults`, `blaunch_os_hotkey_display`, `blaunch_os_hotkey_set`, `blaunch_os_hotkey_ok`, `blaunch_os_hotkey_status`, `blaunch_os_clear_history`, `blaunch_os_clear_usage`, `blaunch_os_game_mode_get`, `blaunch_os_game_mode_set`, `blaunch_os_begin_window_drag`, `blaunch_os_palette_origin` |
 | **Catalog CRUD & runners** | `blaunch_os_catalog_count`, `blaunch_os_catalog_field`, `blaunch_os_upsert_command`, `blaunch_os_delete_command`, `blaunch_os_upsert_snippet`, `blaunch_os_delete_snippet`, `blaunch_os_launch_command_by_idx`, `blaunch_os_launch_app_by_idx`, `blaunch_os_run_command_by_name`, `blaunch_os_expand_snippet_by_trigger` |
 | **Plugins** | `blaunch_os_plugin_count`, `blaunch_os_plugin_enabled`, `blaunch_os_plugin_is_third_party`, `blaunch_os_plugin_field`, `blaunch_os_plugin_set_enabled`, `blaunch_os_plugin_set_keyword`, `blaunch_os_plugin_install_zip`, `blaunch_os_plugin_install_folder`, `blaunch_os_plugin_install_github`, `blaunch_os_plugin_update_all`, `blaunch_os_plugin_open_folder`, `blaunch_os_plugin_remove` |
-| **OS pickers, clipboard & icons** | `blaunch_os_pick_file`, `blaunch_os_pick_folder`, `blaunch_os_pick_zip`, `blaunch_os_copy_text`, `blaunch_os_app_icon_rgba` |
+| **OS pickers, clipboard & icons** | `blaunch_os_pick_file`, `blaunch_os_pick_folder`, `blaunch_os_pick_zip`, `blaunch_os_copy_text`, `blaunch_os_open_url`, `blaunch_os_app_icon_rgba` |
 
-### `@export` functions (C → Blood, 64 symbols in `native/blaunch.h`)
+### `@export` functions (C → Blood, 69 symbols in `native/blaunch.h`)
 
 | Source module | Exported symbols | Purpose |
 | --- | --- | --- |
-| `src/main.blood` (7) | `blaunch_rank`, `blaunch_valid_trigger`, `blaunch_valid_command_name`, `blaunch_is_adhoc_input`, `blaunch_fuzzy_match_mask`, `blaunch_expand_template`, `blaunch_should_index_app` | Ranking (`50000` exact → `10000` fuzzy), fuzzy match mask, validation, ad-hoc URL/path/`>cmd` detection, snippet templates (`{date}`, `{time}`, `{clipboard}`, `{cursor}`), Start Menu filter. |
-| `src/plugins/plugins.blood` (6) | `blaunch_eval_math`, `blaunch_match_keyword`, `blaunch_valid_plugin_id`, `blaunch_valid_github_url`, `blaunch_valid_action_keyword`, `blaunch_calc_usage_boost` | Arithmetic evaluator, keyword prefix matching, plugin ID/GitHub URL/keyword checks, usage boost calculation. |
-| `src/config.blood` (14) | `blaunch_clamp_int`, `blaunch_parse_bool`, `blaunch_parse_int`, `blaunch_parse_backdrop_mode`, `blaunch_parse_corner_mode`, `blaunch_parse_position_mode`, `blaunch_parse_search_engine`, `blaunch_parse_plugin_lang`, `blaunch_parse_hex_color`, `blaunch_sanitize_theme_key`, `blaunch_looks_like_math`, `blaunch_parse_expander_trigger_mode`, `blaunch_match_expander_buffer`, `blaunch_expander_app_excluded` | Safe integer/bool/enum/color/theme-key/math-token parsing and global text expander trigger/buffer/exclusion rules. |
-| `src/themes.blood` (3) | `blaunch_builtin_theme_count`, `blaunch_builtin_theme_info`, `blaunch_parse_theme_json` | Built-in theme metadata (5) and `std.json` custom theme parsing with luminance polarity detection. |
+| `src/main.blood` (7) | `blaunch_rank`, `blaunch_valid_trigger`, `blaunch_valid_command_name`, `blaunch_is_adhoc_input`, `blaunch_fuzzy_match_span`, `blaunch_expand_template`, `blaunch_should_index_app` | Ranking (`50000` exact → `10000` fuzzy), contiguous fuzzy match highlight span (`fuzzy_match_mask` is Blood-only), validation, ad-hoc URL/path/`>cmd` detection, snippet templates (`{date}`, `{time}`, `{clipboard}`, `{cursor}`), Start Menu filter. |
+| `src/plugins/plugins.blood` (5) | `blaunch_match_keyword`, `blaunch_valid_plugin_id`, `blaunch_normalize_github_repo`, `blaunch_valid_action_keyword`, `blaunch_calc_usage_boost` | Keyword prefix matching, plugin ID/action-keyword checks, GitHub `owner/repo` + URL validation & normalization (`valid_github_url_impl` and `eval_math` are Blood-only), usage boost calculation. |
+| `src/config.blood` (5) | `blaunch_clamp_int`, `blaunch_parse_hex_color`, `blaunch_sanitize_theme_key`, `blaunch_match_expander_buffer`, `blaunch_expander_app_excluded` | Safe clamping, color/theme-key parsing, and global text expander buffer/exclusion rules (`parse_plugin_lang`, `parse_bool`, `parse_int`, `parse_position_mode`, `parse_search_engine`, `parse_expander_trigger_mode`, and `looks_like_math` are Blood-only). |
+| `src/config_store.blood` (9) | `blaunch_seed_config_dir`, `blaunch_load_settings_file`, `blaunch_save_settings_file`, `blaunch_load_hotkeys_file`, `blaunch_save_hotkeys_file`, `blaunch_load_commands_file`, `blaunch_save_commands_file`, `blaunch_load_snippets_file`, `blaunch_save_snippets_file` | Config dir seeding, `settings.ini` / `shortcuts.ini` / `commands.tsv` / `snippets.tsv` parsing, validation, sorting, binary packing, and atomic UTF-8 writes via `std.sys.Fs`. |
+| `src/themes.blood` (1) | `blaunch_load_themes_all` | Loads all 10 built-in themes plus custom `themes/*.json` files via `std.sys.Fs` + `std.json` with luminance polarity detection, packed in one FFI call. |
 | `src/hotkeys.blood` (3) | `blaunch_validate_hotkey`, `blaunch_parse_hotkey`, `blaunch_format_hotkey` | Global hotkey validation, parsing, and formatting. |
-| `src/history_usage.blood` (5) | `blaunch_history_add_file`, `blaunch_history_clear_file`, `blaunch_usage_record_file`, `blaunch_usage_clear_file`, `blaunch_parse_usage_line` | MRU query history and usage count/recency tracking persisted atomically via `std.sys.Fs.write_atomic`. |
-| `src/plugins/plugins_1p.blood` (5) | `blaunch_url_encode_utf8`, `blaunch_format_preview`, `blaunch_count_words`, `blaunch_format_calc_number`, `blaunch_transform_text` | Pure 1P helpers: RFC 3986 encoding, preview collapse, word counting, calc number formatting, clipboard text transforms. |
+| `src/history_usage.blood` (5) | `blaunch_history_add_file`, `blaunch_history_clear_file`, `blaunch_usage_record_file`, `blaunch_usage_clear_file`, `blaunch_load_usage_file` | MRU query history and usage count/recency tracking persisted atomically and loaded via `std.sys.Fs` (`parse_usage_tsv` is Blood-only). |
+| `src/plugins/plugins_1p.blood` (3) | `blaunch_format_preview`, `blaunch_count_words`, `blaunch_transform_text` | Pure 1P helpers: preview collapse, word counting, clipboard text transforms (`std.url.encode_component` and `format_calc_number_str` are now Blood-only). |
 | `src/plugins/json_manifest.blood` (5) | `blaunch_json_manifest_field`, `blaunch_encode_rpc_request`, `blaunch_rpc_result_count`, `blaunch_rpc_result_field`, `blaunch_parse_host_rpc_params` | `std.json` `plugin.json` manifest reader and Flow Launcher JSON-RPC request/response codec. |
-| `src/store_io.blood` (4) | `blaunch_write_file_atomic`, `blaunch_ensure_dir`, `blaunch_escape_tsv`, `blaunch_unescape_tsv` | Atomic file writes, recursive directory creation, and TSV escaping/unescaping. |
-| `src/plugins/runtime.blood` (7) | `blaunch_generate_uuid_v4`, `blaunch_web_engine_count`, `blaunch_web_engine_field`, `blaunch_resolve_web_engine`, `blaunch_extract_initial`, `blaunch_first_line_preview`, `blaunch_format_clock_hm` | UUID v4 (`std.sys.Random`), web search engine definitions/resolution, row initials, first-line preview, `HH:MM` clock formatting. |
+| `src/store_io.blood` (2) | `blaunch_write_file_atomic`, `blaunch_ensure_dir` | Atomic file writes and recursive directory creation (`escape_tsv_utf8` / `unescape_tsv_utf8` are now Blood-only). |
+| `src/plugins/runtime.blood` (6) | `blaunch_generate_uuid_v4`, `blaunch_extract_initial`, `blaunch_first_line_preview`, `blaunch_now_unix_sec`, `blaunch_now_iso_utc`, `blaunch_now_local_date_time` | UUID v4 (`std.sys.Random`), row initials, first-line preview, and `std.time` timestamps/local date+time (web engines are now Blood-only via `p1_core.blood`). |
+| `src/plugins/fs_ops.blood` (7) | `blaunch_copy_dir_recursive`, `blaunch_delete_dir_recursive`, `blaunch_load_plugins_ini`, `blaunch_save_plugins_ini`, `blaunch_find_plugin_manifest_root`, `blaunch_scan_third_party_plugins`, `blaunch_quote_windows_arg` | Safe bounded `std.sys.Fs` directory tree copy/delete (`remove_tree`), atomic `plugins.ini` persistence, manifest-root detection, 3P plugin directory scanning + manifest parsing, and Windows `CreateProcessW` argument quoting. |
 | `src/plugins/zip.blood` (1) | `blaunch_extract_zip_safe` | In-process `pkg/zip` extractor enforcing zip-slip, rooted path, drive letter, entry count (`4096`), single-file (`32 MiB`), archive (`64 MiB`), and inflated (`128 MiB`) caps. |
-| `src/plugins/stdio.blood` (1) | `blaunch_run_plugin_stdio` | Out-of-process 3P JSON-RPC runner via `std.sys.spawn_io` / `IoChild` (Windows Job Object kill-on-close when `detached: false`), polling cancellation every 25 ms. |
-| `src/plugins/p1/p1_dispatch.blood` (3) | `blaunch_p1_count`, `blaunch_p1_meta`, `blaunch_p1_query_pack` | Unified metadata and packed UTF-16LE query dispatch for the 6 pure-Blood 1P plugins (`blaunch.color`, `blaunch.units`, `blaunch.dev`, `blaunch.password`, `blaunch.bookmarks`, `blaunch.emoji`). |
+| `src/plugins/stdio.blood` (1) | `blaunch_run_plugin_stdio` | Out-of-process 3P JSON-RPC runner via `std.sys.spawn_io` / `IoChild` (`detached: false` for Windows Job Object child-tree cleanup on close), polling cancellation every 25 ms. |
+| `src/plugins/p1/p1_dispatch.blood` (3) | `blaunch_p1_count`, `blaunch_p1_meta`, `blaunch_p1_query_pack` | Unified metadata and packed UTF-16LE query dispatch for all 10 pure-Blood 1P plugin builders (`blaunch.calc`, `blaunch.web`, `blaunch.sys`, `blaunch.self` fixed rows, `blaunch.color`, `blaunch.units` [≤ 4-decimal display, full-precision subtitle/copy], `blaunch.dev`, `blaunch.password`, `blaunch.bookmarks` [4 MiB `read_regular_bounded` + leading-`{` pre-filter], `blaunch.emoji`). |
+| `src/plugins/p1/p1_bookmarks.blood` (2) | `blaunch_bm_parse_pack`, `blaunch_bm_rank_packed` | Parses Chromium Bookmarks JSON once per mtime/size change for the native cache and ranks cached entries. |
+| `src/plugins/p1/p1_files.blood` (2) | `blaunch_files_build_sql`, `blaunch_files_is_local_path` | Sanitizes queries, builds scoped `SystemIndex` SQL (excluding UNC `file://` URLs), and validates local drive paths for `blaunch.files`. |
+| `src/overrides.blood` (2) | `blaunch_load_overrides_file`, `blaunch_save_overrides_file` | Atomic UTF-8 TSV persistence for per-item Pin/Hide overrides (`overrides.tsv`) keyed by stable identity. |
 
 ### Windows packaging & link config
 
@@ -244,7 +275,7 @@ Defined natively in [package.blood](../package.blood):
 - **Single-instance mutex & Named Pipe IPC**: Startup acquires a single-instance mutex and hosts `\\.\pipe\BLaunch.Cmd.<user>`. A second invocation forwards CLI flags over the pipe, posted as `EV_CLI_COMMAND` and parsed in Blood by `src/cli_cmd.blood`.
 - **Start Menu scan thread (`store.c`)**: Background COM call to `SHGetKnownFolderIDList(&FOLDERID_AppsFolder)` builds a temporary `Catalog`, swaps it in safely, and emits `EV_INDEX_READY`.
 - **App icon thread (`os_bridge.c`)**: Lazily extracts 48×48 RGBA app icons via `IShellItemImageFactory` on a background thread and emits `EV_ICON_READY`.
-- **3P plugin async worker (`plugins.c` + `src/plugins/stdio.blood`)**: Dispatches out-of-process JSON-RPC queries with monotonic `query_gen` cancellation, `1500` ms query timeout (`5000` ms action/context timeout, `512` KB stdout cap), and Windows Job Object kill-on-close via `std.sys.spawn_io` (`detached: false`). Emits `EV_PLUGIN_RESULTS` only for active queries; stale generations are dropped.
+- **3P plugin async worker (`plugins.c` + `src/plugins/stdio.blood`)**: Dispatches out-of-process JSON-RPC queries with a `query_delay_ms` (`0`–`300` ms) trailing debounce for async 3P plugins only, monotonic `query_gen` cancellation (cleared/cancelled on empty or whitespace queries, `?`, Snippets mode, explicit 1P-only queries, or newer `query_gen`), `1500` ms query timeout (`5000` ms action/context timeout, `512` KB stdout cap), and Windows Job Object kill-on-close via `std.sys.spawn_io` (`detached: false`) for child process-tree cleanup on timeout/cancel/exit (not a security sandbox). Emits `EV_PLUGIN_RESULTS` only for active queries; stale generations are dropped.
 - **Async plugin install/update worker (`os_bridge.c` + `plugins.c`)**: Runs zip, folder, GitHub, and update-all operations on a background thread and emits `EV_PLUGIN_OP_DONE` so Settings stays responsive.
 - **Process isolation boundary**: 1P logic runs compiled inside BLaunch. 3P plugins always execute out-of-process over stdio JSON-RPC (never loaded as DLLs).
 
@@ -258,10 +289,11 @@ Default location: `%LOCALAPPDATA%\BLaunch\`. Override by setting
 ├── commands.tsv          # Custom commands: name<TAB>target[<TAB>args] (UTF-8, atomic writes)
 ├── snippets.tsv          # Text expander snippets: ;trigger<TAB>text (UTF-8, atomic writes)
 ├── shortcuts.ini         # Global hotkeys: launcher= / snippets=
-├── settings.ini          # 35 appearance, window, search, UX & expander preferences
+├── settings.ini          # 25 appearance, window, results, UX & expander preferences
 ├── plugins.ini           # Plugin overrides: <plugin_id><TAB><enabled 0|1><TAB><action_keyword>
 ├── history.tsv           # Recent executed launcher queries (up to 50)
 ├── usage.tsv             # Launch count and recency timestamps for usage boost
+├── overrides.tsv         # Per-item Pin/Hide overrides keyed by stable identity
 ├── plugins/              # Installed third-party plugins (<plugin-id>\plugin.json)
 ├── plugin-data/          # Per-plugin persistent data directory
 └── themes/               # User/imported custom JSON theme files (*.json)
@@ -278,7 +310,7 @@ edits never corrupt existing files.
 | `MAX_QUERY` | `256` | Max query length (wide chars). |
 | `MAX_COMMANDS` / `MAX_SNIPPETS` | `1024` | Max custom commands / snippets. |
 | `MAX_EXPANSION` | `8192` | Max snippet expansion length. |
-| `MAX_THEMES` | `32` | Max total themes (5 built-in + 27 custom). |
+| `MAX_THEMES` | `32` | Max total themes (10 built-in + 22 custom). |
 | `MAX_PLUGINS` | `128` | Max registered plugins. |
 | `MAX_PLUGIN_RESULTS` | `32` | Max plugin results per query. |
 | `MAX_PLUGIN_CTX` | `16` | Max context menu actions per plugin result. |
@@ -289,19 +321,29 @@ edits never corrupt existing files.
 
 1. **Static verification (`blood check` & `blood lint`)**: Type-checks and
    lints all 33 Blood modules and FFI declarations against `package.blood`.
-2. **Unit & headless UI tests (`blood test`)**: Runs all 13 `*_tests.blood`
-   modules — ranking, validation, math, plugin rules, config/expander parsers,
-   themes (`std.json`), hotkeys, history/usage (`MemFs`), 1P helpers, JSON
-   manifest/RPC codec, TSV escaping, runtime helpers, CLI quoting, zip-slip
-   protection, and headless `pkg/ui` tests for `SettingsUiState`.
+2. **Unit & headless UI tests (`blood test`)**: Runs all 23 `*_tests.blood`
+   modules — ranking (incl. `.exe` alias & typo fallback), validation, math,
+   plugin rules, config/expander parsers, themes (`std.json`), hotkeys,
+   history/usage (`MemFs`), 1P helpers (incl. bounded bookmarks & unit
+   precision), JSON manifest/RPC codec, TSV escaping, runtime helpers, CLI
+   quoting, zip-slip protection, and headless `pkg/ui` tests for `PaletteState`
+   and `SettingsUiState`.
 3. **Full build + verify (`scripts\build.ps1 -Verify`)**:
    ```powershell
    .\scripts\build.ps1 -Verify
    ```
    Runs `blood check`, `blood lint`, `blood test`, and
    `blood build -o build\BLaunch.exe`.
-4. **Interactive desktop smoke test (`scripts\test-desktop.ps1`)**: Runs against
-   an isolated temp `BLAUNCH_CONFIG_DIR` on an interactive Windows desktop to
-   verify tray startup, global hotkeys, Start Menu ranking/launch, Unicode
-   snippet insertion, reload, and clean exit (`-CaptureDirectory <dir>` saves
-   screenshots).
+4. **Interactive desktop smoke & latency test (`scripts\test-desktop.ps1`)**:
+   Runs against an isolated temp `BLAUNCH_CONFIG_DIR` on an interactive Windows
+   desktop to verify PID-owned `BLaunch.TrayHost` + `BloodUiWindowClass`
+   startup, repeated single-instance CLI `--open` / `Esc` cycles with latency
+   reporting, distinct `--settings` window isolation (closing Settings keeps the
+   tray alive), post-Settings palette reopen, and clean `--quit` exit:
+   ```powershell
+   .\scripts\test-desktop.ps1 -ExePath build\BLaunch.exe -Cycles 5 -CaptureDirectory .\captures
+   ```
+   Supports `-ExePath`, `-Cycles`, `-CaptureDirectory` (`palette.png` and
+   `settings.png`), and `-TimeoutMs`. Legacy classic Win32 child-HWND checks
+   are explicitly skipped because `pkg/ui` renders via Direct3D 12 /
+   DirectWrite.

@@ -1,0 +1,45 @@
+namespace blaunch
+
+test "p1_files_sanitize_query escapes quotes and strips wildcards and controls" {
+    assert p1_files_sanitize_query("").is_empty()
+    assert p1_files_sanitize_query("   \t  ").is_empty()
+    assert p1_files_sanitize_query("report.pdf") == "report.pdf"
+    assert p1_files_sanitize_query("O'Brien") == "O''Brien"
+    assert p1_files_sanitize_query("a%b_c*d?e[f]g") == "abcdefg"
+    assert p1_files_sanitize_query("foo\nbar\r\tbaz") == "foobarbaz"
+}
+
+test "p1_files_is_local_path accepts local drive letters and rejects UNC shares" {
+    assert p1_files_is_local_path("C:\\Users\\demo\\notes.txt")
+    assert p1_files_is_local_path("d:/work/readme.md")
+    assert !p1_files_is_local_path("\\\\server\\share\\file.txt")
+    assert !p1_files_is_local_path("//server/share/file.txt")
+    assert !p1_files_is_local_path("relative/path.txt")
+    assert !p1_files_is_local_path("C:")
+    assert !p1_files_is_local_path("")
+}
+
+test "p1_files_build_sql builds scoped SystemIndex query excluding UNC file URLs" {
+    assert p1_files_build_sql("", 24u64).is_empty()
+    let sql = p1_files_build_sql("budget 2026", 24u64)
+    assert sql.starts_with("SELECT TOP 24 ")
+    assert sql.contains("FROM SystemIndex")
+    assert sql.contains("System.ItemName LIKE '%budget 2026%'")
+    assert sql.contains("System.ItemUrl LIKE 'file:%'")
+    assert sql.contains("NOT System.ItemUrl LIKE 'file://%'")
+    // Clamps top count safely
+    let clamped = p1_files_build_sql("notes", 999u64)
+    assert clamped.starts_with("SELECT TOP 50 ")
+}
+
+test "p1_files_format_size and subtitle produce calm readable metadata" {
+    assert p1_files_format_size(0u64) == ""
+    assert p1_files_format_size(512u64) == "512 B"
+    assert p1_files_format_size(4096u64) == "4 KB"
+    assert p1_files_format_size(2621440u64) == "2.5 MB"
+    assert p1_files_format_size(2147483648u64) == "2 GB"
+
+    let sub = p1_files_format_subtitle("C:\\Docs", 4096u64, "PDF Document")
+    assert sub == "C:\\Docs · 4 KB · PDF Document"
+    assert p1_files_format_subtitle("C:\\Docs", 0u64, "") == "C:\\Docs"
+}

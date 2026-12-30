@@ -7,6 +7,12 @@ pub const P1_FLAG_CALC_HERO: i32 = 2
 pub const P1_FLAG_MONO: i32 = 4
 pub const P1_FLAG_DONT_HIDE: i32 = 8
 
+pub struct P1RowText {
+    pub title: str
+    pub subtitle: str
+    pub badge: str
+}
+
 pub struct P1Row {
     pub title: str
     pub subtitle: str
@@ -20,14 +26,14 @@ pub struct P1Row {
     pub swatch_rgb: i32 // 0x00RRGGBB (converted to Win32 COLORREF in native/plugins.c)
 }
 
-pub fn p1_copy_row(title: str, subtitle: str, badge: str, copy_val: str, score: i32, flags: i32) -> P1Row {
+pub fn p1_copy_row(move text: P1RowText, move copy_val: str, score: i32, flags: i32) -> P1Row {
     P1Row {
-        title: title.clone(),
-        subtitle: subtitle.clone(),
+        title: text.title,
+        subtitle: text.subtitle,
         autocomplete: "",
         local_action: "clip_copy",
-        local_arg: copy_val.clone(),
-        badge: badge.clone(),
+        local_arg: copy_val,
+        badge: text.badge,
         context_data: "",
         score: score,
         flags: flags,
@@ -35,14 +41,14 @@ pub fn p1_copy_row(title: str, subtitle: str, badge: str, copy_val: str, score: 
     }
 }
 
-pub fn p1_url_row(title: str, subtitle: str, badge: str, url: str, score: i32) -> P1Row {
+pub fn p1_url_row(move text: P1RowText, move url: str, score: i32) -> P1Row {
     P1Row {
-        title: title.clone(),
-        subtitle: subtitle.clone(),
+        title: text.title,
+        subtitle: text.subtitle,
         autocomplete: "",
         local_action: "open_url",
-        local_arg: url.clone(),
-        badge: badge.clone(),
+        local_arg: url,
+        badge: text.badge,
         context_data: "",
         score: score,
         flags: 0,
@@ -50,14 +56,14 @@ pub fn p1_url_row(title: str, subtitle: str, badge: str, url: str, score: i32) -
     }
 }
 
-pub fn p1_color_row(title: str, subtitle: str, badge: str, copy_val: str, rgb: i32, score: i32) -> P1Row {
+pub fn p1_color_row(move text: P1RowText, move copy_val: str, rgb: i32, score: i32) -> P1Row {
     P1Row {
-        title: title.clone(),
-        subtitle: subtitle.clone(),
+        title: text.title,
+        subtitle: text.subtitle,
         autocomplete: "",
         local_action: "clip_copy",
-        local_arg: copy_val.clone(),
-        badge: badge.clone(),
+        local_arg: copy_val,
+        badge: text.badge,
         context_data: "",
         score: score,
         flags: P1_FLAG_SWATCH,
@@ -65,14 +71,14 @@ pub fn p1_color_row(title: str, subtitle: str, badge: str, copy_val: str, rgb: i
     }
 }
 
-pub fn p1_query_row(title: str, subtitle: str, badge: str, query_text: str, score: i32) -> P1Row {
+pub fn p1_query_row(move text: P1RowText, move query_text: str, score: i32) -> P1Row {
     P1Row {
-        title: title.clone(),
-        subtitle: subtitle.clone(),
+        title: text.title,
+        subtitle: text.subtitle,
         autocomplete: query_text.clone(),
         local_action: "change_query",
-        local_arg: query_text.clone(),
-        badge: badge.clone(),
+        local_arg: query_text,
+        badge: text.badge,
         context_data: "",
         score: score,
         flags: P1_FLAG_DONT_HIDE,
@@ -81,21 +87,7 @@ pub fn p1_query_row(title: str, subtitle: str, badge: str, query_text: str, scor
 }
 
 pub fn p1_ascii_lower_str(s: str) -> str {
-    let src = std.bytes.of_str(s)
-    let out = std.bytes.Bytes.with_capacity(src.len())
-    for i in 0..src.len() {
-        let b = src[i]
-        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
-
-// Simple case-insensitive ASCII substring check.
-pub fn p1_contains_ci(hay: str, needle: str) -> bool {
-    if needle.is_empty() { return true }
-    let hl = p1_ascii_lower_str(hay)
-    let nl = p1_ascii_lower_str(needle)
-    hl.contains(nl)
+    std.text.ascii_lower_str(s)
 }
 
 // Simple case-insensitive substring/prefix/fuzzy score (0 = no match).

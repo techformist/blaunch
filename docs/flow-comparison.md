@@ -1,8 +1,8 @@
 # BLaunch and Flow Launcher
 
-BLaunch 0.1.0 release build and Flow Launcher 2.1.4, Windows x64. Measurements taken 28 December 2026.
+BLaunch 0.1.0 (Dec 30, 2026 checkout, Blood `0.0.27`) and Flow Launcher 2.1.4, Windows x64. Flow measurements taken 28 December 2026; BLaunch size, memory, idle CPU, and test counts updated 30 December 2026 (see [perf-profile.md](perf-profile.md)).
 
-**BLaunch ships as one 3.28 MB executable. Flow's installer is 101.79 MB and its installed application is 258.48 MB across 982 files.** Flow bundles .NET 9 and its desktop framework in that installed size.
+**BLaunch ships as one 3.78 MB executable. Flow's installer is 101.79 MB and its installed application is 258.48 MB across 982 files.** Flow bundles .NET 9 and its desktop framework in that installed size.
 
 Windows may display the installer as roughly 97 MB because it uses binary units. The table uses decimal MB throughout.
 
@@ -10,16 +10,17 @@ Windows may display the installer as roughly 97 MB because it uses binary units.
 
 | Parameter | BLaunch | Flow Launcher |
 | --- | --- | --- |
-| Download | 3.28 MB portable executable | 101.79 MB installer or 206.01 MB portable ZIP |
-| Installed application | 3.28 MB, 1 file | 258.48 MB, 982 files |
+| Download | 3.78 MB portable executable | 101.79 MB installer or 206.01 MB portable ZIP |
+| Installed application | 3.78 MB, 1 file | 258.48 MB, 982 files |
 | .NET runtime | None required | .NET 9.0.10 and Windows Desktop 9.0.10 bundled |
 | Other runtime dependencies | Imports Microsoft VC++ runtime and Windows libraries | Bundled .NET and app libraries; Windows libraries |
-| Working set, running | 164 MB, hidden | 226 MB, window state unknown |
-| Private memory, running | 166 MB, hidden | 173 MB, window state unknown |
-| Query open, working / private | 169 / 167 MB | Not measured |
-| Settings open, working / private | 247 / 258 MB | Not measured |
+| Working set, running | 123 MB, hidden (110 MB after idle) | 226 MB, window state unknown |
+| Private memory, running | 112 MB, hidden | 173 MB, window state unknown |
+| Query open, working / private | 138 / 120 MB | Not measured |
+| Settings open, working / private | 127 / 117 MB | Not measured |
+| Idle CPU (10 s, hidden tray) | 31.3 ms (~0.31% of 1 core; 153–222 ctx sw.) | Not measured |
 | Threads, main process | 14, hidden | 22, running |
-| Handles, main process | 574, hidden | 2,514, running |
+| Handles, main process | 565, hidden | 2,514, running |
 
 Flow was already running with its existing configuration and unknown uptime. BLaunch used an isolated profile. The comparison is a snapshot, with unequal states. Flow's small executable is a host for the rest of the installation. The .NET runtime is already counted in the folder total. No separate system .NET installation is needed for this self-contained release.
 
@@ -37,7 +38,7 @@ Memory is from local Windows process counters. Working set is resident memory, i
 | --- | --- | --- |
 | Open launcher | Shift+Esc by default | Alt+Space |
 | App search | Start Menu and Store apps, fuzzy ranking | App search with plugin priorities |
-| File search | Open explicit paths and URLs | Indexed search through Everything or Windows Search |
+| File search | Explicit paths/URLs, plus scoped `file <name>` Windows Search | Indexed search through Everything or Windows Search |
 | Keyboard navigation | Arrows, paging, Tab, Ctrl+K/Ctrl+O actions, F1 preview | Arrows, Tab/Shift+Tab, context menus and F1 preview |
 | History and ranking | Recent queries and usage boost | Search history and per-plugin priority |
 | Window position | Drag handle, upper/center/remember placement | Configurable launcher size and placement |
@@ -62,10 +63,10 @@ The Flow calculator was covered by release unit tests. Bookmark results were not
 
 | Check | BLaunch | Flow Launcher |
 | --- | --- | --- |
-| Automated tests | 105 release tests passed | 287 release tests passed across calculator, search, plugin and storage checks |
+| Automated tests | 147 tests passed | 287 release tests passed across calculator, search, plugin and storage checks |
 | Build and static checks | Blood check, lint and verified build passed | Release test project built with installed .NET SDK 11 and .NET 9 runtime roll-forward |
 | Live UI and keyboard | Window placement checked at 96 DPI. Desktop smoke stopped before keyboard checks because it expects the old window class. | Existing installation observed without changing its settings. Interactive query and keyboard checks were unavailable. |
-| Performance coverage | Hidden, query and settings snapshots. No controlled keystroke latency, sustained CPU or GPU measurement. | Installed process and folder measured. Startup, query latency and plugin child processes were not measured. |
+| Performance coverage | Hidden, palette, Settings, 30 s settle, 5-cycle plateau, and 10 s idle CPU / context-switch profile ([perf-profile.md](perf-profile.md)). No controlled keystroke latency or GPU counter trace. | Installed process and folder measured. Startup, query latency and plugin child processes were not measured. |
 
 The Flow test run included calculator, fuzzy matching, query building, program search, URL handling, JSON-RPC plugin responses and temporary JSON storage. The plugin tests used mocks where applicable.
 
@@ -73,15 +74,14 @@ Feature rows combine source inspection and documented behavior. A passing unit t
 
 The BLaunch measurements use an explicit release build. The default and release builds also had identical executable code sections in the earlier comparison.
 
-## Memory investigation · WIP
+## Memory & idle investigation (resolved Dec 30, 2026)
 
-The likely source of the jump is the Windows `pkg/ui` host and its D3D12 resources. A minimal Blood program without a window used about 0.7 MB private. A bare 320 × 200 UI window used about 118–122 MB private. BLaunch reached about 166 MB hidden and 258 MB with Settings open. The roughly 92 MB increase with the second window suggests per-window graphics or host allocations.
+Earlier builds spiked to **166 MiB hidden / 252.8–258 MiB Settings open** private memory and burned **156.3 ms / 10 s** (`1.56%` of one core) in the hidden tray loop. Two fixes resolved both:
 
-The palette stays alive when hidden via `close: .Hide` in [app.blood](../src/app.blood). The Settings window uses a separate window declaration. Allocation-region sizes suggest where to look, but they do not identify the allocator or prove D3D12 device duplication.
+1. **Grayscale text atlas (`BLOOD_UI_CLEARTYPE=0` default in `native/os_bridge.c`):** avoided the per-window `2048×2048` ClearType companion atlas, bringing hidden private memory down to **106.4 MiB (112 MB)** and Settings open to **111.3 MiB (117 MB)** (`+4.9 MiB`). After `WM_CLOSE` and 30 s settle (and after 5 open/close cycles + 10 s idle), private memory returned to **106.6 MiB (112 MB)** with handles flat at `578` (no leak).
+2. **Adaptive idle wakeups (`src/app.blood` + `blaunch_os_set_wake_hwnd`):** switched the hidden tray loop from `32 ms` (`~31 Hz`) to `250 ms` (`4 Hz`) with instant `PostMessageW(wh, WM_NULL, 0, 0)` wake on hotkey/tray/IPC/async events, reducing 10 s idle CPU from **156.3 ms to 31.3 ms** (`5.0×` lower).
 
-A lightweight Win32/C GUI was reported at around 3–5 MB. That figure lacks a matched measurement here and is a reference point only. BLaunch remains Blood-first.
-
-The open question is whether removing the hidden palette window from the Blood UI runner releases its resources. Measure private memory before opening Settings, while open, and after closing it. Compare popup latency and memory if the palette is recreated on demand. Allocation stacks or GPU profiling would help identify the remaining cost.
+Full measurements and methodology live in [perf-profile.md](perf-profile.md). For deeper per-allocation stack or GPU attribution, capture an elevated WPR trace or inspect the process in Sysinternals VMMap.
 
 ## Task Manager name
 

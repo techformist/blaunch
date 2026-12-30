@@ -3,17 +3,17 @@ namespace blaunch.settings_ui
 // Headless tests for the pkg/ui Settings workspace using ui.Scene, ui.FakeShell,
 // and ui.OutlineText (zero native window required).
 
-test "settings ui renders and switches across all 6 tabs via ui.Scene" {
+test "settings ui renders and switches across all 8 tabs via ui.Scene" {
     let s = SettingsUiState.with_demo_plugins()
     let w = ui.Scene.open<SettingsMsg>(64, 860.0, 640.0)
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
 
     let dummy = ui.Cmds.new<SettingsMsg>()
-    // Tab 1: Appearance + all 4 real themes
+    // Tab 1: Appearance + all 10 built-in themes (6 Dark + 4 Light)
     on_settings_msg(mut s, .SetTab { tab: 1u64 }, mut dummy)
     assert s.active_tab == 1u64
-    for ti in 0u64..4u64 {
+    for ti in 0u64..10u64 {
         on_settings_msg(mut s, .SetThemeKind { idx: ti }, mut dummy)
         assert s.theme_idx == ti
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
@@ -22,12 +22,8 @@ test "settings ui renders and switches across all 6 tabs via ui.Scene" {
     on_settings_msg(mut s, .SetThemeKind { idx: 99u64 }, mut dummy)
     assert s.theme_idx == 0u64
 
-    on_settings_msg(mut s, .SetBackdrop { idx: 2u64 }, mut dummy)
     on_settings_msg(mut s, .SetWidth { val: 780.0 }, mut dummy)
-    on_settings_msg(mut s, .SetOpacity { val: 85.0 }, mut dummy)
-    assert s.backdrop_mode == 2u64
     assert s.window_width == 780.0
-    assert s.opacity == 85.0
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
 
     // Tab 2: Search
@@ -43,9 +39,17 @@ test "settings ui renders and switches across all 6 tabs via ui.Scene" {
     // Tab 5: Automation & CLI
     on_settings_msg(mut s, .SetTab { tab: 5u64 }, mut dummy)
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
-    // Clamp tab index > 5
+    // Tab 6: Help
+    on_settings_msg(mut s, .SetTab { tab: 6u64 }, mut dummy)
+    assert s.active_tab == 6u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+    // Tab 7: About
+    on_settings_msg(mut s, .SetTab { tab: 7u64 }, mut dummy)
+    assert s.active_tab == 7u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+    // Clamp tab index > 7
     on_settings_msg(mut s, .SetTab { tab: 42u64 }, mut dummy)
-    assert s.active_tab == 5u64
+    assert s.active_tab == 7u64
 }
 
 test "settings ui hotkey drafts, presets, and validation" {
@@ -118,7 +122,6 @@ test "settings ui toggles switches and resets defaults preserving tab" {
     assert !s.show_badges
     assert !s.show_result_numbers
     assert s.single_click_launch
-    assert s.esc_clears_first
     assert !s.compact_empty_query
 
     let dummy = ui.Cmds.new<SettingsMsg>()
@@ -126,44 +129,103 @@ test "settings ui toggles switches and resets defaults preserving tab" {
     on_settings_msg(mut s, .ToggleShowBadges, mut dummy)
     on_settings_msg(mut s, .ToggleAutostart, mut dummy)
     on_settings_msg(mut s, .ToggleSingleClickLaunch, mut dummy)
-    on_settings_msg(mut s, .ToggleEscClearsFirst, mut dummy)
     on_settings_msg(mut s, .ToggleCompactEmptyQuery, mut dummy)
     assert !s.show_icons
     assert s.show_badges
     assert s.start_with_windows
     assert !s.single_click_launch
-    assert !s.esc_clears_first
     assert s.compact_empty_query
 
     on_settings_msg(mut s, .ClearHistory, mut dummy)
     assert s.pending_req is SettingsReq.ClearHistory
+    assert s.history_status == "Query history cleared."
     on_settings_msg(mut s, .ClearUsage, mut dummy)
     assert s.pending_req is SettingsReq.ClearUsage
+    assert s.usage_status == "Usage ranking stats cleared."
+
+    on_settings_msg(mut s, .OpenConfigDir, mut dummy)
+    assert s.pending_req is SettingsReq.OpenConfigDir
 
     on_settings_msg(mut s, .CopyCliText { text: "BLaunch.exe --open" }, mut dummy)
     assert s.pending_req is SettingsReq.CopyText { .. }
 
-    on_settings_msg(mut s, .Save, mut dummy)
-    assert s.saved_once
-    assert s.pending_req is SettingsReq.Save
+    // Requesting reset asks for confirmation first without resetting state.
+    s.pending_req = SettingsReq.None
+    on_settings_msg(mut s, .SetTab { tab: 0u64 }, mut dummy)
+    on_settings_msg(mut s, .RequestResetDefaults, mut dummy)
+    assert s.confirm_reset_defaults
+    assert !s.show_icons
+    assert !(s.pending_req is SettingsReq.ResetDefaults)
 
+    // Rendering the confirmation warning card works cleanly.
+    let w = ui.Scene.open<SettingsMsg>(64, 860.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+
+    // Cancelling preserves changes and closes the prompt.
+    on_settings_msg(mut s, .CancelResetDefaults, mut dummy)
+    assert !s.confirm_reset_defaults
+    assert !s.show_icons
+
+    // Confirming ResetDefaults actually resets all settings and clears the prompt.
+    on_settings_msg(mut s, .SetTab { tab: 1u64 }, mut dummy)
+    on_settings_msg(mut s, .RequestResetDefaults, mut dummy)
+    assert s.confirm_reset_defaults
     on_settings_msg(mut s, .ResetDefaults, mut dummy)
+    assert !s.confirm_reset_defaults
     assert s.active_tab == 1u64
     assert s.search_filter == ""
+    assert s.history_status == ""
+    assert s.usage_status == ""
     assert s.show_icons
     assert !s.show_badges
     assert !s.show_result_numbers
-    assert s.show_clock
     assert !s.game_mode
     assert !s.start_with_windows
     assert s.single_click_launch
-    assert s.esc_clears_first
     assert !s.compact_empty_query
-    assert !s.saved_once
+    assert s.saved_ticks == 0
+    assert !s.error_details_open
     assert s.pending_req is SettingsReq.ResetDefaults
 }
 
-test "settings ui quick search filter, show_clock, game_mode, and empty state" {
+test "settings ui position picker presets, transient saved badge, and error details" {
+    let s = SettingsUiState.with_demo_plugins()
+    let w = ui.Scene.open<SettingsMsg>(64, 860.0, 640.0)
+    let sh = ui.FakeShell {}
+    let dummy = ui.Cmds.new<SettingsMsg>()
+
+    // Selecting any preset clears custom dragged position and emits SetPositionPreset.
+    s.has_custom_position = true
+    on_settings_msg(mut s, .SetPosition { idx: 8u64 }, mut dummy)
+    assert s.position_mode == 8u64
+    assert !s.has_custom_position
+    assert s.pending_req is SettingsReq.SetPositionPreset { idx: 8u64 }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+
+    // Out-of-range preset clamps safely to Upper quarter (0).
+    on_settings_msg(mut s, .SetPosition { idx: 42u64 }, mut dummy)
+    assert s.position_mode == 0u64
+
+    // Transient Saved pill expires automatically.
+    s.saved_ticks = 2
+    assert !tick_saved(mut s)
+    assert s.saved_ticks == 1
+    assert tick_saved(mut s)
+    assert s.saved_ticks == 0
+
+    // Error chip toggles expandable details panel.
+    s.save_error = "Access denied writing settings.ini"
+    assert !s.error_details_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+    on_settings_msg(mut s, .ToggleErrorDetails, mut dummy)
+    assert s.error_details_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+    on_settings_msg(mut s, .ToggleErrorDetails, mut dummy)
+    assert !s.error_details_open
+}
+
+test "settings ui quick search filter, excluded apps, game_mode, and empty state" {
     let s = SettingsUiState.with_demo_plugins()
     s.active_tab = 2u64
     let w = ui.Scene.open<SettingsMsg>(64, 860.0, 640.0)
@@ -171,15 +233,15 @@ test "settings ui quick search filter, show_clock, game_mode, and empty state" {
     let dummy = ui.Cmds.new<SettingsMsg>()
 
     assert s.search_filter == ""
-    assert s.show_clock
+    assert s.snippet_excluded_apps == ""
     assert !s.game_mode
 
     // Cross-section search filter renders matching controls
-    on_settings_msg(mut s, .SearchFilterChanged { q: "mica" }, mut dummy)
-    assert s.search_filter == "mica"
+    on_settings_msg(mut s, .SearchFilterChanged { q: "theme" }, mut dummy)
+    assert s.search_filter == "theme"
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
 
-    on_settings_msg(mut s, .SearchFilterChanged { q: "clock" }, mut dummy)
+    on_settings_msg(mut s, .SearchFilterChanged { q: "excluded" }, mut dummy)
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
 
     on_settings_msg(mut s, .SearchFilterChanged { q: "game" }, mut dummy)
@@ -195,13 +257,11 @@ test "settings ui quick search filter, show_clock, game_mode, and empty state" {
     assert s.active_tab == 2u64
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
 
-    // ToggleShowClock updates state and mini preview renders both states
-    on_settings_msg(mut s, .SetTab { tab: 1u64 }, mut dummy)
-    on_settings_msg(mut s, .ToggleShowClock, mut dummy)
-    assert !s.show_clock
+    // SnippetExcludedAppsChanged updates state and Shortcuts tab renders it
+    on_settings_msg(mut s, .SetTab { tab: 3u64 }, mut dummy)
+    on_settings_msg(mut s, .SnippetExcludedAppsChanged { val: "KeePass.exe, 1Password.exe" }, mut dummy)
+    assert s.snippet_excluded_apps == "KeePass.exe, 1Password.exe"
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
-    on_settings_msg(mut s, .ToggleShowClock, mut dummy)
-    assert s.show_clock
 
     // ToggleGameMode updates state and emits SettingsReq.SetGameMode
     on_settings_msg(mut s, .ToggleGameMode, mut dummy)
@@ -217,14 +277,14 @@ test "settings ui quick search filter, show_clock, game_mode, and empty state" {
     assert s.active_tab == 0u64
     assert s.search_filter == ""
 
-    // ResetDefaults restores show_clock and game_mode and clears search_filter while keeping active_tab
-    on_settings_msg(mut s, .ToggleShowClock, mut dummy)
+    // ResetDefaults restores snippet_excluded_apps and game_mode and clears search_filter while keeping active_tab
+    on_settings_msg(mut s, .SnippetExcludedAppsChanged { val: "Bitwarden.exe" }, mut dummy)
     on_settings_msg(mut s, .ToggleGameMode, mut dummy)
     on_settings_msg(mut s, .SearchFilterChanged { q: "tray" }, mut dummy)
     on_settings_msg(mut s, .ResetDefaults, mut dummy)
     assert s.active_tab == 0u64
     assert s.search_filter == ""
-    assert s.show_clock
+    assert s.snippet_excluded_apps == ""
     assert !s.game_mode
     assert s.pending_req is SettingsReq.ResetDefaults
 }
@@ -235,30 +295,75 @@ test "draw_settings_pane renders standalone across all tabs and slider search re
     let sh = ui.FakeShell {}
     let dummy = ui.Cmds.new<SettingsMsg>()
 
-    // All 4 themes on Appearance tab (exercises width, opacity, max_results labeled sliders)
+    // All 10 themes on Appearance tab (exercises width labeled slider)
     on_settings_msg(mut s, .SetTab { tab: 1u64 }, mut dummy)
-    for ti in 0u64..4u64 {
+    for ti in 0u64..10u64 {
         on_settings_msg(mut s, .SetThemeKind { idx: ti }, mut dummy)
         assert s.theme_idx == ti
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
     }
 
     // All remaining tabs standalone
-    for tab in 0u64..6u64 {
+    for tab in 0u64..8u64 {
         on_settings_msg(mut s, .SetTab { tab: tab }, mut dummy)
         assert s.active_tab == tab
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
     }
 
-    // Search results covering all 4 labeled sliders in Paper Light (3)
-    on_settings_msg(mut s, .SetThemeKind { idx: 3u64 }, mut dummy)
+    // Search results covering all 3 labeled sliders in Paper Light (6)
+    on_settings_msg(mut s, .SetThemeKind { idx: 6u64 }, mut dummy)
     on_settings_msg(mut s, .SearchFilterChanged { q: "width" }, mut dummy)
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
-    on_settings_msg(mut s, .SearchFilterChanged { q: "opacity" }, mut dummy)
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
-    on_settings_msg(mut s, .SearchFilterChanged { q: "max visible" }, mut dummy)
+    on_settings_msg(mut s, .SearchFilterChanged { q: "max search" }, mut dummy)
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
     on_settings_msg(mut s, .SearchFilterChanged { q: "delay" }, mut dummy)
     assert s.search_filter == "delay"
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
+    // Legacy jargon "3p" still finds Community Plugin Delay via keywords.
+    on_settings_msg(mut s, .SearchFilterChanged { q: "3p" }, mut dummy)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
+    assert section_title(2u64) == "Results"
+}
+
+test "settings ui help search, about copy, and F1 opens help with search focus" {
+    let s = SettingsUiState.with_demo_plugins()
+    let w = ui.Scene.open<SettingsMsg>(64, 860.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+
+    let target = help_search_id_standalone()
+    assert s.active_tab == 0u64
+
+    // Pressing F1 opens Help tab directly and focuses the Help search bar.
+    w.input_with(mut s, ui.Input.Key { key: .F { n: 1u8 }, mods: ui.Mods {} }, draw_settings_ui, |mut st, move m, move c| {
+        on_settings_msg(mut st, move m, mut c)
+        c
+    })
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+    assert s.active_tab == 6u64
+    assert s.help_filter == ""
+    assert w.focused() == target
+
+    // Filter help entries by snippet keyword and semicolon, then empty state & clear.
+    let dummy = ui.Cmds.new<SettingsMsg>()
+    on_settings_msg(mut s, .HelpFilterChanged { q: "snippets" }, mut dummy)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+    on_settings_msg(mut s, .HelpFilterChanged { q: ";" }, mut dummy)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+    on_settings_msg(mut s, .HelpFilterChanged { q: "zzzzzz_no_help" }, mut dummy)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+    on_settings_msg(mut s, .ClearHelpFilter, mut dummy)
+    assert s.help_filter == ""
+
+    // Switch to About tab, verify links dispatch OpenUrl, and copy license text works.
+    on_settings_msg(mut s, .SetTab { tab: 7u64 }, mut dummy)
+    assert s.active_tab == 7u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_ui)
+    on_settings_msg(mut s, .OpenUrl { url: "https://techformist.com" }, mut dummy)
+    assert s.pending_req is SettingsReq.OpenUrl { .. }
+    on_settings_msg(mut s, .OpenUrl { url: "https://x.com/prashanth1k" }, mut dummy)
+    assert s.pending_req is SettingsReq.OpenUrl { .. }
+    on_settings_msg(mut s, .CopyAboutText { text: "MIT License" }, mut dummy)
+    assert !s.about_status.is_empty()
+    assert s.pending_req is SettingsReq.CopyText { .. }
 }

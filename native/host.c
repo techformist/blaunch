@@ -18,7 +18,7 @@ bool g_index_running;
 Catalog g_apps;
 Catalog g_commands;
 Catalog g_snippets;
-Hotkey g_keys[2] = {{MOD_SHIFT, VK_ESCAPE}, {MOD_CONTROL | MOD_ALT, 'E'}};
+Hotkey g_keys[2] = {{MOD_SHIFT, VK_ESCAPE}, {0, 0}};
 bool g_hotkeys_ok;
 Settings g_settings = {
     .theme = THEME_BLOOD,
@@ -26,15 +26,8 @@ Settings g_settings = {
     .start_with_windows = false,
     .start_hidden_in_tray = true,
     .show_tray_icon = true,
-    .always_on_top = true,
-    .hide_on_blur = true,
-    .open_on_cursor_monitor = false,
-    .remember_last_query = false,
     .max_results = MAX_ROWS_DEFAULT,
     .window_width = WIDTH,
-    .opacity = 100,
-    .backdrop = BACKDROP_NONE,
-    .corners = CORNERS_ROUND,
     .position_mode = POS_UPPER,
     .last_x = -1,
     .last_y = -1,
@@ -42,16 +35,14 @@ Settings g_settings = {
     .wrap_selection = true,
     .show_icons = true,
     .show_subtitles = true,
-    .show_badges = true,
+    .show_badges = false,
     .show_shortcut_hints = true,
-    .show_result_numbers = true,
+    .show_result_numbers = false,
     .calc_global = true,
     .usage_boost = true,
     .single_click_launch = true,
-    .esc_clears_first = true,
     .compact_empty_query = false,
     .search_engine = SEARCH_ENGINE_GOOGLE,
-    .show_clock = true,
     .game_mode = false,
 };
 const Theme *g_theme;
@@ -66,6 +57,7 @@ wchar_t g_plugin_cfg_path[1024];
 wchar_t g_themes_dir[1024];
 wchar_t g_history_path[1024];
 wchar_t g_usage_path[1024];
+wchar_t g_overrides_path[1024];
 
 static bool g_menu_apis_loaded;
 static SetPreferredAppModeFn g_p_set_preferred_app_mode;
@@ -89,27 +81,56 @@ void apply_dark_menu_theme(bool dark) {
     }
 }
 
-static void load_builtin_themes_from_blood(void) {
-    int count = blaunch_builtin_theme_count();
+static void copy_theme_slice(wchar_t *dst, size_t cap, const wchar_t *src, size_t len) {
+    if (!dst || cap == 0) return;
+    size_t n = (len < cap - 1) ? len : (cap - 1);
+    if (n > 0) wmemcpy(dst, src, n);
+    dst[n] = L'\0';
+}
+
+/* Built-in + custom JSON theme loading lives in Blood (src/themes.blood, std.sys.Fs + std.json). */
+static void load_all_themes_from_blood(void) {
+    char dir_u8[2048] = {0};
+    int dir_len = 0;
+    if (g_themes_dir[0]) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, g_themes_dir, -1, dir_u8, (int)sizeof(dir_u8) - 1, NULL, NULL);
+        if (n > 1) dir_len = n - 1;
+    }
+    wchar_t text[MAX_THEMES * 140];
+    uint32_t meta[MAX_THEMES * 2] = {0};
+    text[0] = L'\0';
+    int count = blaunch_load_themes_all((const uint8_t *)dir_u8, (size_t)dir_len,
+                                        MAX_THEMES, text, ARRAYSIZE(text),
+                                        meta, ARRAYSIZE(meta));
     if (count > MAX_THEMES) count = MAX_THEMES;
     if (count < 0) count = 0;
+    const wchar_t *p = text;
+    int loaded = 0;
     for (int i = 0; i < count; ++i) {
-        uint32_t dark_accent[2] = {1, 0x004E34F0u};
+        const wchar_t *rec_end = wcschr(p, L'\x1E');
+        if (!rec_end) break;
+        const wchar_t *sep = wcschr(p, L'\x1F');
+        if (!sep || sep > rec_end) sep = rec_end;
         Theme t = {0};
-        t.id = i;
-        t.is_custom = false;
-        blaunch_builtin_theme_info(i, t.key, ARRAYSIZE(t.key), t.label, ARRAYSIZE(t.label), dark_accent, 2);
-        t.is_dark = dark_accent[0] != 0;
-        t.accent = (COLORREF)dark_accent[1];
-        g_themes[i] = t;
+        t.id = loaded;
+        copy_theme_slice(t.key, ARRAYSIZE(t.key), p, (size_t)(sep - p));
+        if (sep < rec_end) {
+            copy_theme_slice(t.label, ARRAYSIZE(t.label), sep + 1, (size_t)(rec_end - (sep + 1)));
+        }
+        uint32_t flags = meta[i * 2];
+        t.is_dark = (flags & 1u) != 0;
+        t.is_custom = (flags & 2u) != 0;
+        t.accent = (COLORREF)meta[i * 2 + 1];
+        g_themes[loaded++] = t;
+        p = rec_end + 1;
     }
-    g_theme_count = count;
+    g_theme_count = loaded;
     if (!g_theme && g_theme_count > 0) g_theme = &g_themes[0];
 }
 
 static void ensure_themes_loaded(void) {
     if (g_theme_count > 0) return;
-    load_builtin_themes_from_blood();
+    load_all_themes_from_blood();
 }
 
 int theme_count(void) {
@@ -135,6 +156,7 @@ const Theme *get_theme_by_index(int index) {
 const Theme *find_theme_by_key(const wchar_t *key) {
     ensure_themes_loaded();
     if (!key || !*key) return NULL;
+    if (!_wcsicmp(key, L"white")) key = L"light";
     for (int i = 0; i < g_theme_count; ++i) {
         if (!_wcsicmp(key, g_themes[i].key) || !_wcsicmp(key, g_themes[i].label)) {
             return &g_themes[i];
@@ -150,20 +172,7 @@ ThemeId parse_theme_id(const wchar_t *name) {
 }
 
 void reload_themes(void) {
-    load_builtin_themes_from_blood();
-    if (g_themes_dir[0] && g_theme_count < MAX_THEMES) {
-        int added = themes_load_custom(g_themes + g_theme_count,
-                                       MAX_THEMES - g_theme_count,
-                                       g_theme_count);
-        if (added > 0) {
-            if (added > MAX_THEMES - g_theme_count) added = MAX_THEMES - g_theme_count;
-            for (int i = 0; i < added; ++i) {
-                g_themes[g_theme_count + i].id = g_theme_count + i;
-                g_themes[g_theme_count + i].is_custom = true;
-            }
-            g_theme_count += added;
-        }
-    }
+    load_all_themes_from_blood();
     const Theme *active = g_settings.theme_key[0] ? find_theme_by_key(g_settings.theme_key) : NULL;
     g_theme = active ? active : get_theme(g_settings.theme);
 }
@@ -259,8 +268,8 @@ void launch_command_target(const wchar_t *target, const wchar_t *args, bool is_s
     }
 }
 
-// Win32 shim: IFileOpenDialog COM picker (ui.desktop is blocked on Blood 0.0.25 Windows:
-// external package C verifier rejects win/desktop_win.c with "__asm__ is not allowed on MSVC x86 targets").
+// Win32 shim: IFileOpenDialog COM picker (ui.desktop is still blocked on Blood 0.0.27 Windows:
+// native link rejects win/desktop_win.c with "__asm__ is not allowed on MSVC x86 targets").
 static bool pick_path_modern(HWND owner, const wchar_t *title, DWORD extra_flags,
                              wchar_t *out_path, size_t out_cap) {
     if (!out_path || out_cap == 0) return false;

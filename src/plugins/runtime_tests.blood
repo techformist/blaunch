@@ -35,17 +35,16 @@ test "web_engines and resolve_web_engine match aliases and fall back to default"
     assert term_start[0] == 0
 }
 
-test "extract_initial, first_line_preview, and format_clock_hm handle edge cases" {
+test "extract_initial and first_line_preview handle edge cases" {
     let buf: [u16; 64] = [0u16; 64]
     let ni = extract_initial_c(str_to_u16_vec_rt(";>hello").view_of(), mut buf)
     assert u16_buf_to_str_rt(buf, ni) == "H"
 
     let np = first_line_preview_c(str_to_u16_vec_rt("  foo\r\n\t  bar   ").view_of(), mut buf)
     assert u16_buf_to_str_rt(buf, np) == "foo bar"
+}
 
-    let cb: [u8; 8] = [0u8; 8]
-    assert format_clock_hm_c(9, 5, mut cb) == 5
-    assert std.text.from_utf8_lossy(cb[0..5]) == "09:05"
-    assert format_clock_hm_c(29, -3, mut cb) == 5
-    assert std.text.from_utf8_lossy(cb[0..5]) == "23:00"
+test "format_iso_utc_from_unix formats epoch and known UTC timestamp" {
+    assert format_iso_utc_from_unix(0) == "1970-01-01T00:00:00Z"
+    assert format_iso_utc_from_unix(1700000000) == "2023-11-14T22:13:20Z"
 }

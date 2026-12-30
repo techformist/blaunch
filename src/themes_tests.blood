@@ -1,19 +1,25 @@
 namespace blaunch
 
-test "builtin_themes exposes all 5 built-in themes with dark flags and accents" {
+test "builtin_themes exposes all 10 curated built-in themes in sync with ui_theme" {
     let list = builtin_themes()
-    assert list.len() == 5u64
-    assert list[0].key == "blood"
-    assert list[0].is_dark
-    assert !list[0].is_custom
-    assert list[1].key == "charcoal"
-    assert list[1].is_dark
-    assert list[2].key == "black"
-    assert list[2].is_dark
-    assert list[3].key == "white"
-    assert !list[3].is_dark
-    assert list[4].key == "light"
-    assert !list[4].is_dark
+    assert list.len() == 10u64
+    assert list.len() == blaunch.ui_theme.theme_count()
+    for i in 0u64..list.len() {
+        assert list[i].label == blaunch.ui_theme.theme_name(i)
+        assert list[i].is_dark == blaunch.ui_theme.theme_is_dark(i)
+        assert !list[i].is_custom
+        assert blaunch.ui_theme.tokens_for(i).is_dark == list[i].is_dark
+    }
+    assert list[0].key == "blood" && list[0].is_dark
+    assert list[1].key == "charcoal" && list[1].is_dark
+    assert list[2].key == "black" && list[2].is_dark
+    assert list[3].key == "nord" && list[3].is_dark
+    assert list[4].key == "catppuccin-mocha" && list[4].is_dark
+    assert list[5].key == "tokyo-night" && list[5].is_dark
+    assert list[6].key == "light" && !list[6].is_dark
+    assert list[7].key == "catppuccin-latte" && !list[7].is_dark
+    assert list[8].key == "solarized-light" && !list[8].is_dark
+    assert list[9].key == "rose-pine-dawn" && !list[9].is_dark
 }
 
 test "parse_theme_json_meta handles custom keys, labels, dark flags, luminance fallback, and invalid JSON" {
@@ -36,4 +42,24 @@ test "parse_theme_json_meta handles custom keys, labels, dark flags, luminance f
     assert parse_theme_json_meta(bad1.view_of(), "arr").is_none()
     let bad2 = std.bytes.of_str("{broken")
     assert parse_theme_json_meta(bad2.view_of(), "bad").is_none()
+}
+
+test "load_custom_themes_fs and load_all_themes_fs scan JSON themes in MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("themes")?
+        std.sys.Fs.write_atomic("themes/zeta.json", std.bytes.of_str("{\"name\": \"Zeta\", \"accent\": \"#112233\"}").view_of())?
+        std.sys.Fs.write_atomic("themes/alpha.JSON", std.bytes.of_str("{\"key\": \"alpha\", \"label\": \"Alpha\", \"dark\": false}").view_of())?
+        std.sys.Fs.write_atomic("themes/ignore.txt", std.bytes.of_str("{}").view_of())?
+        std.sys.Fs.write_atomic("themes/bad.json", std.bytes.of_str("{oops").view_of())?
+
+        let custom = load_custom_themes_fs("themes", 16u64)
+        assert custom.len() == 2u64
+        assert custom[0].key == "alpha" && !custom[0].is_dark && custom[0].is_custom
+        assert custom[1].key == "zeta" && custom[1].is_dark && custom[1].is_custom
+
+        let all = load_all_themes_fs("themes", 64u64)
+        assert all.len() == 12u64
+        assert all[10].key == "alpha"
+        assert all[11].key == "zeta"
+    }
 }

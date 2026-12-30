@@ -1,0 +1,108 @@
+namespace blaunch
+
+// Pure Blood helpers for scoped Windows Search file search (blaunch.files).
+// Strictly scoped to the `file` keyword so default app search stays fast and quiet.
+// Excludes UNC/network paths to avoid blocking on offline shares.
+
+pub const P1_FILES_MAX_RESULTS: u64 = 24u64
+
+pub fn p1_files_sanitize_query(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let b = std.bytes.of_str(trimmed)
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8u64)
+    let count: u64 = 0u64
+    for i in 0..b.len() {
+        if count >= 128u64 { break }
+        let c = b[i]
+        // Drop ASCII control chars and LIKE wildcard/meta chars to keep SQL safe.
+        if c < 32u8 || c == 127u8 || c == 37u8 || c == 42u8 || c == 63u8 || c == 91u8 || c == 93u8 || c == 95u8 {
+            continue
+        }
+        // Escape SQL single quote by doubling it.
+        if c == 39u8 {
+            out.push_byte(39u8)
+            out.push_byte(39u8)
+        } else {
+            out.push_byte(c)
+        }
+        count += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of()).trim()
+}
+
+pub fn p1_files_is_local_path(path: str) -> bool {
+    let p = path.trim()
+    if p.len() < 3u64 { return false }
+    // Reject UNC/network shares (\\server\share or //server/share)
+    if p.starts_with("\\\\") || p.starts_with("//") { return false }
+    let b = std.bytes.of_str(p)
+    let d = b[0]
+    let is_alpha = (d >= 65u8 && d <= 90u8) || (d >= 97u8 && d <= 122u8)
+    let is_colon = b[1] == 58u8
+    let is_sep = b[2] == 92u8 || b[2] == 47u8
+    is_alpha && is_colon && is_sep
+}
+
+pub fn p1_files_build_sql(raw_query: str, max_results: u64) -> str {
+    let clean = p1_files_sanitize_query(raw_query)
+    if clean.is_empty() { return "" }
+    let top = std.num.clamp(max_results, 1u64, 50u64)
+    "SELECT TOP ${top} System.ItemName, System.ItemPathDisplay, System.ItemFolderPathDisplay, System.Size, System.ItemTypeText FROM SystemIndex WHERE System.ItemName LIKE '%${clean}%' AND System.ItemUrl LIKE 'file:%' AND NOT System.ItemUrl LIKE 'file://%' ORDER BY System.DateModified DESC"
+}
+
+priv fn p1_files_format_size(bytes: u64) -> str {
+    if bytes == 0u64 { return "" }
+    if bytes < 1024u64 {
+        return "${bytes} B"
+    }
+    let kb = bytes / 1024u64
+    if kb < 1024u64 {
+        return "${kb} KB"
+    }
+    let mb_x10 = (bytes * 10u64) / (1024u64 * 1024u64)
+    if mb_x10 < 10240u64 {
+        let whole = mb_x10 / 10u64
+        let frac = mb_x10 % 10u64
+        return if frac == 0u64 { "${whole} MB" } else { "${whole}.${frac} MB" }
+    }
+    let gb_x10 = (bytes * 10u64) / (1024u64 * 1024u64 * 1024u64)
+    let whole = gb_x10 / 10u64
+    let frac = gb_x10 % 10u64
+    if frac == 0u64 { "${whole} GB" } else { "${whole}.${frac} GB" }
+}
+
+priv fn p1_files_format_subtitle(folder: str, size_bytes: u64, type_text: str) -> str {
+    let parts: Vec<str> = []
+    let f = folder.trim()
+    if !f.is_empty() { parts.push(f) }
+    let sz = p1_files_format_size(size_bytes)
+    if !sz.is_empty() { parts.push(sz) }
+    let ty = type_text.trim()
+    if !ty.is_empty() { parts.push(ty) }
+    std.text.join(parts, " · ")
+}
+
+@export("blaunch_files_build_sql")
+pub fn files_build_sql_c(query_u16: [u16], max_results: i32, mut out_sql_u16: [u16]) -> u32 {
+    if out_sql_u16.is_empty() { return 0u32 }
+    let q = p1_disp_u16_to_str(query_u16)
+    let top = if max_results > 0 { max_results.to_u64() } else { P1_FILES_MAX_RESULTS }
+    let sql = p1_files_build_sql(q, top)
+    if sql.is_empty() {
+        out_sql_u16[0] = 0u16
+        return 0u32
+    }
+    let .Some(w) = p1_disp_push_u16(sql, mut out_sql_u16, 0u64, out_sql_u16.len() - 1u64) else {
+        out_sql_u16[0] = 0u16
+        return 0u32
+    }
+    out_sql_u16[w] = 0u16
+    w.to_u32()
+}
+
+@export("blaunch_files_is_local_path")
+pub fn files_is_local_path_c(path_u16: [u16]) -> i32 {
+    let p = p1_disp_u16_to_str(path_u16)
+    if p1_files_is_local_path(p) { 1 } else { 0 }
+}

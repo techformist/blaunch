@@ -1,5 +1,7 @@
 #include "blaunch.h"
 #include <objbase.h>
+#include <oledb.h>
+#include <winsvc.h>
 #include <math.h>
 #include <stdarg.h>
 #include <wctype.h>
@@ -35,6 +37,7 @@ static bool s_worker_running = false;
 static HANDLE s_worker_thread = NULL;
 static bool s_has_pending = false;
 static uint32_t s_pending_gen = 0;
+static ULONGLONG s_pending_time_ms = 0;
 static wchar_t s_pending_query[MAX_QUERY + 4];
 
 static uint32_t s_async_gen = 0;
@@ -52,6 +55,8 @@ static BOOL CALLBACK init_lock_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
 static void ensure_lock(void) {
     InitOnceExecuteOnce(&s_lock_once, init_lock_cb, NULL, NULL);
 }
+
+static void bm_cache_clear(void);
 
 /* -------------------------------------------------------------------------- */
 /* String & path helpers                                                      */
@@ -143,18 +148,6 @@ static bool has_ctrl_chars(const wchar_t *s) {
     return false;
 }
 
-static void get_themes_dir_effective(wchar_t *out, size_t cap) {
-    if (s_themes_dir[0]) {
-        copy_w(out, cap, s_themes_dir);
-    } else if (g_themes_dir[0]) {
-        copy_w(out, cap, g_themes_dir);
-    } else if (g_config_dir[0]) {
-        join_path(out, cap, g_config_dir, L"themes");
-    } else {
-        out[0] = L'\0';
-    }
-}
-
 static char *wide_to_utf8(const wchar_t *src, int *out_len) {
     if (!src) return NULL;
     int need = WideCharToMultiByte(CP_UTF8, 0, src, -1, NULL, 0, NULL, NULL);
@@ -192,12 +185,6 @@ static wchar_t *utf8_to_wide(const char *src, int len) {
     return wbuf;
 }
 
-static void url_encode_utf8(const wchar_t *src, wchar_t *out, size_t cap) {
-    if (!out || cap == 0) return;
-    if (!src || !src[0]) { out[0] = L'\0'; return; }
-    (void)blaunch_url_encode_utf8(src, wcslen(src), out, cap);
-}
-
 static bool path_is_strictly_under(const wchar_t *child, const wchar_t *parent) {
     if (!child || !parent || !child[0] || !parent[0]) return false;
     wchar_t full_child[MAX_PATH * 2];
@@ -213,101 +200,39 @@ static bool path_is_strictly_under(const wchar_t *child, const wchar_t *parent) 
     return full_child[np] == L'\\' || full_child[np] == L'/';
 }
 
+/* Directory tree copy/delete delegated to Blood std.sys.Fs (src/plugins/fs_ops.blood). */
 static bool copy_dir_recursive(const wchar_t *src, const wchar_t *dst) {
-    ensure_dir(dst);
-    wchar_t pattern[1024];
-    join_path(pattern, 1024, src, L"*");
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(pattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    bool ok = true;
-    do {
-        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-        wchar_t sp[1024], dp[1024];
-        join_path(sp, 1024, src, fd.cFileName);
-        join_path(dp, 1024, dst, fd.cFileName);
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (!copy_dir_recursive(sp, dp)) {
-                ok = false;
-                break;
-            }
-        } else {
-            if (!CopyFileW(sp, dp, FALSE)) {
-                ok = false;
-                break;
-            }
-        }
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
+    if (!src || !src[0] || !dst || !dst[0]) return false;
+    int sl = 0, dl = 0;
+    char *s_u8 = wide_to_utf8(src, &sl);
+    char *d_u8 = wide_to_utf8(dst, &dl);
+    bool ok = (s_u8 && d_u8 &&
+               blaunch_copy_dir_recursive((const uint8_t *)s_u8, (size_t)sl,
+                                          (const uint8_t *)d_u8, (size_t)dl) != 0);
+    free(s_u8);
+    free(d_u8);
     return ok;
 }
 
 static bool delete_dir_recursive(const wchar_t *dir) {
-    if (!dir_exists(dir)) return true;
-    wchar_t pattern[1024];
-    join_path(pattern, 1024, dir, L"*");
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(pattern, &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-            wchar_t child[1024];
-            join_path(child, 1024, dir, fd.cFileName);
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                delete_dir_recursive(child);
-            } else {
-                SetFileAttributesW(child, FILE_ATTRIBUTE_NORMAL);
-                DeleteFileW(child);
-            }
-        } while (FindNextFileW(h, &fd));
-        FindClose(h);
-    }
-    SetFileAttributesW(dir, FILE_ATTRIBUTE_NORMAL);
-    return RemoveDirectoryW(dir) != FALSE;
+    if (!dir || !dir[0]) return false;
+    int dl = 0;
+    char *d_u8 = wide_to_utf8(dir, &dl);
+    bool ok = (d_u8 && blaunch_delete_dir_recursive((const uint8_t *)d_u8, (size_t)dl) != 0);
+    free(d_u8);
+    return ok;
 }
 
-/* Append a command-line argument using Windows CreateProcessW quoting rules. */
+/* Append a command-line argument using Windows CreateProcessW quoting rules (in Blood). */
 static void cmd_append_arg(wchar_t *out, size_t cap, size_t *pos, const wchar_t *arg) {
-    if (!out || cap == 0 || !pos || !arg) return;
-    if (*pos > 0 && *pos + 1 < cap) {
+    if (!out || cap == 0 || !pos || !arg || *pos + 1 >= cap) return;
+    if (*pos > 0) {
         out[(*pos)++] = L' ';
         out[*pos] = L'\0';
     }
-    bool need_quotes = (arg[0] == L'\0');
-    for (const wchar_t *p = arg; *p; p++) {
-        if (*p == L' ' || *p == L'\t' || *p == L'"') {
-            need_quotes = true;
-            break;
-        }
-    }
-    if (!need_quotes) {
-        while (*arg && *pos + 1 < cap) out[(*pos)++] = *arg++;
-        out[*pos] = L'\0';
-        return;
-    }
-    if (*pos + 1 < cap) out[(*pos)++] = L'"';
-    size_t backslashes = 0;
-    for (const wchar_t *p = arg; *p; p++) {
-        if (*p == L'\\') {
-            backslashes++;
-        } else if (*p == L'"') {
-            for (size_t i = 0; i < backslashes * 2 + 1 && *pos + 1 < cap; i++) {
-                out[(*pos)++] = L'\\';
-            }
-            if (*pos + 1 < cap) out[(*pos)++] = L'"';
-            backslashes = 0;
-        } else {
-            for (size_t i = 0; i < backslashes && *pos + 1 < cap; i++) {
-                out[(*pos)++] = L'\\';
-            }
-            backslashes = 0;
-            if (*pos + 1 < cap) out[(*pos)++] = *p;
-        }
-    }
-    for (size_t i = 0; i < backslashes * 2 && *pos + 1 < cap; i++) {
-        out[(*pos)++] = L'\\';
-    }
-    if (*pos + 1 < cap) out[(*pos)++] = L'"';
+    uint32_t wrote = blaunch_quote_windows_arg(arg, wcslen(arg), out + *pos, cap - *pos);
+    *pos += (size_t)wrote;
+    if (*pos >= cap) *pos = cap - 1;
     out[*pos] = L'\0';
 }
 
@@ -377,158 +302,116 @@ static void add_first_party(const wchar_t *id, const wchar_t *name,
     copy_w(p->status_note, 160, L"Built-in first-party plugin");
 }
 
-static PluginLang parse_plugin_lang(const wchar_t *lang_str, bool *out_supported, wchar_t *note, size_t note_cap) {
-    *out_supported = false;
-    if (!lang_str || !lang_str[0]) {
-        copy_w(note, note_cap, L"Missing language in plugin.json");
-        return PLUGIN_LANG_UNSUPPORTED;
-    }
-    switch ((PluginLang)blaunch_parse_plugin_lang(lang_str, wcslen(lang_str))) {
-        case PLUGIN_LANG_EXECUTABLE:
-            *out_supported = true;
-            copy_w(note, note_cap, L"Executable JSON-RPC plugin");
-            return PLUGIN_LANG_EXECUTABLE;
-        case PLUGIN_LANG_PYTHON:
-            *out_supported = true;
-            copy_w(note, note_cap, L"Python JSON-RPC plugin");
-            return PLUGIN_LANG_PYTHON;
-        case PLUGIN_LANG_NODE:
-            *out_supported = true;
-            copy_w(note, note_cap, L"Node.js JSON-RPC plugin");
-            return PLUGIN_LANG_NODE;
-        case PLUGIN_LANG_POWERSHELL:
-            *out_supported = true;
-            copy_w(note, note_cap, L"PowerShell JSON-RPC plugin");
-            return PLUGIN_LANG_POWERSHELL;
-        default:
-            copy_w(note, note_cap, L"Unsupported runtime; use executable/python/node/powershell");
-            return PLUGIN_LANG_UNSUPPORTED;
-    }
-}
+static void copy_w_slice(wchar_t *dst, size_t cap, const wchar_t *src, size_t len);
 
-static void load_third_party_dir(const wchar_t *dir, const wchar_t *folder_name) {
-    if (s_plugin_count >= MAX_PLUGINS) return;
-    wchar_t manifest_path[1024];
-    join_path(manifest_path, 1024, dir, L"plugin.json");
-    if (!file_exists(manifest_path)) return;
-
-    wchar_t *text = read_utf8_file(manifest_path, 256u * 1024u);
-    if (!text) return;
-    int json_len = 0;
-    char *json_u8 = wide_to_utf8(text, &json_len);
-    free(text);
-    if (!json_u8 || json_len <= 0) { free(json_u8); return; }
-
-    wchar_t id[64] = {0};
-    if (!blaunch_json_manifest_field((const uint8_t *)json_u8, (size_t)json_len, 0, id, 64)) {
-        free(json_u8);
-        return;
-    }
-    if (!id[0]) copy_w(id, 64, folder_name);
-    if (blaunch_valid_plugin_id(id, wcslen(id)) == 0) {
-        free(json_u8);
-        return;
-    }
-    /* Avoid duplicate IDs (never override a 1P plugin) */
-    for (int i = 0; i < s_plugin_count; i++) {
-        if (_wcsicmp(s_plugins[i].id, id) == 0) {
-            free(json_u8);
-            return;
-        }
-    }
-
-    PluginInfo *p = &s_plugins[s_plugin_count++];
-    memset(p, 0, sizeof(*p));
-    copy_w(p->id, 64, id);
-    blaunch_json_manifest_field((const uint8_t *)json_u8, (size_t)json_len, 1, p->name, 96);
-    if (!p->name[0]) copy_w(p->name, 96, id);
-    blaunch_json_manifest_field((const uint8_t *)json_u8, (size_t)json_len, 2, p->description, 256);
-    blaunch_json_manifest_field((const uint8_t *)json_u8, (size_t)json_len, 3, p->author, 64);
-    blaunch_json_manifest_field((const uint8_t *)json_u8, (size_t)json_len, 4, p->version, 32);
-    blaunch_json_manifest_field((const uint8_t *)json_u8, (size_t)json_len, 5, p->website, 256);
-    blaunch_json_manifest_field((const uint8_t *)json_u8, (size_t)json_len, 6, p->icon_path, 256);
-    blaunch_json_manifest_field((const uint8_t *)json_u8, (size_t)json_len, 7, p->execute_file, 256);
-    copy_w(p->dir, 1024, dir);
-
-    wchar_t kw[32] = {0};
-    blaunch_json_manifest_field((const uint8_t *)json_u8, (size_t)json_len, 8, kw, 32);
-    if (!kw[0]) copy_w(kw, 32, L"*");
-    copy_w(p->default_keyword, 32, kw);
-    copy_w(p->action_keyword, 32, kw);
-
-    wchar_t lang[64] = {0};
-    blaunch_json_manifest_field((const uint8_t *)json_u8, (size_t)json_len, 9, lang, 64);
-    free(json_u8);
-    p->lang = parse_plugin_lang(lang, &p->supported_runtime, p->status_note, 160);
-    p->kind = PLUGIN_KIND_THIRD_PARTY;
-    p->enabled = p->supported_runtime;
-
-    /* Optional GitHub source marker */
-    wchar_t src_file[1024];
-    join_path(src_file, 1024, dir, L"blaunch-source.txt");
-    if (file_exists(src_file)) {
-        wchar_t *src_text = read_utf8_file(src_file, 4096);
-        if (src_text) {
-            wchar_t *t = trim_w(src_text);
-            if (t[0] && blaunch_valid_github_url(t, wcslen(t)) != 0) {
-                copy_w(p->source_url, 512, t);
-            }
-            free(src_text);
-        }
-    }
-}
-
+/* 3P plugin directory scan & manifest parsing delegated to Blood (src/plugins/fs_ops.blood). */
 static void scan_third_party_plugins(void) {
-    if (!s_plugins_dir[0] || !dir_exists(s_plugins_dir)) return;
-    wchar_t pattern[1024];
-    join_path(pattern, 1024, s_plugins_dir, L"*");
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(pattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-        wchar_t sub[1024];
-        join_path(sub, 1024, s_plugins_dir, fd.cFileName);
-        load_third_party_dir(sub, fd.cFileName);
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
+    if (!s_plugins_dir[0] || s_plugin_count >= MAX_PLUGINS) return;
+    int dl = 0;
+    char *dir_u8 = wide_to_utf8(s_plugins_dir, &dl);
+    if (!dir_u8 || dl <= 0) { free(dir_u8); return; }
+
+    int remain = MAX_PLUGINS - s_plugin_count;
+    enum { SCAN_TEXT_CAP = 65536 };
+    wchar_t *text = (wchar_t *)malloc(SCAN_TEXT_CAP * sizeof(wchar_t));
+    int32_t meta[MAX_PLUGINS * 2] = {0};
+    if (!text) { free(dir_u8); return; }
+    text[0] = L'\0';
+
+    int32_t n = blaunch_scan_third_party_plugins((const uint8_t *)dir_u8, (size_t)dl,
+                                                 remain, text, SCAN_TEXT_CAP,
+                                                 meta, ARRAYSIZE(meta));
+    free(dir_u8);
+    const wchar_t *p = text;
+    for (int i = 0; i < n && s_plugin_count < MAX_PLUGINS; i++) {
+        const wchar_t *rec_end = wcschr(p, L'\x1E');
+        if (!rec_end) break;
+
+        PluginInfo cand;
+        memset(&cand, 0, sizeof(cand));
+        const wchar_t *fp = p;
+        for (int f = 0; f < 12; f++) {
+            const wchar_t *sep = (f < 11) ? wcschr(fp, L'\x1F') : rec_end;
+            if (!sep || sep > rec_end) sep = rec_end;
+            size_t flen = (size_t)(sep - fp);
+            if (f == 0) copy_w_slice(cand.id, ARRAYSIZE(cand.id), fp, flen);
+            else if (f == 1) copy_w_slice(cand.name, ARRAYSIZE(cand.name), fp, flen);
+            else if (f == 2) copy_w_slice(cand.description, ARRAYSIZE(cand.description), fp, flen);
+            else if (f == 3) copy_w_slice(cand.author, ARRAYSIZE(cand.author), fp, flen);
+            else if (f == 4) copy_w_slice(cand.version, ARRAYSIZE(cand.version), fp, flen);
+            else if (f == 5) copy_w_slice(cand.website, ARRAYSIZE(cand.website), fp, flen);
+            else if (f == 6) copy_w_slice(cand.icon_path, ARRAYSIZE(cand.icon_path), fp, flen);
+            else if (f == 7) copy_w_slice(cand.execute_file, ARRAYSIZE(cand.execute_file), fp, flen);
+            else if (f == 8) copy_w_slice(cand.dir, ARRAYSIZE(cand.dir), fp, flen);
+            else if (f == 9) {
+                copy_w_slice(cand.default_keyword, ARRAYSIZE(cand.default_keyword), fp, flen);
+                copy_w_slice(cand.action_keyword, ARRAYSIZE(cand.action_keyword), fp, flen);
+            }
+            else if (f == 10) copy_w_slice(cand.source_url, ARRAYSIZE(cand.source_url), fp, flen);
+            else if (f == 11) copy_w_slice(cand.status_note, ARRAYSIZE(cand.status_note), fp, flen);
+            fp = (sep < rec_end) ? (sep + 1) : rec_end;
+        }
+        p = rec_end + 1;
+
+        /* Never override an existing 1P plugin ID. */
+        bool dup = false;
+        for (int j = 0; j < s_plugin_count; j++) {
+            if (_wcsicmp(s_plugins[j].id, cand.id) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup || !cand.id[0]) continue;
+        cand.lang = (PluginLang)meta[i * 2];
+        cand.supported_runtime = meta[i * 2 + 1] != 0;
+        cand.kind = PLUGIN_KIND_THIRD_PARTY;
+        cand.enabled = cand.supported_runtime;
+        s_plugins[s_plugin_count++] = cand;
+    }
+    free(text);
 }
 
+/* plugins.ini load/save delegated to Blood std.sys.Fs (src/plugins/fs_ops.blood). */
 static void load_plugin_overrides(void) {
-    if (!s_plugin_cfg_path[0] || !file_exists(s_plugin_cfg_path)) return;
-    wchar_t *text = read_utf8_file(s_plugin_cfg_path, 256u * 1024u);
+    if (!s_plugin_cfg_path[0]) return;
+    int pl = 0;
+    char *p_u8 = wide_to_utf8(s_plugin_cfg_path, &pl);
+    if (!p_u8) return;
+    enum { INI_BUF_CAP = 65536 };
+    char *buf_u8 = (char *)malloc(INI_BUF_CAP);
+    if (!buf_u8) {
+        free(p_u8);
+        return;
+    }
+    int32_t n = blaunch_load_plugins_ini((const uint8_t *)p_u8, (size_t)pl,
+                                         (uint8_t *)buf_u8, INI_BUF_CAP);
+    free(p_u8);
+    if (n <= 0) {
+        free(buf_u8);
+        return;
+    }
+    wchar_t *text = utf8_to_wide(buf_u8, (int)n);
+    free(buf_u8);
     if (!text) return;
 
     wchar_t *line = text;
     while (line && *line) {
-        wchar_t *nl = wcspbrk(line, L"\r\n");
-        if (nl) {
-            *nl++ = L'\0';
-            while (*nl == L'\r' || *nl == L'\n') nl++;
-        }
-        wchar_t *t = trim_w(line);
-        if (t[0] && t[0] != L'#') {
-            wchar_t *tab1 = wcschr(t, L'\t');
-            if (tab1) {
-                *tab1++ = L'\0';
-                wchar_t *tab2 = wcschr(tab1, L'\t');
-                wchar_t *kw = L"";
-                if (tab2) {
-                    *tab2++ = L'\0';
-                    kw = trim_w(tab2);
-                }
-                wchar_t *id = trim_w(t);
-                wchar_t *en = trim_w(tab1);
-                for (int i = 0; i < s_plugin_count; i++) {
-                    if (_wcsicmp(s_plugins[i].id, id) == 0) {
-                        if (en[0] == L'0') s_plugins[i].enabled = false;
-                        else if (en[0] == L'1') s_plugins[i].enabled = true;
-                        if (kw[0] && blaunch_valid_action_keyword(kw, wcslen(kw)) != 0) {
-                            copy_w(s_plugins[i].action_keyword, 32, kw);
-                        }
-                        break;
-                    }
+        wchar_t *nl = wcschr(line, L'\n');
+        if (nl) *nl++ = L'\0';
+        wchar_t *tab1 = wcschr(line, L'\t');
+        if (tab1) {
+            *tab1++ = L'\0';
+            wchar_t *tab2 = wcschr(tab1, L'\t');
+            wchar_t *kw = L"";
+            if (tab2) {
+                *tab2++ = L'\0';
+                kw = tab2;
+            }
+            for (int i = 0; i < s_plugin_count; i++) {
+                if (_wcsicmp(s_plugins[i].id, line) == 0) {
+                    s_plugins[i].enabled = (tab1[0] != L'0');
+                    if (kw[0]) copy_w(s_plugins[i].action_keyword, 32, kw);
+                    break;
                 }
             }
         }
@@ -549,11 +432,6 @@ static bool save_plugin_overrides_locked(wchar_t *err, size_t err_cap) {
         return false;
     }
     size_t pos = 0;
-    const wchar_t *hdr = L"# BLaunch plugin overrides: id<TAB>enabled(0|1)<TAB>action_keyword\n";
-    size_t hl = wcslen(hdr);
-    memcpy(buf, hdr, hl * sizeof(wchar_t));
-    pos = hl;
-
     for (int i = 0; i < s_plugin_count; i++) {
         wchar_t row[256];
         fmt_w(row, 256, L"%ls\t%d\t%ls\n",
@@ -567,8 +445,15 @@ static bool save_plugin_overrides_locked(wchar_t *err, size_t err_cap) {
         }
     }
     buf[pos] = L'\0';
-    bool ok = write_utf8_file_atomic(s_plugin_cfg_path, buf);
+    int pl = 0, cl = 0;
+    char *p_u8 = wide_to_utf8(s_plugin_cfg_path, &pl);
+    char *c_u8 = wide_to_utf8(buf, &cl);
     free(buf);
+    bool ok = (p_u8 && c_u8 &&
+               blaunch_save_plugins_ini((const uint8_t *)p_u8, (size_t)pl,
+                                        (const uint8_t *)c_u8, (size_t)cl) != 0);
+    free(p_u8);
+    free(c_u8);
     if (!ok) {
         fmt_err(err, err_cap, L"Failed to write plugins.ini.");
     }
@@ -589,6 +474,8 @@ static void reload_plugins_locked(void) {
                     L"UUID v4, timestamps, and on-demand clipboard transforms (no background sniffing)");
     add_first_party(L"blaunch.self", L"BLaunch Actions", L"bl",
                     L"Jump to Settings tabs, Manager, or switch themes live");
+    add_first_party(L"blaunch.files", L"File Search", L"file",
+                    L"Search indexed local files via Windows Search (scoped to file keyword)");
     int p1n = blaunch_p1_count();
     for (int i = 0; i < p1n; i++) {
         wchar_t id[64] = {0}, name[96] = {0}, kw[32] = {0}, desc[256] = {0};
@@ -655,6 +542,7 @@ void plugins_shutdown(void) {
         }
         LeaveCriticalSection(&s_lock);
     }
+    bm_cache_clear();
 }
 
 bool plugins_open_folder(int index) {
@@ -765,169 +653,6 @@ static bool push_result(PluginResult *out, int max_out, int *count, const Plugin
     if (*count >= max_out) return false;
     out[(*count)++] = *r;
     return true;
-}
-
-static bool looks_like_math_expr(const wchar_t *s) {
-    if (!s || !s[0]) return false;
-    return blaunch_looks_like_math(s, wcslen(s)) != 0;
-}
-
-static void format_calc_number(double val, wchar_t *out, size_t cap) {
-    if (!out || cap == 0) return;
-    (void)blaunch_format_calc_number(val, out, cap);
-}
-
-static void query_calc(int plugin_idx, const wchar_t *expr, bool explicit_kw,
-                       PluginResult *out, int max_out, int *count) {
-    if (!expr || !expr[0]) {
-        if (explicit_kw) {
-            PluginResult r;
-            memset(&r, 0, sizeof(r));
-            copy_w(r.title, 256, L"Calculator");
-            copy_w(r.subtitle, 512, L"Type an arithmetic expression, e.g. = (12 + 8) * 3");
-            copy_w(r.local_action, 64, L"noop");
-            r.autocomplete[0] = L'\0';
-            copy_w(r.badge, 32, L"Calc");
-            r.score = 60000;
-            r.plugin_idx = plugin_idx;
-            push_result(out, max_out, count, &r);
-        }
-        return;
-    }
-    if (!explicit_kw && !looks_like_math_expr(expr)) return;
-
-    double val = 0.0;
-    int32_t rc = blaunch_eval_math(expr, wcslen(expr), &val, 1);
-    if (rc == 0) return;
-
-    PluginResult r;
-    memset(&r, 0, sizeof(r));
-    copy_w(r.badge, 32, L"Calc");
-    r.plugin_idx = plugin_idx;
-    r.score = explicit_kw ? 62000 : 48000;
-
-    if (rc != 1 || !isfinite(val)) {
-        copy_w(r.title, 256, L"Cannot divide by zero");
-        fmt_w(r.subtitle, 512, L"Expression: %ls", expr);
-        copy_w(r.local_action, 64, L"noop");
-        r.autocomplete[0] = L'\0';
-    } else {
-        wchar_t formatted[128];
-        format_calc_number(val, formatted, 128);
-        copy_w(r.title, 256, formatted);
-        fmt_w(r.subtitle, 512, L"%ls \x00B7 Press Enter to copy result", expr);
-        copy_w(r.autocomplete, 256, formatted);
-        copy_w(r.local_action, 64, L"calc_copy");
-        copy_w(r.local_arg, 1024, formatted);
-        copy_w(r.context_data, 512, expr);
-        r.is_calc_hero = true;
-    }
-    push_result(out, max_out, count, &r);
-}
-
-/* Web search engine table & alias resolution live in Blood (src/plugins/runtime.blood). */
-static void query_web(int plugin_idx, const wchar_t *arg,
-                      PluginResult *out, int max_out, int *count) {
-    const int n_eng = blaunch_web_engine_count();
-    if (!arg || !arg[0] || n_eng <= 0) {
-        PluginResult r;
-        memset(&r, 0, sizeof(r));
-        copy_w(r.title, 256, L"Search the web");
-        copy_w(r.subtitle, 512, L"Type: w <query> or w gh|yt|wiki|ddg|g|b <query>");
-        copy_w(r.local_action, 64, L"noop");
-        r.autocomplete[0] = L'\0';
-        copy_w(r.badge, 32, L"Web");
-        r.score = 60000;
-        r.plugin_idx = plugin_idx;
-        push_result(out, max_out, count, &r);
-        return;
-    }
-
-    int32_t term_start = 0;
-    int primary_idx = blaunch_resolve_web_engine(arg, wcslen(arg), (int32_t)g_settings.search_engine, &term_start, 1);
-    if (primary_idx < 0 || primary_idx >= n_eng) primary_idx = 0;
-    const wchar_t *search_term = arg + (term_start >= 0 ? term_start : 0);
-
-    wchar_t encoded[768];
-    url_encode_utf8(search_term, encoded, 768);
-
-    int emitted = 0;
-    for (int step = 0; step < n_eng; step++) {
-        int i = (step == 0) ? primary_idx : (step - 1);
-        if (step > 0 && i >= primary_idx) i++;
-        if (i >= n_eng) continue;
-
-        wchar_t name[64] = {0}, domain[128] = {0}, url_prefix[256] = {0}, url[1024];
-        blaunch_web_engine_field(i, 1, name, 64);
-        blaunch_web_engine_field(i, 2, domain, 128);
-        blaunch_web_engine_field(i, 3, url_prefix, 256);
-        fmt_w(url, 1024, L"%ls%ls", url_prefix, encoded);
-
-        PluginResult r;
-        memset(&r, 0, sizeof(r));
-        fmt_w(r.title, 256, L"Search %ls for \"%ls\"", name, search_term);
-        if (domain[0]) {
-            fmt_w(r.subtitle, 512, L"Open in default browser \x00B7 %ls", domain);
-        } else {
-            copy_w(r.subtitle, 512, L"Open in default browser");
-        }
-        copy_w(r.local_action, 64, L"open_url");
-        copy_w(r.local_arg, 1024, url);
-        copy_w(r.context_data, 512, url);
-        copy_w(r.badge, 32, L"Web");
-        r.score = 60000 - emitted * 200;
-        r.plugin_idx = plugin_idx;
-        push_result(out, max_out, count, &r);
-        emitted++;
-    }
-}
-
-typedef struct {
-    const wchar_t *title;
-    const wchar_t *subtitle;
-    const wchar_t *action;
-    const wchar_t *arg;
-} SysCmd;
-
-static const SysCmd k_sys_cmds[] = {
-    { L"Lock PC",                 L"Lock the Windows workstation",                   L"sys_lock",         L"" },
-    { L"Sleep",                   L"Put the PC to sleep",                            L"sys_sleep",        L"" },
-    { L"Restart PC",              L"Restart Windows (asks for confirmation)",        L"sys_restart",      L"" },
-    { L"Shutdown PC",             L"Shut down Windows (asks for confirmation)",      L"sys_shutdown",     L"" },
-    { L"Sign Out",                L"Sign out current user (asks for confirmation)",  L"sys_logoff",       L"" },
-    { L"Empty Recycle Bin",       L"Empty Recycle Bin (asks for confirmation)",      L"sys_empty_bin",    L"" },
-    { L"Toggle Dark/Light Theme", L"Switch between Blood dark and Light themes",     L"sys_toggle_theme", L"" },
-    { L"Reload BLaunch",          L"Reload settings, commands, snippets, plugins",   L"sys_reload",       L"" },
-    { L"Open Config Folder",      L"Open BLaunch configuration directory",           L"sys_open_dir",     L"config" },
-    { L"Open Plugins Folder",     L"Open BLaunch plugins directory",                 L"sys_open_dir",     L"plugins" },
-};
-
-static void query_sys(int plugin_idx, const wchar_t *arg,
-                      PluginResult *out, int max_out, int *count) {
-    wchar_t *qfold = (arg && arg[0]) ? fold_text(arg) : NULL;
-    size_t qlen = qfold ? wcslen(qfold) : 0;
-    const int n = (int)(sizeof(k_sys_cmds) / sizeof(k_sys_cmds[0]));
-
-    for (int i = 0; i < n; i++) {
-        int32_t score = 55000 - i * 10;
-        if (qfold && qlen > 0) {
-            wchar_t *tfold = fold_text(k_sys_cmds[i].title);
-            score = tfold ? blaunch_rank(qfold, qlen, tfold, wcslen(tfold)) : 0;
-            free(tfold);
-            if (score <= 0) continue;
-        }
-        PluginResult r;
-        memset(&r, 0, sizeof(r));
-        copy_w(r.title, 256, k_sys_cmds[i].title);
-        copy_w(r.subtitle, 512, k_sys_cmds[i].subtitle);
-        copy_w(r.local_action, 64, k_sys_cmds[i].action);
-        copy_w(r.local_arg, 1024, k_sys_cmds[i].arg);
-        copy_w(r.badge, 32, L"Sys");
-        r.score = score;
-        r.plugin_idx = plugin_idx;
-        push_result(out, max_out, count, &r);
-    }
-    free(qfold);
 }
 
 typedef HRESULT (WINAPI *DwmGetAttrFn)(HWND, DWORD, PVOID, DWORD);
@@ -1066,25 +791,14 @@ static void query_clip(int plugin_idx, const wchar_t *arg,
     wchar_t uuid_str[64] = L"";
     (void)blaunch_generate_uuid_v4(uuid_str, ARRAYSIZE(uuid_str));
 
-    /* 2. ISO-8601 UTC timestamp */
-    SYSTEMTIME st;
-    GetSystemTime(&st);
-    wchar_t iso_str[64];
-    fmt_w(iso_str, 64, L"%04u-%02u-%02uT%02u:%02u:%02uZ",
-          st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    /* 2. ISO-8601 UTC timestamp via Blood std.time (src/plugins/runtime.blood) */
+    wchar_t iso_str[64] = L"";
+    (void)blaunch_now_iso_utc(iso_str, ARRAYSIZE(iso_str));
 
-    /* 3. Unix timestamp */
-    FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
-    ULARGE_INTEGER ui;
-    ui.LowPart = ft.dwLowDateTime;
-    ui.HighPart = ft.dwHighDateTime;
-    uint64_t unix_sec = 0;
-    if (ui.QuadPart >= 116444736000000000ULL) {
-        unix_sec = (ui.QuadPart - 116444736000000000ULL) / 10000000ULL;
-    }
+    /* 3. Unix timestamp via Blood std.time (src/plugins/runtime.blood) */
+    int64_t unix_sec = blaunch_now_unix_sec();
     wchar_t unix_str[64];
-    fmt_w(unix_str, 64, L"%llu", (unsigned long long)unix_sec);
+    fmt_w(unix_str, 64, L"%lld", (long long)unix_sec);
 
     struct {
         const wchar_t *title;
@@ -1166,45 +880,17 @@ static void query_clip(int plugin_idx, const wchar_t *arg,
     free(qfold);
 }
 
+static void query_blood_p1_with_seed(int plugin_idx, const wchar_t *id, const wchar_t *arg,
+                                     bool is_global, uint64_t seed,
+                                     PluginResult *out, int max_out, int *count);
+
 static void query_self(int plugin_idx, const wchar_t *arg,
                        PluginResult *out, int max_out, int *count) {
+    /* Fixed BLaunch shortcut rows live in Blood (src/plugins/p1/p1_core.blood). */
+    query_blood_p1_with_seed(plugin_idx, L"blaunch.self", arg, false, 0, out, max_out, count);
+
     wchar_t *qfold = (arg && arg[0]) ? fold_text(arg) : NULL;
     size_t qlen = qfold ? wcslen(qfold) : 0;
-
-    static const struct {
-        const wchar_t *title;
-        const wchar_t *sub;
-        const wchar_t *action;
-        const wchar_t *arg;
-    } fixed[] = {
-        { L"Open Settings",         L"General BLaunch settings",               L"self_settings", L"0" },
-        { L"Appearance & Themes",   L"Customize theme, opacity, backdrop",     L"self_settings", L"1" },
-        { L"Search & UX",           L"Customize ranking, icons, calculator",   L"self_settings", L"2" },
-        { L"Shortcuts",             L"Configure launcher hotkey",              L"self_settings", L"3" },
-        { L"Plugins",               L"Manage 1P and 3P plugins",               L"self_settings", L"4" },
-        { L"Manager",               L"Manage custom commands and snippets",    L"self_manager",  L"0" },
-        { L"Reload Config & Apps",  L"Reload settings, apps, themes, plugins", L"self_reload",   L""  },
-    };
-    const int nf = (int)(sizeof(fixed) / sizeof(fixed[0]));
-    for (int i = 0; i < nf; i++) {
-        int32_t score = 58000 - i * 15;
-        if (qfold && qlen > 0) {
-            wchar_t *tfold = fold_text(fixed[i].title);
-            score = tfold ? blaunch_rank(qfold, qlen, tfold, wcslen(tfold)) : 0;
-            free(tfold);
-            if (score <= 0) continue;
-        }
-        PluginResult r;
-        memset(&r, 0, sizeof(r));
-        copy_w(r.title, 256, fixed[i].title);
-        copy_w(r.subtitle, 512, fixed[i].sub);
-        copy_w(r.local_action, 64, fixed[i].action);
-        copy_w(r.local_arg, 1024, fixed[i].arg);
-        copy_w(r.badge, 32, L"BL");
-        r.score = score;
-        r.plugin_idx = plugin_idx;
-        push_result(out, max_out, count, &r);
-    }
 
     int tc = theme_count();
     for (int i = 0; i < tc; i++) {
@@ -1265,8 +951,9 @@ static void copy_w_slice(wchar_t *dst, size_t cap, const wchar_t *src, size_t le
     dst[n] = L'\0';
 }
 
-static void query_blood_p1(int plugin_idx, const wchar_t *id, const wchar_t *arg,
-                           bool is_global, PluginResult *out, int max_out, int *count) {
+static void query_blood_p1_with_seed(int plugin_idx, const wchar_t *id, const wchar_t *arg,
+                                     bool is_global, uint64_t seed,
+                                     PluginResult *out, int max_out, int *count) {
     if (!id || !out || !count || *count >= max_out) return;
     const wchar_t *safe_arg = arg ? arg : L"";
     enum { P1_TEXT_CAP = 32768, P1_META_CAP = MAX_PLUGIN_RESULTS * 3 };
@@ -1279,7 +966,7 @@ static void query_blood_p1(int plugin_idx, const wchar_t *id, const wchar_t *arg
         id, wcslen(id),
         safe_arg, wcslen(safe_arg),
         is_global ? 1 : 0,
-        0, /* 0 = Blood draws fresh seed from std.sys.Random */
+        seed, /* 0 = Blood draws fresh seed from std.sys.Random (except blaunch.web engine_id) */
         text_buf, P1_TEXT_CAP,
         meta, P1_META_CAP);
 
@@ -1322,6 +1009,509 @@ static void query_blood_p1(int plugin_idx, const wchar_t *id, const wchar_t *arg
         p = rec_end + 1;
     }
     free(text_buf);
+}
+
+static void query_blood_p1(int plugin_idx, const wchar_t *id, const wchar_t *arg,
+                           bool is_global, PluginResult *out, int max_out, int *count) {
+    query_blood_p1_with_seed(plugin_idx, id, arg, is_global, 0, out, max_out, count);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Native mtime+size-keyed Chromium Bookmarks cache (blaunch.bookmarks)       */
+/* -------------------------------------------------------------------------- */
+
+enum { BM_CACHE_PROFILES = 3, BM_MAX_FILE_BYTES = 4u * 1024u * 1024u, BM_PACK_CAP = 131072 };
+
+typedef struct {
+    wchar_t path[1024];
+    bool initialized;
+    bool exists;
+    uint64_t mtime_100ns;
+    uint64_t size;
+    wchar_t *packed;
+    size_t packed_len;
+} BookmarkProfileCache;
+
+static BookmarkProfileCache s_bm_cache[BM_CACHE_PROFILES];
+
+static void bm_cache_clear(void) {
+    ensure_lock();
+    EnterCriticalSection(&s_lock);
+    for (int i = 0; i < BM_CACHE_PROFILES; i++) {
+        free(s_bm_cache[i].packed);
+        memset(&s_bm_cache[i], 0, sizeof(s_bm_cache[i]));
+    }
+    LeaveCriticalSection(&s_lock);
+}
+
+static uint8_t *bm_read_file_bounded_u8(const wchar_t *path, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    HANDLE h = CreateFileW(path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    LARGE_INTEGER sz = {0};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 ||
+        (uint64_t)sz.QuadPart > (uint64_t)BM_MAX_FILE_BYTES) {
+        CloseHandle(h);
+        return NULL;
+    }
+    DWORD want = (DWORD)sz.QuadPart;
+    uint8_t *buf = (uint8_t *)malloc(want);
+    if (!buf) { CloseHandle(h); return NULL; }
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, buf, want, &got, NULL);
+    CloseHandle(h);
+    if (!ok || got != want) {
+        free(buf);
+        return NULL;
+    }
+    if (out_len) *out_len = (size_t)got;
+    return buf;
+}
+
+static void unpack_p1_rows(const wchar_t *text_buf, int32_t nrows, const int32_t *meta,
+                           int plugin_idx, PluginResult *out, int max_out, int *count) {
+    const wchar_t *p = text_buf;
+    for (int i = 0; i < nrows && *count < max_out; i++) {
+        const wchar_t *rec_end = wcschr(p, L'\x1E');
+        if (!rec_end) break;
+
+        PluginResult r;
+        memset(&r, 0, sizeof(r));
+        const wchar_t *fp = p;
+        for (int f = 0; f < 7; f++) {
+            const wchar_t *sep = (f < 6) ? wcschr(fp, L'\x1F') : rec_end;
+            if (!sep || sep > rec_end) sep = rec_end;
+            size_t flen = (size_t)(sep - fp);
+            if (f == 0) copy_w_slice(r.title, ARRAYSIZE(r.title), fp, flen);
+            else if (f == 1) copy_w_slice(r.subtitle, ARRAYSIZE(r.subtitle), fp, flen);
+            else if (f == 2) copy_w_slice(r.autocomplete, ARRAYSIZE(r.autocomplete), fp, flen);
+            else if (f == 3) copy_w_slice(r.local_action, ARRAYSIZE(r.local_action), fp, flen);
+            else if (f == 4) copy_w_slice(r.local_arg, ARRAYSIZE(r.local_arg), fp, flen);
+            else if (f == 5) copy_w_slice(r.badge, ARRAYSIZE(r.badge), fp, flen);
+            else if (f == 6) copy_w_slice(r.context_data, ARRAYSIZE(r.context_data), fp, flen);
+            fp = (sep < rec_end) ? (sep + 1) : rec_end;
+        }
+        int mi = i * 3;
+        int32_t flags = meta[mi + 1];
+        uint32_t rgb = (uint32_t)meta[mi + 2];
+        r.score = meta[mi];
+        r.has_swatch = (flags & 1) != 0;
+        r.is_calc_hero = (flags & 2) != 0;
+        r.is_mono_preview = (flags & 4) != 0;
+        r.dont_hide = (flags & 8) != 0;
+        if (r.has_swatch) {
+            r.swatch_color = RGB((rgb >> 16) & 0xFFu, (rgb >> 8) & 0xFFu, rgb & 0xFFu);
+        }
+        r.plugin_idx = plugin_idx;
+        if (r.title[0]) {
+            push_result(out, max_out, count, &r);
+        }
+        p = rec_end + 1;
+    }
+}
+
+static void query_bookmarks_cached(int plugin_idx, const wchar_t *arg,
+                                   PluginResult *out, int max_out, int *count) {
+    static const wchar_t *const rels[BM_CACHE_PROFILES] = {
+        L"Google\\Chrome\\User Data\\Default\\Bookmarks",
+        L"Microsoft\\Edge\\User Data\\Default\\Bookmarks",
+        L"BraveSoftware\\Brave-Browser\\User Data\\Default\\Bookmarks"
+    };
+    static const wchar_t *const labels[BM_CACHE_PROFILES] = {
+        L"Chrome", L"Edge", L"Brave"
+    };
+    wchar_t local_appdata[768] = {0};
+    DWORD nenv = GetEnvironmentVariableW(L"LOCALAPPDATA", local_appdata, ARRAYSIZE(local_appdata));
+    if (nenv == 0 || nenv >= ARRAYSIZE(local_appdata)) {
+        PluginResult r;
+        memset(&r, 0, sizeof(r));
+        copy_w(r.title, ARRAYSIZE(r.title), L"No Chromium bookmarks found");
+        copy_w(r.subtitle, ARRAYSIZE(r.subtitle), L"LOCALAPPDATA not set; checked Chrome, Edge, and Brave Default profiles");
+        copy_w(r.local_action, ARRAYSIZE(r.local_action), L"noop");
+        copy_w(r.badge, ARRAYSIZE(r.badge), L"Bookmarks");
+        r.score = 1000;
+        r.plugin_idx = plugin_idx;
+        push_result(out, max_out, count, &r);
+        return;
+    }
+
+    size_t total_len = 0;
+    int any_exists = 0;
+    ensure_lock();
+    EnterCriticalSection(&s_lock);
+    for (int i = 0; i < BM_CACHE_PROFILES; i++) {
+        wchar_t path[1024];
+        join_path(path, ARRAYSIZE(path), local_appdata, rels[i]);
+
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        bool exists = GetFileAttributesExW(path, GetFileExInfoStandard, &fad) != FALSE &&
+                      (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+        uint64_t mtime = 0, fsize = 0;
+        if (exists) {
+            any_exists++;
+            mtime = ((uint64_t)fad.ftLastWriteTime.dwHighDateTime << 32) |
+                    (uint64_t)fad.ftLastWriteTime.dwLowDateTime;
+            fsize = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+        }
+
+        BookmarkProfileCache *c = &s_bm_cache[i];
+        bool hit = c->initialized && wcscmp(c->path, path) == 0 &&
+                   c->exists == exists && c->mtime_100ns == mtime && c->size == fsize;
+        if (!hit) {
+            free(c->packed);
+            c->packed = NULL;
+            c->packed_len = 0;
+            copy_w(c->path, ARRAYSIZE(c->path), path);
+            c->exists = exists;
+            c->mtime_100ns = mtime;
+            c->size = fsize;
+            c->initialized = true;
+
+            if (exists && fsize > 0 && fsize <= BM_MAX_FILE_BYTES) {
+                size_t raw_len = 0;
+                uint8_t *raw = bm_read_file_bounded_u8(path, &raw_len);
+                if (raw && raw_len > 0) {
+                    wchar_t *pack_buf = (wchar_t *)malloc(BM_PACK_CAP * sizeof(wchar_t));
+                    if (pack_buf) {
+                        pack_buf[0] = L'\0';
+                        uint32_t wrote = blaunch_bm_parse_pack(
+                            raw, raw_len,
+                            labels[i], wcslen(labels[i]),
+                            pack_buf, BM_PACK_CAP);
+                        if (wrote > 0) {
+                            c->packed = (wchar_t *)malloc(((size_t)wrote + 1) * sizeof(wchar_t));
+                            if (c->packed) {
+                                wmemcpy(c->packed, pack_buf, (size_t)wrote);
+                                c->packed[wrote] = L'\0';
+                                c->packed_len = (size_t)wrote;
+                            }
+                        }
+                        free(pack_buf);
+                    }
+                    free(raw);
+                }
+            }
+        }
+        total_len += c->packed_len;
+    }
+
+    if (!any_exists) {
+        LeaveCriticalSection(&s_lock);
+        PluginResult r;
+        memset(&r, 0, sizeof(r));
+        copy_w(r.title, ARRAYSIZE(r.title), L"No Chromium bookmarks found");
+        copy_w(r.subtitle, ARRAYSIZE(r.subtitle), L"Checked Chrome, Edge, and Brave Default profiles in LOCALAPPDATA");
+        copy_w(r.local_action, ARRAYSIZE(r.local_action), L"noop");
+        copy_w(r.badge, ARRAYSIZE(r.badge), L"Bookmarks");
+        r.score = 1000;
+        r.plugin_idx = plugin_idx;
+        push_result(out, max_out, count, &r);
+        return;
+    }
+
+    if (total_len == 0) {
+        LeaveCriticalSection(&s_lock);
+        return;
+    }
+
+    wchar_t *combined = (wchar_t *)malloc((total_len + 1) * sizeof(wchar_t));
+    if (!combined) {
+        LeaveCriticalSection(&s_lock);
+        return;
+    }
+    size_t off = 0;
+    for (int i = 0; i < BM_CACHE_PROFILES; i++) {
+        if (s_bm_cache[i].packed && s_bm_cache[i].packed_len > 0) {
+            wmemcpy(combined + off, s_bm_cache[i].packed, s_bm_cache[i].packed_len);
+            off += s_bm_cache[i].packed_len;
+        }
+    }
+    combined[off] = L'\0';
+    LeaveCriticalSection(&s_lock);
+
+    enum { BM_TEXT_CAP = 32768, BM_META_CAP = MAX_PLUGIN_RESULTS * 3 };
+    wchar_t *text_buf = (wchar_t *)malloc(BM_TEXT_CAP * sizeof(wchar_t));
+    int32_t meta[BM_META_CAP] = {0};
+    if (text_buf) {
+        text_buf[0] = L'\0';
+        const wchar_t *safe_arg = arg ? arg : L"";
+        int32_t nrows = blaunch_bm_rank_packed(
+            combined, off,
+            safe_arg, wcslen(safe_arg),
+            text_buf, BM_TEXT_CAP,
+            meta, BM_META_CAP);
+        unpack_p1_rows(text_buf, nrows, meta, plugin_idx, out, max_out, count);
+        free(text_buf);
+    }
+    free(combined);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Scoped Windows Search file search (blaunch.files)                          */
+/* -------------------------------------------------------------------------- */
+
+static const GUID BL_IID_IDBInitialize =
+    {0x0c733a8b, 0x2a1c, 0x11ce, {0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d}};
+static const GUID BL_IID_IDBCreateSession =
+    {0x0c733a5d, 0x2a1c, 0x11ce, {0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d}};
+static const GUID BL_IID_IDBCreateCommand =
+    {0x0c733a1d, 0x2a1c, 0x11ce, {0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d}};
+static const GUID BL_IID_ICommandText =
+    {0x0c733a27, 0x2a1c, 0x11ce, {0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d}};
+static const GUID BL_IID_IRowset =
+    {0x0c733a7c, 0x2a1c, 0x11ce, {0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d}};
+static const GUID BL_IID_IAccessor =
+    {0x0c733a8c, 0x2a1c, 0x11ce, {0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d}};
+static const GUID BL_DBGUID_DEFAULT =
+    {0xc8b521fb, 0x5cf3, 0x11ce, {0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d}};
+
+typedef struct {
+    wchar_t name[256];
+    DBSTATUS name_status;
+    wchar_t path[512];
+    DBSTATUS path_status;
+    wchar_t folder[512];
+    DBSTATUS folder_status;
+    uint64_t size;
+    DBSTATUS size_status;
+    wchar_t type_text[128];
+    DBSTATUS type_status;
+} FileSearchRow;
+
+static bool wsearch_service_running(void) {
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE svc = OpenServiceW(scm, L"WSearch", SERVICE_QUERY_STATUS);
+    if (!svc) {
+        CloseServiceHandle(scm);
+        return false;
+    }
+    SERVICE_STATUS st;
+    memset(&st, 0, sizeof(st));
+    bool running = QueryServiceStatus(svc, &st) && st.dwCurrentState == SERVICE_RUNNING;
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return running;
+}
+
+static void format_file_size_w(uint64_t bytes, wchar_t *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = L'\0';
+    if (bytes == 0) return;
+    if (bytes < 1024u) {
+        fmt_w(out, cap, L"%llu B", (unsigned long long)bytes);
+    } else if (bytes < 1024u * 1024u) {
+        fmt_w(out, cap, L"%llu KB", (unsigned long long)(bytes / 1024u));
+    } else if (bytes < 1024u * 1024u * 1024u) {
+        uint64_t mb10 = (bytes * 10u) / (1024u * 1024u);
+        if (mb10 % 10u == 0) fmt_w(out, cap, L"%llu MB", (unsigned long long)(mb10 / 10u));
+        else fmt_w(out, cap, L"%llu.%llu MB", (unsigned long long)(mb10 / 10u), (unsigned long long)(mb10 % 10u));
+    } else {
+        uint64_t gb10 = (bytes * 10u) / (1024u * 1024u * 1024u);
+        if (gb10 % 10u == 0) fmt_w(out, cap, L"%llu GB", (unsigned long long)(gb10 / 10u));
+        else fmt_w(out, cap, L"%llu.%llu GB", (unsigned long long)(gb10 / 10u), (unsigned long long)(gb10 % 10u));
+    }
+}
+
+static void query_files_wsearch(int plugin_idx, const wchar_t *arg,
+                                PluginResult *out, int max_out, int *count) {
+    const wchar_t *q = arg ? arg : L"";
+    while (*q == L' ' || *q == L'\t') q++;
+
+    if (!wsearch_service_running()) {
+        PluginResult r;
+        memset(&r, 0, sizeof(r));
+        copy_w(r.title, ARRAYSIZE(r.title), L"Windows Search is not running");
+        copy_w(r.subtitle, ARRAYSIZE(r.subtitle), L"Enter to open Indexing Options and enable Windows Search");
+        copy_w(r.local_action, ARRAYSIZE(r.local_action), L"files_open_setup");
+        copy_w(r.badge, ARRAYSIZE(r.badge), L"Files");
+        r.score = 60000;
+        r.plugin_idx = plugin_idx;
+        push_result(out, max_out, count, &r);
+        return;
+    }
+
+    if (!*q) {
+        PluginResult r;
+        memset(&r, 0, sizeof(r));
+        copy_w(r.title, ARRAYSIZE(r.title), L"Search indexed local files");
+        copy_w(r.subtitle, ARRAYSIZE(r.subtitle), L"Type: file <name> (queries Windows Search, skips network shares)");
+        copy_w(r.local_action, ARRAYSIZE(r.local_action), L"noop");
+        copy_w(r.badge, ARRAYSIZE(r.badge), L"Files");
+        r.score = 60000;
+        r.plugin_idx = plugin_idx;
+        push_result(out, max_out, count, &r);
+
+        memset(&r, 0, sizeof(r));
+        copy_w(r.title, ARRAYSIZE(r.title), L"Open Windows Indexing Options");
+        copy_w(r.subtitle, ARRAYSIZE(r.subtitle), L"Choose which local folders are indexed by Windows Search");
+        copy_w(r.local_action, ARRAYSIZE(r.local_action), L"files_open_setup");
+        copy_w(r.badge, ARRAYSIZE(r.badge), L"Files");
+        r.score = 59000;
+        r.plugin_idx = plugin_idx;
+        push_result(out, max_out, count, &r);
+        return;
+    }
+
+    wchar_t sql[1024] = {0};
+    uint32_t sql_len = blaunch_files_build_sql(q, wcslen(q), 24, sql, ARRAYSIZE(sql));
+    if (sql_len == 0 || !sql[0]) return;
+
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    bool did_coinit = SUCCEEDED(hr);
+
+    CLSID clsid;
+    if (FAILED(CLSIDFromProgID(L"Search.CollatorDSO.1", &clsid))) {
+        if (did_coinit) CoUninitialize();
+        PluginResult r;
+        memset(&r, 0, sizeof(r));
+        copy_w(r.title, ARRAYSIZE(r.title), L"Windows Search provider unavailable");
+        copy_w(r.subtitle, ARRAYSIZE(r.subtitle), L"Enter to open Indexing Options");
+        copy_w(r.local_action, ARRAYSIZE(r.local_action), L"files_open_setup");
+        copy_w(r.badge, ARRAYSIZE(r.badge), L"Files");
+        r.score = 58000;
+        r.plugin_idx = plugin_idx;
+        push_result(out, max_out, count, &r);
+        return;
+    }
+
+    IDBInitialize *db_init = NULL;
+    IDBCreateSession *db_sess = NULL;
+    IDBCreateCommand *db_cmd = NULL;
+    ICommandText *cmd_text = NULL;
+    IRowset *rowset = NULL;
+    IAccessor *accessor = NULL;
+    HACCESSOR hacc = DB_NULL_HACCESSOR;
+
+    hr = CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER, &BL_IID_IDBInitialize, (void **)&db_init);
+    if (SUCCEEDED(hr)) hr = IDBInitialize_Initialize(db_init);
+    if (SUCCEEDED(hr)) hr = IDBInitialize_QueryInterface(db_init, &BL_IID_IDBCreateSession, (void **)&db_sess);
+    if (SUCCEEDED(hr)) hr = IDBCreateSession_CreateSession(db_sess, NULL, &BL_IID_IDBCreateCommand, (IUnknown **)&db_cmd);
+    if (SUCCEEDED(hr)) hr = IDBCreateCommand_CreateCommand(db_cmd, NULL, &BL_IID_ICommandText, (IUnknown **)&cmd_text);
+    if (SUCCEEDED(hr)) hr = ICommandText_SetCommandText(cmd_text, &BL_DBGUID_DEFAULT, sql);
+    if (SUCCEEDED(hr)) {
+        DBROWCOUNT affected = 0;
+        hr = ICommandText_Execute(cmd_text, NULL, &BL_IID_IRowset, NULL, &affected, (IUnknown **)&rowset);
+    }
+    if (SUCCEEDED(hr) && rowset) {
+        hr = IRowset_QueryInterface(rowset, &BL_IID_IAccessor, (void **)&accessor);
+    }
+    if (SUCCEEDED(hr) && accessor) {
+        DBBINDING binds[5];
+        memset(binds, 0, sizeof(binds));
+
+        binds[0].iOrdinal = 1;
+        binds[0].obValue = offsetof(FileSearchRow, name);
+        binds[0].obStatus = offsetof(FileSearchRow, name_status);
+        binds[0].cbMaxLen = sizeof(((FileSearchRow *)0)->name);
+        binds[0].dwPart = DBPART_VALUE | DBPART_STATUS;
+        binds[0].dwMemOwner = DBMEMOWNER_CLIENTOWNED;
+        binds[0].wType = DBTYPE_WSTR;
+
+        binds[1].iOrdinal = 2;
+        binds[1].obValue = offsetof(FileSearchRow, path);
+        binds[1].obStatus = offsetof(FileSearchRow, path_status);
+        binds[1].cbMaxLen = sizeof(((FileSearchRow *)0)->path);
+        binds[1].dwPart = DBPART_VALUE | DBPART_STATUS;
+        binds[1].dwMemOwner = DBMEMOWNER_CLIENTOWNED;
+        binds[1].wType = DBTYPE_WSTR;
+
+        binds[2].iOrdinal = 3;
+        binds[2].obValue = offsetof(FileSearchRow, folder);
+        binds[2].obStatus = offsetof(FileSearchRow, folder_status);
+        binds[2].cbMaxLen = sizeof(((FileSearchRow *)0)->folder);
+        binds[2].dwPart = DBPART_VALUE | DBPART_STATUS;
+        binds[2].dwMemOwner = DBMEMOWNER_CLIENTOWNED;
+        binds[2].wType = DBTYPE_WSTR;
+
+        binds[3].iOrdinal = 4;
+        binds[3].obValue = offsetof(FileSearchRow, size);
+        binds[3].obStatus = offsetof(FileSearchRow, size_status);
+        binds[3].cbMaxLen = sizeof(((FileSearchRow *)0)->size);
+        binds[3].dwPart = DBPART_VALUE | DBPART_STATUS;
+        binds[3].dwMemOwner = DBMEMOWNER_CLIENTOWNED;
+        binds[3].wType = DBTYPE_UI8;
+
+        binds[4].iOrdinal = 5;
+        binds[4].obValue = offsetof(FileSearchRow, type_text);
+        binds[4].obStatus = offsetof(FileSearchRow, type_status);
+        binds[4].cbMaxLen = sizeof(((FileSearchRow *)0)->type_text);
+        binds[4].dwPart = DBPART_VALUE | DBPART_STATUS;
+        binds[4].dwMemOwner = DBMEMOWNER_CLIENTOWNED;
+        binds[4].wType = DBTYPE_WSTR;
+
+        DBBINDSTATUS bstat[5] = {0};
+        hr = IAccessor_CreateAccessor(accessor, DBACCESSOR_ROWDATA, 5, binds,
+                                      sizeof(FileSearchRow), &hacc, bstat);
+    }
+
+    int emitted = 0;
+    if (SUCCEEDED(hr) && rowset && accessor && hacc != DB_NULL_HACCESSOR) {
+        HROW hrows[16];
+        for (int batch = 0; batch < 2 && *count < max_out && emitted < 24; batch++) {
+            HROW *prows = hrows;
+            DBCOUNTITEM got = 0;
+            HRESULT rh = IRowset_GetNextRows(rowset, DB_NULL_HCHAPTER, 0, 16, &got, &prows);
+            if (FAILED(rh) || got == 0) break;
+            for (DBCOUNTITEM i = 0; i < got && *count < max_out && emitted < 24; i++) {
+                FileSearchRow fr;
+                memset(&fr, 0, sizeof(fr));
+                if (FAILED(IRowset_GetData(rowset, prows[i], hacc, &fr))) continue;
+                if (fr.path_status != DBSTATUS_S_OK || !fr.path[0]) continue;
+                /* Reject UNC/network shares and drop stale/deleted index entries. */
+                if (!blaunch_files_is_local_path(fr.path, wcslen(fr.path))) continue;
+                if (GetFileAttributesW(fr.path) == INVALID_FILE_ATTRIBUTES) continue;
+
+                const wchar_t *name = (fr.name_status == DBSTATUS_S_OK && fr.name[0]) ? fr.name : fr.path;
+                const wchar_t *folder = (fr.folder_status == DBSTATUS_S_OK) ? fr.folder : L"";
+                const wchar_t *ty = (fr.type_status == DBSTATUS_S_OK) ? fr.type_text : L"";
+                uint64_t fsz = (fr.size_status == DBSTATUS_S_OK) ? fr.size : 0;
+
+                wchar_t sz_str[48] = {0};
+                format_file_size_w(fsz, sz_str, ARRAYSIZE(sz_str));
+
+                wchar_t sub[512] = {0};
+                size_t sp = 0;
+                if (folder[0]) append_w(sub, ARRAYSIZE(sub), &sp, folder);
+                if (sz_str[0]) {
+                    if (sp > 0) append_w(sub, ARRAYSIZE(sub), &sp, L" \x00B7 ");
+                    append_w(sub, ARRAYSIZE(sub), &sp, sz_str);
+                }
+                if (ty[0]) {
+                    if (sp > 0) append_w(sub, ARRAYSIZE(sub), &sp, L" \x00B7 ");
+                    append_w(sub, ARRAYSIZE(sub), &sp, ty);
+                }
+
+                PluginResult r;
+                memset(&r, 0, sizeof(r));
+                copy_w(r.title, ARRAYSIZE(r.title), name);
+                copy_w(r.subtitle, ARRAYSIZE(r.subtitle), sub[0] ? sub : fr.path);
+                copy_w(r.local_action, ARRAYSIZE(r.local_action), L"open_file");
+                copy_w(r.local_arg, ARRAYSIZE(r.local_arg), fr.path);
+                copy_w(r.context_data, ARRAYSIZE(r.context_data), fr.path);
+                copy_w(r.badge, ARRAYSIZE(r.badge), L"File");
+                r.score = 52000 - emitted * 20;
+                r.plugin_idx = plugin_idx;
+                push_result(out, max_out, count, &r);
+                emitted++;
+            }
+            IRowset_ReleaseRows(rowset, got, prows, NULL, NULL, NULL);
+        }
+    }
+
+    if (accessor && hacc != DB_NULL_HACCESSOR) IAccessor_ReleaseAccessor(accessor, hacc, NULL);
+    if (accessor) IAccessor_Release(accessor);
+    if (rowset) IRowset_Release(rowset);
+    if (cmd_text) ICommandText_Release(cmd_text);
+    if (db_cmd) IDBCreateCommand_Release(db_cmd);
+    if (db_sess) IDBCreateSession_Release(db_sess);
+    if (db_init) {
+        IDBInitialize_Uninitialize(db_init);
+        IDBInitialize_Release(db_init);
+    }
+    if (did_coinit) CoUninitialize();
 }
 
 bool plugins_query_sync(const wchar_t *raw_query, const wchar_t *fold_query,
@@ -1432,17 +1622,23 @@ bool plugins_query_sync(const wchar_t *raw_query, const wchar_t *fold_query,
             exclusive = true;
             if (wcscmp(snap[i].id, L"blaunch.calc") == 0) {
                 calc_handled = true;
-                query_calc(i, arg, true, out_results, max_out, &count);
+                query_blood_p1(i, L"blaunch.calc", arg, false, out_results, max_out, &count);
             } else if (wcscmp(snap[i].id, L"blaunch.web") == 0) {
-                query_web(i, arg, out_results, max_out, &count);
+                query_blood_p1_with_seed(i, L"blaunch.web", arg, false,
+                                         (uint64_t)(uint32_t)g_settings.search_engine,
+                                         out_results, max_out, &count);
             } else if (wcscmp(snap[i].id, L"blaunch.sys") == 0) {
-                query_sys(i, arg, out_results, max_out, &count);
+                query_blood_p1(i, L"blaunch.sys", arg, false, out_results, max_out, &count);
             } else if (wcscmp(snap[i].id, L"blaunch.win") == 0) {
                 query_win(i, arg, out_results, max_out, &count);
             } else if (wcscmp(snap[i].id, L"blaunch.clip") == 0) {
                 query_clip(i, arg, out_results, max_out, &count);
             } else if (wcscmp(snap[i].id, L"blaunch.self") == 0) {
                 query_self(i, arg, out_results, max_out, &count);
+            } else if (wcscmp(snap[i].id, L"blaunch.bookmarks") == 0) {
+                query_bookmarks_cached(i, arg, out_results, max_out, &count);
+            } else if (wcscmp(snap[i].id, L"blaunch.files") == 0) {
+                query_files_wsearch(i, arg, out_results, max_out, &count);
             } else if (is_blood_p1_id(snap[i].id, NULL)) {
                 query_blood_p1(i, snap[i].id, arg, false, out_results, max_out, &count);
             }
@@ -1453,7 +1649,7 @@ bool plugins_query_sync(const wchar_t *raw_query, const wchar_t *fold_query,
 
     /* Global calculator when enabled and no explicit keyword claimed the query */
     if (!exclusive && !calc_handled && calc_idx >= 0 && g_settings.calc_global) {
-        query_calc(calc_idx, raw_query, false, out_results, max_out, &count);
+        query_blood_p1(calc_idx, L"blaunch.calc", raw_query, true, out_results, max_out, &count);
     }
 
     /* Global smart triggers for pure-Blood 1P plugins (e.g. #hex, 100 km to mi, :fire) */
@@ -1619,6 +1815,7 @@ static DWORD WINAPI async_query_worker(LPVOID lp) {
     (void)lp;
     for (;;) {
         uint32_t my_gen = 0;
+        ULONGLONG queued_at = 0;
         wchar_t query[MAX_QUERY + 4];
         PluginInfo snap[MAX_PLUGINS];
         int n = 0;
@@ -1630,11 +1827,45 @@ static DWORD WINAPI async_query_worker(LPVOID lp) {
             return 0;
         }
         my_gen = s_pending_gen;
+        queued_at = s_pending_time_ms;
         copy_w(query, MAX_QUERY + 4, s_pending_query);
         s_has_pending = false;
         n = s_plugin_count;
         memcpy(snap, s_plugins, (size_t)n * sizeof(PluginInfo));
         LeaveCriticalSection(&s_lock);
+
+        /* Trailing debounce for async 3P plugin queries only. */
+        int delay_ms = blaunch_clamp_int(g_settings.query_delay_ms, 0, QUERY_DELAY_MAX);
+        if (delay_ms > 0) {
+            for (;;) {
+                if (InterlockedCompareExchange(&s_shutdown, 0, 0) != 0) {
+                    EnterCriticalSection(&s_lock);
+                    s_worker_running = false;
+                    LeaveCriticalSection(&s_lock);
+                    return 0;
+                }
+                if ((uint32_t)InterlockedCompareExchange(&s_latest_gen, 0, 0) != my_gen) {
+                    break;
+                }
+                ULONGLONG now = GetTickCount64();
+                ULONGLONG elapsed = (now >= queued_at) ? (now - queued_at) : (ULONGLONG)delay_ms;
+                if (elapsed >= (ULONGLONG)delay_ms) break;
+                ULONGLONG rem = (ULONGLONG)delay_ms - elapsed;
+                Sleep((DWORD)(rem > 10u ? 10u : rem));
+            }
+            if ((uint32_t)InterlockedCompareExchange(&s_latest_gen, 0, 0) != my_gen) {
+                continue;
+            }
+        }
+        if (InterlockedCompareExchange(&s_shutdown, 0, 0) != 0) {
+            EnterCriticalSection(&s_lock);
+            s_worker_running = false;
+            LeaveCriticalSection(&s_lock);
+            return 0;
+        }
+        if ((uint32_t)InterlockedCompareExchange(&s_latest_gen, 0, 0) != my_gen || !query[0]) {
+            continue;
+        }
 
         /* Determine if an explicit 3P keyword claimed this query */
         bool has_explicit_3p = false;
@@ -1682,20 +1913,22 @@ static DWORD WINAPI async_query_worker(LPVOID lp) {
             }
         }
 
-        if (InterlockedCompareExchange(&s_shutdown, 0, 0) == 0 &&
-            (uint32_t)InterlockedCompareExchange(&s_latest_gen, 0, 0) == my_gen) {
-            EnterCriticalSection(&s_lock);
+        EnterCriticalSection(&s_lock);
+        bool publish = (InterlockedCompareExchange(&s_shutdown, 0, 0) == 0 &&
+                        (uint32_t)InterlockedCompareExchange(&s_latest_gen, 0, 0) == my_gen);
+        HWND wnd = NULL;
+        if (publish) {
             s_async_gen = my_gen;
             s_async_count = rcount;
             if (rcount > 0) {
                 memcpy(s_async_results, results, (size_t)rcount * sizeof(PluginResult));
             }
-            HWND wnd = s_notify_wnd;
-            LeaveCriticalSection(&s_lock);
+            wnd = s_notify_wnd;
+        }
+        LeaveCriticalSection(&s_lock);
 
-            if (wnd && IsWindow(wnd)) {
-                PostMessageW(wnd, PLUGIN_RESULTS_READY, (WPARAM)my_gen, 0);
-            }
+        if (publish && wnd && IsWindow(wnd)) {
+            PostMessageW(wnd, PLUGIN_RESULTS_READY, (WPARAM)my_gen, 0);
         }
     }
 }
@@ -1703,41 +1936,54 @@ static DWORD WINAPI async_query_worker(LPVOID lp) {
 bool plugins_query_async(const wchar_t *raw_query, uint32_t query_gen) {
     if (!raw_query) return false;
     ensure_lock();
+    if (InterlockedCompareExchange(&s_shutdown, 0, 0) != 0) return false;
     InterlockedExchange(&s_latest_gen, (LONG)query_gen);
 
-    /* '?' plugin indicator is handled purely synchronously */
+    /* Empty/whitespace or '?' plugin indicator is handled purely synchronously */
     const wchar_t *qtrim = raw_query;
     while (*qtrim == L' ' || *qtrim == L'\t') qtrim++;
-    if (qtrim[0] == L'?') {
+    if (!qtrim[0] || qtrim[0] == L'?') {
         EnterCriticalSection(&s_lock);
         s_has_pending = false;
+        s_pending_gen = 0;
+        s_pending_query[0] = L'\0';
+        s_async_gen = 0;
         s_async_count = 0;
         LeaveCriticalSection(&s_lock);
         return false;
     }
 
-    /* Quick check whether any enabled supported 3P plugin could match */
+    /* Quick check whether any enabled supported 3P plugin could match, and
+     * avoid firing wildcard 3P plugins when an explicit 1P keyword owns the query. */
     bool any_eligible = false;
+    bool has_explicit_1p = false;
+    bool has_explicit_3p = false;
     EnterCriticalSection(&s_lock);
     for (int i = 0; i < s_plugin_count; i++) {
-        if (!s_plugins[i].enabled || s_plugins[i].kind != PLUGIN_KIND_THIRD_PARTY ||
-            !s_plugins[i].supported_runtime) {
-            continue;
-        }
+        if (!s_plugins[i].enabled) continue;
+        const wchar_t *kw = s_plugins[i].action_keyword;
+        bool is_wild = (!kw[0] || wcscmp(kw, L"*") == 0);
         const wchar_t *arg = NULL;
-        if (match_keyword_arg(raw_query, s_plugins[i].action_keyword, &arg)) {
+        if (!match_keyword_arg(raw_query, kw, &arg)) continue;
+        if (s_plugins[i].kind == PLUGIN_KIND_FIRST_PARTY) {
+            if (!is_wild) has_explicit_1p = true;
+        } else if (s_plugins[i].supported_runtime) {
             any_eligible = true;
-            break;
+            if (!is_wild) has_explicit_3p = true;
         }
     }
-    if (!any_eligible) {
+    if (!any_eligible || (has_explicit_1p && !has_explicit_3p)) {
         s_has_pending = false;
+        s_pending_gen = 0;
+        s_pending_query[0] = L'\0';
+        s_async_gen = 0;
         s_async_count = 0;
         LeaveCriticalSection(&s_lock);
         return false;
     }
 
     s_pending_gen = query_gen;
+    s_pending_time_ms = GetTickCount64();
     copy_w(s_pending_query, MAX_QUERY + 4, raw_query);
     s_has_pending = true;
     bool launched = true;
@@ -1751,11 +1997,25 @@ bool plugins_query_async(const wchar_t *raw_query, uint32_t query_gen) {
         if (!s_worker_thread) {
             s_worker_running = false;
             s_has_pending = false;
+            s_pending_gen = 0;
+            s_pending_query[0] = L'\0';
             launched = false;
         }
     }
     LeaveCriticalSection(&s_lock);
     return launched;
+}
+
+void plugins_cancel_async(uint32_t query_gen) {
+    ensure_lock();
+    InterlockedExchange(&s_latest_gen, (LONG)query_gen);
+    EnterCriticalSection(&s_lock);
+    s_has_pending = false;
+    s_pending_gen = 0;
+    s_pending_query[0] = L'\0';
+    s_async_gen = 0;
+    s_async_count = 0;
+    LeaveCriticalSection(&s_lock);
 }
 
 int plugins_take_async_results(uint32_t query_gen, PluginResult *out_results, int max_out) {
@@ -1890,6 +2150,22 @@ static bool invoke_action(int plugin_idx, const wchar_t *local_action, const wch
         if (wcscmp(local_action, L"open_url") == 0) {
             if (!local_arg || !local_arg[0]) return false;
             ShellExecuteW(NULL, L"open", local_arg, NULL, NULL, SW_SHOWNORMAL);
+            return true;
+        }
+        if (wcscmp(local_action, L"open_file") == 0) {
+            if (!local_arg || !local_arg[0]) return false;
+            ShellExecuteW(NULL, L"open", local_arg, NULL, NULL, SW_SHOWNORMAL);
+            return true;
+        }
+        if (wcscmp(local_action, L"open_containing_folder") == 0) {
+            if (!local_arg || !local_arg[0]) return false;
+            wchar_t sel_arg[1060];
+            fmt_w(sel_arg, ARRAYSIZE(sel_arg), L"/select,\"%ls\"", local_arg);
+            ShellExecuteW(NULL, L"open", L"explorer.exe", sel_arg, NULL, SW_SHOWNORMAL);
+            return true;
+        }
+        if (wcscmp(local_action, L"files_open_setup") == 0) {
+            ShellExecuteW(NULL, L"open", L"control.exe", L"srchadmin.dll", NULL, SW_SHOWNORMAL);
             return true;
         }
         if (wcscmp(local_action, L"sys_lock") == 0) {
@@ -2033,6 +2309,29 @@ int plugins_context_menu(const PluginResult *res, PluginContextAction *out_actio
         copy_w(a.local_action, 64, L"clip_copy");
         copy_w(a.local_arg, 1024, res->local_arg);
         out_actions[count++] = a;
+        return count;
+    }
+    if (wcscmp(res->local_action, L"open_file") == 0) {
+        PluginContextAction a;
+        memset(&a, 0, sizeof(a));
+        copy_w(a.title, 128, L"Open File");
+        copy_w(a.local_action, 64, L"open_file");
+        copy_w(a.local_arg, 1024, res->local_arg);
+        out_actions[count++] = a;
+        if (count < max_out) {
+            memset(&a, 0, sizeof(a));
+            copy_w(a.title, 128, L"Open Containing Folder");
+            copy_w(a.local_action, 64, L"open_containing_folder");
+            copy_w(a.local_arg, 1024, res->local_arg);
+            out_actions[count++] = a;
+        }
+        if (count < max_out) {
+            memset(&a, 0, sizeof(a));
+            copy_w(a.title, 128, L"Copy Path");
+            copy_w(a.local_action, 64, L"clip_copy");
+            copy_w(a.local_arg, 1024, res->local_arg);
+            out_actions[count++] = a;
+        }
         return count;
     }
     if (wcscmp(res->local_action, L"open_url") == 0) {
@@ -2218,34 +2517,20 @@ static bool run_powershell_cmd(const wchar_t *script, DWORD timeout_ms,
 }
 
 static bool find_plugin_manifest_root(const wchar_t *base_dir, wchar_t *out_root, size_t cap) {
-    wchar_t direct[1024];
-    join_path(direct, 1024, base_dir, L"plugin.json");
-    if (file_exists(direct)) {
-        copy_w(out_root, cap, base_dir);
-        return true;
-    }
-    /* Check single top-level subfolder (common in GitHub zipballs) */
-    wchar_t pattern[1024];
-    join_path(pattern, 1024, base_dir, L"*");
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(pattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    wchar_t only_sub[1024] = L"";
-    do {
-        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            join_path(only_sub, 1024, base_dir, fd.cFileName);
-            wchar_t sub_manifest[1024];
-            join_path(sub_manifest, 1024, only_sub, L"plugin.json");
-            if (file_exists(sub_manifest)) {
-                FindClose(h);
-                copy_w(out_root, cap, only_sub);
-                return true;
-            }
-        }
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-    return false;
+    if (!base_dir || !base_dir[0] || !out_root || cap == 0) return false;
+    int bl = 0;
+    char *b_u8 = wide_to_utf8(base_dir, &bl);
+    if (!b_u8 || bl <= 0) { free(b_u8); return false; }
+    char root_u8[2048] = {0};
+    int32_t ok = blaunch_find_plugin_manifest_root((const uint8_t *)b_u8, (size_t)bl,
+                                                   (uint8_t *)root_u8, sizeof(root_u8));
+    free(b_u8);
+    if (!ok || !root_u8[0]) return false;
+    wchar_t *wroot = utf8_to_wide(root_u8, (int)strlen(root_u8));
+    if (!wroot) return false;
+    copy_w(out_root, cap, wroot);
+    free(wroot);
+    return true;
 }
 
 bool plugins_install_local_folder(const wchar_t *folder_path, wchar_t *installed_id, size_t id_cap,
@@ -2386,36 +2671,14 @@ bool plugins_install_local_zip(const wchar_t *zip_path, wchar_t *installed_id, s
 static bool normalize_github_repo(const wchar_t *input, wchar_t *owner_repo, size_t or_cap,
                                   wchar_t *canonical_url, size_t url_cap) {
     if (!input || !input[0]) return false;
-    wchar_t buf[512];
-    copy_w(buf, 512, input);
-    wchar_t *t = trim_w(buf);
-    if (blaunch_valid_github_url(t, wcslen(t)) == 0) return false;
-
-    const wchar_t *p = t;
-    if (_wcsnicmp(p, L"https://github.com/", 19) == 0) p += 19;
-    else if (_wcsnicmp(p, L"http://github.com/", 18) == 0) p += 18;
-    else if (_wcsnicmp(p, L"github.com/", 11) == 0) p += 11;
-
-    wchar_t owner[128] = L"", repo[128] = L"";
-    const wchar_t *slash = wcschr(p, L'/');
-    if (!slash) return false;
-    size_t ol = (size_t)(slash - p);
-    if (ol == 0 || ol >= 128) return false;
-    memcpy(owner, p, ol * sizeof(wchar_t));
-    owner[ol] = L'\0';
-
-    const wchar_t *rstart = slash + 1;
-    size_t rl = wcscspn(rstart, L"/#?");
-    if (rl == 0 || rl >= 128) return false;
-    memcpy(repo, rstart, rl * sizeof(wchar_t));
-    repo[rl] = L'\0';
-    size_t rlen = wcslen(repo);
-    if (rlen > 4 && _wcsicmp(repo + rlen - 4, L".git") == 0) repo[rlen - 4] = L'\0';
-    if (!owner[0] || !repo[0]) return false;
-
-    fmt_w(owner_repo, or_cap, L"%ls/%ls", owner, repo);
-    fmt_w(canonical_url, url_cap, L"https://github.com/%ls/%ls", owner, repo);
-    return true;
+    int il = 0;
+    char *in_u8 = wide_to_utf8(input, &il);
+    if (!in_u8 || il <= 0) { free(in_u8); return false; }
+    int32_t ok = blaunch_normalize_github_repo((const uint8_t *)in_u8, (size_t)il,
+                                                 owner_repo, or_cap,
+                                                 canonical_url, url_cap);
+    free(in_u8);
+    return ok != 0;
 }
 
 bool plugins_install_from_github(const wchar_t *repo_or_url, wchar_t *installed_id, size_t id_cap,
@@ -2561,60 +2824,4 @@ bool plugins_remove_third_party(const wchar_t *id, wchar_t *err, size_t err_cap)
     return true;
 }
 
-/* -------------------------------------------------------------------------- */
-/* Custom JSON theme loader & importer                                        */
-/* -------------------------------------------------------------------------- */
-
-/* Custom JSON theme loading — parsing & validation run in Blood (src/themes.blood, std.json). */
-int themes_load_custom(Theme *out_themes, int max_themes, int base_id) {
-    if (!out_themes || max_themes <= 0) return 0;
-    wchar_t dir[1024];
-    get_themes_dir_effective(dir, 1024);
-    if (!dir[0] || !dir_exists(dir)) return 0;
-
-    wchar_t pattern[1024];
-    join_path(pattern, 1024, dir, L"*.json");
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(pattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) return 0;
-
-    int loaded = 0;
-    do {
-        if (loaded >= max_themes) break;
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-
-        wchar_t path[1024];
-        join_path(path, 1024, dir, fd.cFileName);
-        wchar_t *text = read_utf8_file(path, 128u * 1024u);
-        if (!text) continue;
-        int json_len = 0;
-        char *json_u8 = wide_to_utf8(text, &json_len);
-        free(text);
-        if (!json_u8 || json_len <= 0) { free(json_u8); continue; }
-
-        wchar_t stem[64];
-        copy_w(stem, 64, fd.cFileName);
-        wchar_t *dot = wcsrchr(stem, L'.');
-        if (dot) *dot = L'\0';
-        int stem_len = 0;
-        char *stem_u8 = wide_to_utf8(stem, &stem_len);
-
-        Theme t = {0};
-        uint32_t dark_accent[2] = {1, 0x004E34F0u};
-        int ok = blaunch_parse_theme_json((const uint8_t *)json_u8, (size_t)json_len,
-                                          (const uint8_t *)(stem_u8 ? stem_u8 : ""),
-                                          (size_t)(stem_u8 ? stem_len : 0),
-                                          t.key, 64, t.label, 64, dark_accent, 2);
-        free(json_u8);
-        free(stem_u8);
-        if (!ok) continue;
-
-        t.id = base_id + loaded;
-        t.is_dark = dark_accent[0] != 0;
-        t.is_custom = true;
-        t.accent = (COLORREF)dark_accent[1];
-        out_themes[loaded++] = t;
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-    return loaded;
-}
+/* Custom JSON theme loading & scanning moved to Blood (src/themes.blood). */

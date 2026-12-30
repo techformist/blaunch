@@ -6,6 +6,8 @@ namespace blaunch
 priv const P1_BM_MAX_DEPTH: u64 = 16u64
 priv const P1_BM_MAX_ENTRIES: u64 = 512u64
 priv const P1_BM_MAX_RESULTS: u64 = 24u64
+// Bound per-profile Bookmarks JSON reads so huge/corrupt files never stall queries.
+priv const P1_BM_MAX_FILE_BYTES: u64 = 4194304u64
 
 priv struct P1BmEntry {
     pub name: str
@@ -14,16 +16,8 @@ priv struct P1BmEntry {
     pub source: str
 }
 
-priv fn p1_bm_eq_ci(a: str, b: str) -> bool {
-    let ab = std.bytes.of_str(a)
-    let bb = std.bytes.of_str(b)
-    if ab.len() != bb.len() { return false }
-    for i in 0..ab.len() {
-        let ca = if ab[i] >= 65u8 && ab[i] <= 90u8 { ab[i] + 32u8 } else { ab[i] }
-        let cb = if bb[i] >= 65u8 && bb[i] <= 90u8 { bb[i] + 32u8 } else { bb[i] }
-        if ca != cb { return false }
-    }
-    true
+priv fn p1_bm_entry_cap(query: str) -> u64 {
+    if query.trim().is_empty() { P1_BM_MAX_RESULTS } else { P1_BM_MAX_ENTRIES }
 }
 
 priv fn p1_bm_is_http_url(url: str) -> bool {
@@ -75,9 +69,10 @@ priv fn p1_bm_walk_node(
     folder: str,
     source: str,
     depth: u64,
+    max_entries: u64,
     mut out: Vec<P1BmEntry>,
 ) {
-    if depth > P1_BM_MAX_DEPTH || out.len() >= P1_BM_MAX_ENTRIES { return }
+    if depth > P1_BM_MAX_DEPTH || out.len() >= max_entries { return }
 
     let node_type = ""
     let name = ""
@@ -94,13 +89,13 @@ priv fn p1_bm_walk_node(
             let fk = f.key_str()?
             let vc = f.value
             let vk = vc.kind()?
-            if p1_bm_eq_ci(fk, "type") && vk == .Str {
+            if std.text.eq_ignore_ascii_case(fk, "type") && vk == .Str {
                 node_type = vc.as_str()?
-            } else if p1_bm_eq_ci(fk, "name") && vk == .Str {
+            } else if std.text.eq_ignore_ascii_case(fk, "name") && vk == .Str {
                 name = vc.as_str()?
-            } else if p1_bm_eq_ci(fk, "url") && vk == .Str {
+            } else if std.text.eq_ignore_ascii_case(fk, "url") && vk == .Str {
                 url = vc.as_str()?
-            } else if p1_bm_eq_ci(fk, "children") && vk == .Array {
+            } else if std.text.eq_ignore_ascii_case(fk, "children") && vk == .Array {
                 has_children = true
             }
         }
@@ -113,7 +108,7 @@ priv fn p1_bm_walk_node(
     let kind_lower = p1_ascii_lower_str(node_type.trim())
     if kind_lower == "url" {
         let clean_url = url.trim()
-        if p1_bm_is_http_url(clean_url) && out.len() < P1_BM_MAX_ENTRIES {
+        if p1_bm_is_http_url(clean_url) && out.len() < max_entries {
             let clean_name = name.trim()
             let title = if clean_name.is_empty() { clean_url.clone() } else { clean_name }
             out.push(P1BmEntry {
@@ -126,7 +121,7 @@ priv fn p1_bm_walk_node(
         return
     }
 
-    if !has_children || depth >= P1_BM_MAX_DEPTH || out.len() >= P1_BM_MAX_ENTRIES {
+    if !has_children || depth >= P1_BM_MAX_DEPTH || out.len() >= max_entries {
         return
     }
 
@@ -145,17 +140,18 @@ priv fn p1_bm_walk_node(
         while true {
             let entry2 = mc2.next_field()?
             let .Some(f2) = entry2 else { break }
-            if p1_bm_eq_ci(f2.key_str()?, "children") && (f2.value.kind()?) == .Array {
+            if std.text.eq_ignore_ascii_case(f2.key_str()?, "children") && (f2.value.kind()?) == .Array {
                 let arr = f2.value
                 while true {
-                    if out.len() >= P1_BM_MAX_ENTRIES { break }
+                    if out.len() >= max_entries { break }
                     let elem = arr.next_elem()?
                     let .Some(ec) = elem else { break }
                     if (ec.kind()?) == .Object {
                         let child_raw = ec.raw()?
-                        p1_bm_walk_node(child_raw, next_folder, source, depth + 1u64, mut out)
+                        p1_bm_walk_node(child_raw, next_folder, source, depth + 1u64, max_entries, mut out)
                     }
                 }
+                break
             }
         }
         true
@@ -164,15 +160,33 @@ priv fn p1_bm_walk_node(
     }
 }
 
-priv fn p1_bm_collect_from_json(json_str: str, source_label: str, mut out: Vec<P1BmEntry>) {
-    if out.len() >= P1_BM_MAX_ENTRIES { return }
+priv fn p1_bm_collect_from_json_with_limit(
+    json_str: str,
+    source_label: str,
+    max_entries: u64,
+    max_bytes: u64,
+    mut out: Vec<P1BmEntry>,
+) {
+    if max_entries == 0u64 || out.len() >= max_entries { return }
+    if json_str.is_empty() || json_str.len() > max_bytes { return }
     let raw_all = std.bytes.of_str(json_str)
     let raw_view = raw_all.view_of()
+    if raw_view.len() > max_bytes { return }
     let start: u64 = if raw_view.len() >= 3u64 && raw_view[0] == 239u8 && raw_view[1] == 187u8 && raw_view[2] == 191u8 {
         3u64
     } else {
         0u64
     }
+    while start < raw_view.len() {
+        let ch = raw_view[start]
+        if ch == 32u8 || ch == 9u8 || ch == 13u8 || ch == 10u8 {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    // Fast pre-filter: valid Chromium Bookmarks files are JSON objects.
+    if start >= raw_view.len() || raw_view[start] != 123u8 { return }
     let slice = raw_view[start..raw_view.len()]
     let cur = std.json.Cursor.new(slice)
     let _ok = try {
@@ -181,26 +195,27 @@ priv fn p1_bm_collect_from_json(json_str: str, source_label: str, mut out: Vec<P
         while true {
             let entry = mc.next_field()?
             let .Some(f) = entry else { break }
-            if p1_bm_eq_ci(f.key_str()?, "roots") && (f.value.kind()?) == .Object {
+            if std.text.eq_ignore_ascii_case(f.key_str()?, "roots") && (f.value.kind()?) == .Object {
                 let rc = f.value
                 while true {
-                    if out.len() >= P1_BM_MAX_ENTRIES { break }
+                    if out.len() >= max_entries { break }
                     let re = rc.next_field()?
                     let .Some(rf) = re else { break }
                     let rk = rf.key_str()?
                     let rv = rf.value
                     if (rv.kind()?) != .Object { continue }
-                    if p1_bm_eq_ci(rk, "bookmark_bar") {
+                    if std.text.eq_ignore_ascii_case(rk, "bookmark_bar") {
                         let raw = rv.raw()?
-                        p1_bm_walk_node(raw, "Bookmarks Bar", source_label, 0u64, mut out)
-                    } else if p1_bm_eq_ci(rk, "other") {
+                        p1_bm_walk_node(raw, "Bookmarks Bar", source_label, 0u64, max_entries, mut out)
+                    } else if std.text.eq_ignore_ascii_case(rk, "other") {
                         let raw = rv.raw()?
-                        p1_bm_walk_node(raw, "Other Bookmarks", source_label, 0u64, mut out)
-                    } else if p1_bm_eq_ci(rk, "synced") {
+                        p1_bm_walk_node(raw, "Other Bookmarks", source_label, 0u64, max_entries, mut out)
+                    } else if std.text.eq_ignore_ascii_case(rk, "synced") {
                         let raw = rv.raw()?
-                        p1_bm_walk_node(raw, "Mobile Bookmarks", source_label, 0u64, mut out)
+                        p1_bm_walk_node(raw, "Mobile Bookmarks", source_label, 0u64, max_entries, mut out)
                     }
                 }
+                break
             }
         }
         true
@@ -263,23 +278,33 @@ priv fn p1_bm_rank_entries(entries: Vec<P1BmEntry>, query: str) -> Vec<P1Row> {
         } else {
             "${e.folder} · ${e.url}"
         }
-        out.push(p1_url_row(e.name.clone(), sub, e.source.clone(), e.url.clone(), best_score))
+        out.push(p1_url_row(
+            move P1RowText { title: e.name.clone(), subtitle: sub, badge: e.source.clone() },
+            move e.url.clone(),
+            best_score,
+        ))
     }
     out
 }
 
 priv fn p1_bm_read_file_opt(path: str) -> Option<str> needs { std.sys.Fs } {
     try {
-        .Some(std.sys.Fs.read_text(path)?)
+        let bytes = std.sys.Fs.read_regular_bounded(path, P1_BM_MAX_FILE_BYTES)?
+        if bytes.is_empty() {
+            .None
+        } else {
+            .Some(std.text.from_utf8_slice(bytes.view_of())?)
+        }
     } catch {
         std.sys.IoError { .. } => .None
         std.Malformed { .. } => .None
     }
 }
 
-pub fn p1_bookmarks_from_json(json_str: str, source_label: str, query: str) -> Vec<P1Row> {
+priv fn p1_bookmarks_from_json(json_str: str, source_label: str, query: str) -> Vec<P1Row> {
     let entries: Vec<P1BmEntry> = []
-    p1_bm_collect_from_json(json_str, source_label, mut entries)
+    let max_entries = p1_bm_entry_cap(query)
+    p1_bm_collect_from_json_with_limit(json_str, source_label, max_entries, P1_BM_MAX_FILE_BYTES, mut entries)
     p1_bm_rank_entries(entries, query)
 }
 
@@ -304,27 +329,29 @@ pub fn p1_bookmarks_query(arg: str) -> Vec<P1Row> needs { std.sys.Fs, std.sys.En
     let edge_path = p1_bm_join_win_path(local_appdata, "Microsoft\\Edge\\User Data\\Default\\Bookmarks")
     let brave_path = p1_bm_join_win_path(local_appdata, "BraveSoftware\\Brave-Browser\\User Data\\Default\\Bookmarks")
 
-    let chrome_opt = p1_bm_read_file_opt(chrome_path)
-    let edge_opt = p1_bm_read_file_opt(edge_path)
-    let brave_opt = p1_bm_read_file_opt(brave_path)
-
+    let max_entries = p1_bm_entry_cap(arg)
     let found_files: u64 = 0u64
-    let single_text = ""
-    let single_label = ""
-    if chrome_opt is .Some(t) {
+    let entries: Vec<P1BmEntry> = []
+
+    // Parse and release each profile file sequentially; empty queries stop reading once 24 rows are gathered.
+    let chrome_opt = p1_bm_read_file_opt(chrome_path)
+    if chrome_opt is .Some(text) {
         found_files += 1u64
-        single_text = t
-        single_label = "Chrome"
+        p1_bm_collect_from_json_with_limit(text, "Chrome", max_entries, P1_BM_MAX_FILE_BYTES, mut entries)
     }
-    if edge_opt is .Some(t) {
-        found_files += 1u64
-        single_text = t
-        single_label = "Edge"
+    if entries.len() < max_entries {
+        let edge_opt = p1_bm_read_file_opt(edge_path)
+        if edge_opt is .Some(text) {
+            found_files += 1u64
+            p1_bm_collect_from_json_with_limit(text, "Edge", max_entries, P1_BM_MAX_FILE_BYTES, mut entries)
+        }
     }
-    if brave_opt is .Some(t) {
-        found_files += 1u64
-        single_text = t
-        single_label = "Brave"
+    if entries.len() < max_entries {
+        let brave_opt = p1_bm_read_file_opt(brave_path)
+        if brave_opt is .Some(text) {
+            found_files += 1u64
+            p1_bm_collect_from_json_with_limit(text, "Brave", max_entries, P1_BM_MAX_FILE_BYTES, mut entries)
+        }
     }
 
     if found_files == 0u64 {
@@ -334,20 +361,110 @@ pub fn p1_bookmarks_query(arg: str) -> Vec<P1Row> needs { std.sys.Fs, std.sys.En
             "Bookmarks",
         )]
     }
-    if found_files == 1u64 {
-        return p1_bookmarks_from_json(single_text, single_label, arg)
-    }
-
-    let entries: Vec<P1BmEntry> = []
-    if chrome_opt is .Some(text) {
-        p1_bm_collect_from_json(text, "Chrome", mut entries)
-    }
-    if edge_opt is .Some(text) {
-        p1_bm_collect_from_json(text, "Edge", mut entries)
-    }
-    if brave_opt is .Some(text) {
-        p1_bm_collect_from_json(text, "Brave", mut entries)
-    }
 
     p1_bm_rank_entries(entries, arg)
+}
+
+// Packs parsed bookmark entries for native mtime+size-keyed caching:
+//   name \x1F url \x1F folder \x1F source \x1E
+priv fn p1_bm_pack_entries(entries: Vec<P1BmEntry>) -> str {
+    let b = std.bytes.Bytes.new()
+    for e in entries {
+        b.push_str(e.name.replace("\x1f", " ").replace("\x1e", " "))
+        b.push_byte(0x1Fu8)
+        b.push_str(e.url.replace("\x1f", " ").replace("\x1e", " "))
+        b.push_byte(0x1Fu8)
+        b.push_str(e.folder.replace("\x1f", " ").replace("\x1e", " "))
+        b.push_byte(0x1Fu8)
+        b.push_str(e.source.replace("\x1f", " ").replace("\x1e", " "))
+        b.push_byte(0x1Eu8)
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn p1_bm_unpack_entries(packed: str) -> Vec<P1BmEntry> {
+    let out: Vec<P1BmEntry> = []
+    if packed.is_empty() { return out }
+    let recs = packed.split("\x1e")
+    for rec in recs {
+        if rec.is_empty() { continue }
+        let fields = rec.split("\x1f")
+        if fields.len() < 4u64 { continue }
+        out.push(P1BmEntry {
+            name: fields[0u64].clone()
+            url: fields[1u64].clone()
+            folder: fields[2u64].clone()
+            source: fields[3u64].clone()
+        })
+    }
+    out
+}
+
+@export("blaunch_bm_parse_pack")
+pub fn bm_parse_pack_c(
+    json_u8: [u8],
+    source_u16: [u16],
+    mut out_packed_u16: [u16],
+) -> u32 {
+    if out_packed_u16.is_empty() || json_u8.is_empty() || json_u8.len() > P1_BM_MAX_FILE_BYTES {
+        if !out_packed_u16.is_empty() { out_packed_u16[0] = 0u16 }
+        return 0u32
+    }
+    let json_str = std.text.from_utf8_slice(json_u8) catch {
+        std.Malformed { .. } => {
+            out_packed_u16[0] = 0u16
+            return 0u32
+        }
+    }
+    let source = p1_disp_u16_to_str(source_u16)
+    let entries: Vec<P1BmEntry> = []
+    p1_bm_collect_from_json_with_limit(json_str, source, P1_BM_MAX_ENTRIES, P1_BM_MAX_FILE_BYTES, mut entries)
+    if entries.is_empty() {
+        out_packed_u16[0] = 0u16
+        return 0u32
+    }
+    let packed = p1_bm_pack_entries(entries)
+    let .Some(w) = p1_disp_push_u16(packed, mut out_packed_u16, 0u64, out_packed_u16.len() - 1u64) else {
+        out_packed_u16[0] = 0u16
+        return 0u32
+    }
+    out_packed_u16[w] = 0u16
+    w.to_u32()
+}
+
+@export("blaunch_bm_rank_packed")
+pub fn bm_rank_packed_c(
+    packed_u16: [u16],
+    query_u16: [u16],
+    mut out_text: [u16],
+    mut out_meta: [i32],
+) -> i32 {
+    if out_text.is_empty() || out_meta.len() < 3 { return 0 }
+    let packed = p1_disp_u16_to_str(packed_u16)
+    let query = p1_disp_u16_to_str(query_u16)
+    let entries = p1_bm_unpack_entries(packed)
+    let rows = p1_bm_rank_entries(entries, query)
+    let max_rows = std.num.min(out_meta.len() / 3, 32)
+    let limit = out_text.len() - 1u64
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    for r in rows {
+        if count >= max_rows { break }
+        let p = pos
+        let .Some(p1) = p1_disp_write_field(r.title, mut out_text, p, limit, 0x1Fu16) else { break }
+        let .Some(p2) = p1_disp_write_field(r.subtitle, mut out_text, p1, limit, 0x1Fu16) else { break }
+        let .Some(p3) = p1_disp_write_field(r.autocomplete, mut out_text, p2, limit, 0x1Fu16) else { break }
+        let .Some(p4) = p1_disp_write_field(r.local_action, mut out_text, p3, limit, 0x1Fu16) else { break }
+        let .Some(p5) = p1_disp_write_field(r.local_arg, mut out_text, p4, limit, 0x1Fu16) else { break }
+        let .Some(p6) = p1_disp_write_field(r.badge, mut out_text, p5, limit, 0x1Fu16) else { break }
+        let .Some(p7) = p1_disp_write_field(r.context_data, mut out_text, p6, limit, 0x1Eu16) else { break }
+        let mi = count * 3u64
+        out_meta[mi] = r.score
+        out_meta[mi + 1u64] = r.flags
+        out_meta[mi + 2u64] = r.swatch_rgb
+        pos = p7
+        count += 1u64
+    }
+    out_text[pos] = 0u16
+    count.to_i32()
 }

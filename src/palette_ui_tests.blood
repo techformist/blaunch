@@ -111,7 +111,7 @@ test "palette actions that return to search bar request query focus" {
     assert s.req_focus_query
     s.req_focus_query = false
 
-    // Escape closes actions, preview, and clears query before hiding.
+    // Escape closes actions and preview overlays; otherwise clears query and hides immediately.
     s.actions_open = true
     update_palette(mut s, PaletteMsg.Escape)
     assert !s.actions_open
@@ -129,11 +129,297 @@ test "palette actions that return to search bar request query focus" {
     s.query = "term"
     update_palette(mut s, PaletteMsg.Escape)
     assert s.query == ""
-    assert s.req_focus_query
-    assert !s.req_hide
-    s.req_focus_query = false
-
-    update_palette(mut s, PaletteMsg.Escape)
     assert s.req_hide
     assert !s.req_focus_query
+}
+
+test "palette F1 requests help tab and clears transient overlays" {
+    let s = PaletteState.with_demo_rows()
+    let w = ui.Scene.open<PaletteMsg>(64, 660.0, PaletteState.desired_height(s))
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+
+    s.actions_open = true
+    assert !s.req_open_help
+    assert !s.preview_open
+
+    w.input_with(mut s, ui.Input.Key { key: .F { n: 1u8 }, mods: ui.Mods {} }, draw_scoped, |mut st, move m, move c| {
+        update_palette(mut st, move m)
+        c
+    })
+    assert s.req_open_help
+    assert !s.actions_open
+    assert !s.preview_open
+}
+
+test "palette Ctrl+P toggles preview and adapts layout by width" {
+    let s = PaletteState.with_demo_rows()
+    s.palette_width = 660.0
+    let w = ui.Scene.open<PaletteMsg>(64, s.palette_width, PaletteState.desired_height(s))
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+
+    let target = ui.key("pal").child("pal_root").child("search_bar").child("pal_q")
+    ui.dispatch_with(
+        mut w,
+        mut s,
+        PaletteMsg.ClearQuery,
+        draw_scoped,
+        |mut _st, move _msg, move c| {
+            c.focus(target)
+            c
+        },
+    )
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+    assert !s.preview_open
+    let h_closed = PaletteState.desired_height(s)
+
+    // Ctrl+P ('p' = 112u32) toggles preview open; narrow width stacks below results.
+    w.input_with(mut s, ui.Input.Key { key: .Char { ch: 112u32 }, mods: ui.Mods { cmd: true } }, draw_scoped, |mut st, move m, move c| {
+        update_palette(mut st, move m)
+        c
+    })
+    assert s.preview_open
+    assert !uses_side_preview(s)
+    let h_stacked = PaletteState.desired_height(s)
+    assert h_stacked > h_closed
+
+    // Wide palette switches preview side-by-side without inflating vertical height.
+    s.palette_width = 780.0
+    assert uses_side_preview(s)
+    let h_side = PaletteState.desired_height(s)
+    assert h_side < h_stacked
+
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+
+    // Second Ctrl+P closes preview again without opening Help.
+    w.input_with(mut s, ui.Input.Key { key: .Char { ch: 112u32 }, mods: ui.Mods { cmd: true } }, draw_scoped, |mut st, move m, move c| {
+        update_palette(mut st, move m)
+        c
+    })
+    assert !s.preview_open
+    assert !s.req_open_help
+}
+
+test "palette Alt+1..9 quick launches matching row when search box is focused" {
+    let s = PaletteState.with_demo_rows()
+    let w = ui.Scene.open<PaletteMsg>(64, 660.0, PaletteState.desired_height(s))
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+
+    let target = ui.key("pal").child("pal_root").child("search_bar").child("pal_q")
+    ui.dispatch_with(
+        mut w,
+        mut s,
+        PaletteMsg.ClearQuery,
+        draw_scoped,
+        |mut _st, move _msg, move c| {
+            c.focus(target)
+            c
+        },
+    )
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+    assert w.focused() == target
+
+    // Alt+2 ('2' = 50u32) selects and executes index 1 regardless of single_click_launch.
+    s.single_click_launch = false
+    w.input_with(mut s, ui.Input.Key { key: .Char { ch: 50u32 }, mods: ui.Mods { opt: true } }, draw_scoped, |mut st, move m, move c| {
+        update_palette(mut st, move m)
+        c
+    })
+    assert s.selected == 1
+    assert s.pending_req is PaletteReq.Execute { idx: 1, as_admin: false }
+
+    // Out-of-bounds Alt+9 is safely ignored (demo has 5 rows).
+    s.pending_req = PaletteReq.None
+    w.input_with(mut s, ui.Input.Key { key: .Char { ch: 57u32 }, mods: ui.Mods { opt: true } }, draw_scoped, |mut st, move m, move c| {
+        update_palette(mut st, move m)
+        c
+    })
+    assert s.selected == 1
+    assert s.pending_req is PaletteReq.None
+}
+
+test "palette respects max_results limit when rendering rows" {
+    let s = PaletteState.new()
+    s.max_results = 6
+    let i: i32 = 0
+    while i < 12 {
+        s.rows.push(PaletteRow {
+            title: "App ${i}"
+            subtitle: ""
+            badge: "App"
+            initial: "A"
+            autocomplete: ""
+            expansion: ""
+            kind: blaunch.os.HIT_KIND_APP
+            flags: 0
+            swatch_rgb: 0u32
+            match_start: -1
+            match_len: 0
+        })
+        i = i + 1
+    }
+    let h6 = PaletteState.desired_height(s)
+    s.max_results = 9
+    let h9 = PaletteState.desired_height(s)
+    assert h9 > h6
+
+    let w = ui.Scene.open<PaletteMsg>(64, 660.0, h9)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+}
+
+test "palette header omits ? button while footer uses compact blended height" {
+    let s = PaletteState.with_demo_rows()
+    s.show_hints = false
+    let h_no_foot = PaletteState.desired_height(s)
+    s.show_hints = true
+    let h_foot = PaletteState.desired_height(s)
+    assert h_foot - h_no_foot == 28.0
+
+    let w = ui.Scene.open<PaletteMsg>(64, 660.0, h_foot)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+    let q_btn = ui.key("pal").child("pal_root").child("search_bar").child("sb_right").child("q_hint_btn")
+    assert w.rect_of(q_btn).is_none()
+
+    // Zero-query footer displays the unobtrusive Tools discovery hint.
+    let tools_hint = ui.key("pal").child("pal_root").child("pal_foot").child("tools_hint")
+    assert w.rect_of(tools_hint).is_some()
+
+    // Hint hides while typing a query or switching into Snippets mode.
+    s.query = "term"
+    let w_q = ui.Scene.open<PaletteMsg>(64, 660.0, PaletteState.desired_height(s))
+    let _ = w_q.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+    assert w_q.rect_of(tools_hint).is_none()
+
+    s.query = ""
+    s.snippets_mode = true
+    let w_sn = ui.Scene.open<PaletteMsg>(64, 660.0, PaletteState.desired_height(s))
+    let _ = w_sn.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+    assert w_sn.rect_of(tools_hint).is_none()
+}
+
+test "palette distinguishes calculator errors from copyable results" {
+    let s = PaletteState.new()
+    s.show_result_numbers = true
+    s.rows.push(PaletteRow {
+        title: "Cannot divide by zero"
+        subtitle: "Expression: 8 / 0"
+        badge: "Calc"
+        initial: "="
+        autocomplete: ""
+        expansion: ""
+        kind: blaunch.os.HIT_KIND_PLUGIN
+        flags: blaunch.os.HIT_FLAG_NOOP | blaunch.os.HIT_FLAG_CALC_HERO
+        swatch_rgb: 0u32
+        match_start: -1
+        match_len: 0
+    })
+    assert is_noop_row(s.rows[0u64])
+    assert is_error_noop_row(s.rows[0u64])
+
+    let w = ui.Scene.open<PaletteMsg>(64, 660.0, PaletteState.desired_height(s))
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+    let hero_copy = ui.key("pal").child("pal_root").child("res_scroll").child("calc_hero").child("ch_copy")
+    let hero_err = ui.key("pal").child("pal_root").child("res_scroll").child("calc_hero").child("ch_err")
+    assert w.rect_of(hero_copy).is_none()
+    assert w.rect_of(hero_err).is_some()
+
+    // Regular error row (as produced by p1_core divide-by-zero) renders cleanly without Alt+1.
+    s.rows[0u64].flags = blaunch.os.HIT_FLAG_NOOP
+    let w_row = ui.Scene.open<PaletteMsg>(64, 660.0, PaletteState.desired_height(s))
+    let _ = w_row.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+
+    // Valid calc hero displays Enter Copy hint.
+    s.rows[0u64].title = "70"
+    s.rows[0u64].subtitle = "(12 + 8) * 3.5"
+    s.rows[0u64].flags = blaunch.os.HIT_FLAG_CALC_HERO
+    assert !is_noop_row(s.rows[0u64])
+    assert !is_error_noop_row(s.rows[0u64])
+    let w_ok = ui.Scene.open<PaletteMsg>(64, 660.0, PaletteState.desired_height(s))
+    let _ = w_ok.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+    assert w_ok.rect_of(hero_copy).is_some()
+    assert w_ok.rect_of(hero_err).is_none()
+}
+
+test "palette empty state is mode-specific and actions adapt copy labels" {
+    let s = PaletteState.new()
+    s.snippets_mode = true
+    s.query = ";missing"
+    let h_snip = PaletteState.desired_height(s)
+    s.snippets_mode = false
+    let h_app = PaletteState.desired_height(s)
+    assert h_snip > h_app
+
+    let w = ui.Scene.open<PaletteMsg>(64, 660.0, h_snip)
+    let sh = ui.FakeShell {}
+    let lib_btn = ui.key("pal").child("pal_root").child("empty").child("e_lib")
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+    assert w.rect_of(lib_btn).is_none()
+
+    s.snippets_mode = true
+    let w_sn = ui.Scene.open<PaletteMsg>(64, 660.0, h_snip)
+    let _ = w_sn.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+    assert w_sn.rect_of(lib_btn).is_some()
+
+    update_palette(mut s, PaletteMsg.OpenManager)
+    assert s.req_open_manager
+
+    // Actions drawer renders context-aware copy labels for App, Command, Snippet, and Error rows.
+    s.snippets_mode = false
+    s.actions_open = true
+    let a_open = ui.key("pal").child("pal_root").child("act_drawer").child("act_scroll").child("a_open")
+    let a_copy = ui.key("pal").child("pal_root").child("act_drawer").child("act_scroll").child("a_copy")
+    let a_copy_t = ui.key("pal").child("pal_root").child("act_drawer").child("act_scroll").child("a_copy_t")
+
+    // App row: Open + Copy name + Copy path
+    s.rows.push(PaletteRow {
+        title: "Notepad"
+        subtitle: "Text editor"
+        badge: "App"
+        initial: "N"
+        autocomplete: ""
+        expansion: ""
+        kind: blaunch.os.HIT_KIND_APP
+        flags: blaunch.os.HIT_FLAG_CAN_ADMIN
+        swatch_rgb: 0u32
+        match_start: -1
+        match_len: 0
+    })
+    let w_app = ui.Scene.open<PaletteMsg>(64, 660.0, h_snip)
+    let _ = w_app.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+    assert w_app.rect_of(a_open).is_some()
+    assert w_app.rect_of(a_copy).is_some()
+    assert w_app.rect_of(a_copy_t).is_some()
+
+    // Command row: Open + Copy target only
+    s.rows[0u64].kind = blaunch.os.HIT_KIND_COMMAND
+    let w_cmd = ui.Scene.open<PaletteMsg>(64, 660.0, h_snip)
+    let _ = w_cmd.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+    assert w_cmd.rect_of(a_open).is_some()
+    assert w_cmd.rect_of(a_copy).is_none()
+    assert w_cmd.rect_of(a_copy_t).is_some()
+
+    // Snippet row: Open + Copy expansion only
+    s.rows[0u64].kind = blaunch.os.HIT_KIND_SNIPPET
+    s.rows[0u64].expansion = "Thank you!"
+    let w_sp = ui.Scene.open<PaletteMsg>(64, 660.0, h_snip)
+    let _ = w_sp.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+    assert w_sp.rect_of(a_open).is_some()
+    assert w_sp.rect_of(a_copy).is_some()
+    assert w_sp.rect_of(a_copy_t).is_none()
+
+    // Error NOOP row: hides Open, shows Copy error only
+    s.rows[0u64].kind = blaunch.os.HIT_KIND_PLUGIN
+    s.rows[0u64].expansion = ""
+    s.rows[0u64].title = "Cannot divide by zero"
+    s.rows[0u64].flags = blaunch.os.HIT_FLAG_NOOP
+    let w_er = ui.Scene.open<PaletteMsg>(64, 660.0, h_snip)
+    let _ = w_er.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+    assert w_er.rect_of(a_open).is_none()
+    assert w_er.rect_of(a_copy).is_some()
+    assert w_er.rect_of(a_copy_t).is_none()
 }

@@ -570,23 +570,27 @@ priv fn p1_color_build_rows(c: P1ColorParsed) -> Vec<P1Row> {
     }
 
     [
-        p1_color_row(hex_up.clone(), hex_sub, "HEX", hex_up, rgb_i32, 56000),
-        p1_color_row(rgb_str.clone(), rgb_sub, "RGB", rgb_str, rgb_i32, 55000),
-        p1_color_row(hsl_str.clone(), "HSL color • Enter to copy", "HSL", hsl_str, rgb_i32, 54000),
-        p1_color_row(norm_str.clone(), "Normalized float • --color: $hex_lo;", "CSS", norm_str, rgb_i32, 53000),
+        p1_color_row(move P1RowText { title: hex_up.clone(), subtitle: hex_sub, badge: "HEX" }, move hex_up, rgb_i32, 56000),
+        p1_color_row(move P1RowText { title: rgb_str.clone(), subtitle: rgb_sub, badge: "RGB" }, move rgb_str, rgb_i32, 55000),
+        p1_color_row(move P1RowText { title: hsl_str.clone(), subtitle: "HSL color • Enter to copy", badge: "HSL" }, move hsl_str, rgb_i32, 54000),
+        p1_color_row(move P1RowText { title: norm_str.clone(), subtitle: "Normalized float • --color: $hex_lo;", badge: "CSS" }, move norm_str, rgb_i32, 53000),
         p1_color_row(
-            "White ${cw_str}:1 • Black ${cb_str}:1",
-            "WCAG contrast — White: $w_lbl, Black: $b_lbl",
-            "WCAG",
-            best_copy,
+            move P1RowText {
+                title: "White ${cw_str}:1 • Black ${cb_str}:1",
+                subtitle: "WCAG contrast — White: $w_lbl, Black: $b_lbl",
+                badge: "WCAG",
+            },
+            move best_copy,
             rgb_i32,
             52000,
         ),
         p1_color_row(
-            inv_hex.clone(),
-            "Inverted / complementary • rgb($ir, $ig, $ib)",
-            "INV",
-            inv_hex,
+            move P1RowText {
+                title: inv_hex.clone(),
+                subtitle: "Inverted / complementary • rgb($ir, $ig, $ib)",
+                badge: "INV",
+            },
+            move inv_hex,
             inv_rgb,
             51000,
         ),
@@ -610,10 +614,12 @@ priv fn p1_color_palette_rows(filter: str) -> Vec<P1Row> {
             let hex_up = p1_color_fmt_hex(r, g, b, true)
             let rgb_i32 = p1_color_rgb_i32(r, g, b)
             rows.push(p1_color_row(
-                "$name  $hex_up",
-                "rgb($r, $g, $b) • Enter to copy $hex_up",
-                "COLOR",
-                hex_up,
+                move P1RowText {
+                    title: "$name  $hex_up",
+                    subtitle: "rgb($r, $g, $b) • Enter to copy $hex_up",
+                    badge: "COLOR",
+                },
+                move hex_up,
                 rgb_i32,
                 score,
             ))

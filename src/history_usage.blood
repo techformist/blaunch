@@ -61,25 +61,11 @@ pub fn unescape_tsv_field(s: str) -> Option<str> {
 }
 
 priv fn to_lower_str_ascii(s: str) -> str {
-    let bytes = std.bytes.of_str(s)
-    let out = std.bytes.Bytes.new()
-    for i in 0..bytes.len() {
-        let b = bytes[i]
-        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
-    }
-    std.text.from_utf8_lossy(out.view_of())
+    std.text.ascii_lower_str(s)
 }
 
 priv fn eq_str_ci(a: str, b: str) -> bool {
-    let ab = std.bytes.of_str(a)
-    let bb = std.bytes.of_str(b)
-    if ab.len() != bb.len() { return false }
-    for i in 0..ab.len() {
-        let ca = if ab[i] >= 65u8 && ab[i] <= 90u8 { ab[i] + 32u8 } else { ab[i] }
-        let cb = if bb[i] >= 65u8 && bb[i] <= 90u8 { bb[i] + 32u8 } else { bb[i] }
-        if ca != cb { return false }
-    }
-    true
+    std.text.eq_ignore_ascii_case(a, b)
 }
 
 pub fn parse_history_tsv(text: str) -> Vec<str> {
@@ -293,23 +279,44 @@ pub fn usage_clear_file_c(path_u8: [u8]) -> i32 {
     if ok { 1 } else { 0 }
 }
 
-@export("blaunch_parse_usage_line")
-pub fn parse_usage_line_c(line_u8: [u8], mut key_out: [u8], mut out_vals: [i64]) -> i32 {
-    let line = std.text.from_utf8_lossy(line_u8)
-    let entries = parse_usage_tsv(line)
-    if entries.is_empty() { return 0 }
-    let e = entries[0]
-    let kb = std.bytes.of_str(e.key)
-    let n = std.num.min(kb.len(), if key_out.is_empty() { 0u64 } else { key_out.len() - 1u64 })
-    for i in 0..n {
-        key_out[i] = kb[i]
+// Loads, parses, deduplicates, and caps usage.tsv via Blood std.sys.Fs.
+// Packs records as `key\x1Flaunches\x1Flast_ts\x1E` UTF-8 bytes into `out_u8`.
+// Returns number of records packed.
+@export("blaunch_load_usage_file")
+pub fn load_usage_file_c(path_u8: [u8], mut out_u8: [u8]) -> i32 {
+    if out_u8.is_empty() { return 0 }
+    out_u8[0] = 0u8
+    let path = std.text.from_utf8_lossy(path_u8)
+    let text_opt: Option<str> = provide { std.sys.SystemFs } {
+        let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return 0 }
+        if !exists { return 0 }
+        let bytes = std.sys.Fs.read_regular_bounded(path, 524288u64) catch {
+            std.sys.IoError { .. } => return 0
+        }
+        let s = std.text.from_utf8_slice(bytes.view_of()) catch {
+            std.Malformed { .. } => return 0
+        }
+        .Some(s)
     }
-    if !key_out.is_empty() {
-        key_out[n] = 0u8
+    let .Some(text) = text_opt else { return 0 }
+    let entries = parse_usage_tsv(text)
+    let b = std.bytes.Bytes.new()
+    let written: i32 = 0
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let row = std.bytes.Bytes.new()
+        row.push_str(e.key)
+        row.push_byte(0x1Fu8)
+        row.push_i64(e.launches.to_i64())
+        row.push_byte(0x1Fu8)
+        row.push_i64(e.last_ts)
+        row.push_byte(0x1Eu8)
+        if b.len() + row.len() >= out_u8.len() { break }
+        b.push_bytes(row.view_of())
+        written = written + 1
     }
-    if out_vals.len() >= 2u64 {
-        out_vals[0] = e.launches.to_i64()
-        out_vals[1] = e.last_ts
-    }
-    n.to_i32()
+    let bv = b.view_of()
+    for i in 0..bv.len() { out_u8[i] = bv[i] }
+    out_u8[bv.len()] = 0u8
+    written
 }

@@ -168,3 +168,51 @@ test "p1_units strictly returns empty on global non-matches" {
     assert p1_units_query("50%", true).is_empty()
     assert p1_units_query("2024", true).is_empty()
 }
+
+test "p1_units formats titles with sensible default precision while preserving full copy value" {
+    let km_mi = p1_units_query("100 km to mi", true)
+    assert !km_mi.is_empty()
+    assert km_mi[0].title == "62.1371 mi"
+    assert km_mi[0].subtitle == "100 km = 62.1371192237 mi"
+    assert km_mi[0].local_arg == "62.1371192237"
+
+    let f2c = p1_units_query("72 f to c", true)
+    assert !f2c.is_empty()
+    assert f2c[0].title == "22.2222 °C"
+    assert f2c[0].subtitle == "72 °F = 22.2222222222 °C"
+    assert f2c[0].local_arg == "22.2222222222"
+
+    // Half-up rounding at 4th fractional digit (2384.185791... -> 2384.1858)
+    let data = p1_units_query("2.5 gb to mib", true)
+    assert !data.is_empty()
+    assert data[0].title == "2384.1858 MiB"
+    p1_units_assert_close(data[0].local_arg, 2384.185791, 0.001)
+
+    // Trailing zeros stripped and exact integers stay clean
+    let exact = p1_units_query("12 in to cm", true)
+    assert exact[0].title == "30.48 cm"
+    assert exact[0].subtitle == "12 in = 30.48 cm"
+    assert exact[0].local_arg == "30.48"
+
+    let compact = p1_units_query("5ft to m", false)
+    assert compact[0].title == "1.524 m"
+    assert compact[0].local_arg == "1.524"
+
+    let zero_c = p1_units_query("273.15 k to c", false)
+    assert zero_c[0].title == "0 °C"
+    assert zero_c[0].local_arg == "0"
+
+    let cup = p1_units_query("8 fl oz to cup", true)
+    assert cup[0].title == "1 cup"
+
+    // Tiny magnitudes (< 0.01) preserve significant digits instead of rounding to 0
+    let tiny = p1_units_query("1 mm to km", true)
+    assert !tiny.is_empty()
+    assert tiny[0].title == "0.000001 km"
+    assert tiny[0].local_arg == "0.000001"
+
+    let tiny_mi = p1_units_query("1 mm to mi", true)
+    assert !tiny_mi.is_empty()
+    assert tiny_mi[0].title != "0 mi"
+    assert tiny_mi[0].title.starts_with("0.000000621")
+}

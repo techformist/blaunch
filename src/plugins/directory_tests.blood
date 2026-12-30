@@ -1,0 +1,59 @@
+namespace blaunch
+
+priv fn dir_test_u16(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for ch in s.chars() {
+        if ch <= 0xFFFFu32 {
+            out.push(ch.to_u16())
+        } else {
+            let u = ch - 0x10000u32
+            out.push((0xD800u32 + (u / 1024u32)).to_u16())
+            out.push((0xDC00u32 + (u % 1024u32)).to_u16())
+        }
+    }
+    out
+}
+
+test "curated_plugins directory entries are valid HTTPS GitHub repos" {
+    let all = curated_plugins()
+    assert all.len() >= 5u64
+    for p in all {
+        assert !p.id.is_empty()
+        assert !p.name.is_empty()
+        assert !p.publisher.is_empty()
+        assert p.url.starts_with("https://github.com/")
+        assert p.repo.contains("/")
+        let u16 = dir_test_u16(p.url)
+        assert valid_github_url_impl(u16.view_of()) == 1
+    }
+}
+
+test "filter_curated_plugins matches name, category, publisher, and runtime" {
+    let all = filter_curated_plugins("")
+    assert all.len() == curated_plugins().len()
+    let py = filter_curated_plugins("python")
+    assert !py.is_empty()
+    assert py[0].name == "Hello World Python"
+    let notes = filter_curated_plugins("notes")
+    assert notes.len() == 2u64
+    assert filter_curated_plugins("zzzznonexistent").is_empty()
+}
+
+test "plugin_try_query and keyword_collision_with cover built-ins and collisions" {
+    assert plugin_try_query("blaunch.calc", "=") == "= (12 + 8) * 3.5"
+    assert plugin_try_query("blaunch.files", "file") == "file "
+    assert plugin_try_query("custom.ext", "gh") == "gh "
+    assert plugin_try_query("custom.glob", "*") == ""
+    assert plugin_example_hint("blaunch.units", "conv") == "Try: 100 km to mi"
+
+    let ids: Vec<str> = ["a", "b", "c"]
+    let names: Vec<str> = ["Alpha", "Beta", "Gamma"]
+    let kws: Vec<str> = ["=", "=", "*"]
+    let en: Vec<bool> = [true, true, true]
+    let col = keyword_collision_with(ids, names, kws, en, 0u64)
+    assert col is .Some(n) && n == "Beta"
+    assert keyword_collision_with(ids, names, kws, en, 2u64).is_none()
+
+    let en2: Vec<bool> = [true, false, true]
+    assert keyword_collision_with(ids, names, kws, en2, 0u64).is_none()
+}

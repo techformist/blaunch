@@ -1,0 +1,148 @@
+namespace blaunch
+
+test "settings.ini format/parse round-trips all fields, clamps, and ignores unknown keys" {
+    let s = default_settings_data()
+    s.theme_key = "nord"
+    s.ints[SI_THEME] = 3
+    s.ints[SI_MAX_RESULTS] = 10
+    s.ints[SI_WINDOW_WIDTH] = 740
+    s.ints[SI_POSITION_MODE] = 8
+    s.ints[SI_LAST_X] = 120
+    s.ints[SI_LAST_Y] = 240
+    s.ints[SI_QUERY_DELAY_MS] = 150
+    s.ints[SI_SHOW_BADGES] = 1
+    s.ints[SI_SHOW_RESULT_NUMBERS] = 1
+    s.ints[SI_SEARCH_ENGINE] = 1
+    s.ints[SI_SNIPPET_TRIGGER_MODE] = 4
+    s.ints[SI_GAME_MODE] = 1
+    s.excluded_apps = "KeePass.exe, 1Password.exe"
+
+    let ini = format_settings_ini(s)
+    ini.push("future_unknown_key=42\r\n")
+    ini.push("[section]\r\n")
+    ini.push("max_results=999\r\n")
+    ini.push("window_width=100\r\n")
+    ini.push("query_delay_ms=999\r\n")
+
+    let parsed = parse_settings_ini(ini)
+    assert parsed.theme_key == "nord"
+    assert parsed.ints[SI_THEME] == 3
+    assert parsed.ints[SI_MAX_RESULTS] == 12
+    assert parsed.ints[SI_WINDOW_WIDTH] == 520
+    assert parsed.ints[SI_POSITION_MODE] == 8
+    assert parsed.ints[SI_LAST_X] == 120
+    assert parsed.ints[SI_LAST_Y] == 240
+    assert parsed.ints[SI_QUERY_DELAY_MS] == 300
+    assert parsed.ints[SI_SHOW_BADGES] == 1
+    assert parsed.ints[SI_SHOW_RESULT_NUMBERS] == 1
+    assert parsed.ints[SI_SEARCH_ENGINE] == 1
+    assert parsed.ints[SI_SNIPPET_TRIGGER_MODE] == 4
+    assert parsed.ints[SI_GAME_MODE] == 1
+    assert parsed.excluded_apps == "KeePass.exe, 1Password.exe"
+}
+
+test "shortcuts.ini format/parse handles valid launcher and ignores legacy snippets" {
+    let text = format_shortcuts_ini(MOD_SHIFT, VK_ESCAPE)
+    let .Some((mods, vk)) = parse_shortcuts_ini(text) else {
+        assert false
+        return
+    }
+    assert mods == MOD_SHIFT
+    assert vk == VK_ESCAPE
+
+    // Legacy snippets= is ignored cleanly
+    let legacy = "# comment\r\nlauncher=Alt+Space\r\nsnippets=Ctrl+Alt+E\r\n"
+    let .Some((m2, v2)) = parse_shortcuts_ini(legacy) else {
+        assert false
+        return
+    }
+    assert m2 == MOD_ALT
+    assert v2 == VK_SPACE
+
+    // Unknown/duplicate/missing launcher rejected
+    assert parse_shortcuts_ini("unknown=Alt+Space\r\n") is .None
+    assert parse_shortcuts_ini("launcher=Alt+Space\r\nlauncher=Ctrl+Space\r\n") is .None
+    assert parse_shortcuts_ini("snippets=Ctrl+Alt+E\r\n") is .None
+}
+
+test "commands.tsv and snippets.tsv parse, sort, reject duplicates, and pack round-trip" {
+    let cmds_in = "# comment\r\nZeta\thttps://example.com\t--flag\\t1\r\nAlpha\tC:\\\\Tools\\\\a.exe\r\n"
+    let (ok, bad, cmds) = parse_commands_tsv(cmds_in)
+    assert ok
+    assert bad == 0u32
+    assert cmds.len() == 2u64
+    assert cmds[0].name == "Alpha"
+    assert cmds[0].target == "C:\\Tools\\a.exe"
+    assert cmds[0].args == ""
+    assert cmds[1].name == "Zeta"
+    assert cmds[1].args == "--flag\t1"
+
+    let c_pack = pack_commands(cmds.view_of())
+    let .Some(c_unpacked) = unpack_commands(c_pack.view_of()) else {
+        assert false
+        return
+    }
+    assert c_unpacked.len() == 2u64
+    assert c_unpacked[0].name == "Alpha"
+    assert c_unpacked[1].args == "--flag\t1"
+
+    let c_ser = format_commands_tsv(cmds.view_of())
+    let (ok2, _, cmds2) = parse_commands_tsv(c_ser)
+    assert ok2
+    assert cmds2.len() == 2u64
+    assert cmds2[1].args == "--flag\t1"
+
+    // Duplicate rejected with 1-based line number
+    let (dup_ok, dup_line, _) = parse_commands_tsv("One\thttp://a\r\none\thttp://b\r\n")
+    assert !dup_ok
+    assert dup_line == 2u32
+
+    // Snippets parse/sort/pack/format
+    let snips_in = "# comment\r\n;sig\tBest,\\nTeam\r\n;brb\tBe right back.\r\n"
+    let (sok, sbad, snips) = parse_snippets_tsv(snips_in)
+    assert sok
+    assert sbad == 0u32
+    assert snips.len() == 2u64
+    assert snips[0].trigger == ";brb"
+    assert snips[1].expansion == "Best,\nTeam"
+
+    let s_pack = pack_snippets(snips.view_of())
+    let .Some(s_unpacked) = unpack_snippets(s_pack.view_of()) else {
+        assert false
+        return
+    }
+    assert s_unpacked.len() == 2u64
+    assert s_unpacked[1].expansion == "Best,\nTeam"
+
+    let s_ser = format_snippets_tsv(snips.view_of())
+    let (sok2, _, snips2) = parse_snippets_tsv(s_ser)
+    assert sok2
+    assert snips2.len() == 2u64
+
+    // Invalid trigger rejected with line number
+    let (t_ok, t_line, _) = parse_snippets_tsv("noslash\thello\r\n")
+    assert !t_ok
+    assert t_line == 1u32
+}
+
+test "seed_config_dir creates subdirs and default files without overwriting existing data" {
+    provide { std.sys.MemFs } {
+        let dir = "cfg"
+        assert seed_config_dir(dir)
+        assert std.sys.Fs.exists("cfg/plugins") catch { std.sys.IoError { .. } => false }
+        assert std.sys.Fs.exists("cfg/plugin-data") catch { std.sys.IoError { .. } => false }
+        assert std.sys.Fs.exists("cfg/themes") catch { std.sys.IoError { .. } => false }
+        assert std.sys.Fs.exists("cfg/settings.ini") catch { std.sys.IoError { .. } => false }
+        assert std.sys.Fs.exists("cfg/shortcuts.ini") catch { std.sys.IoError { .. } => false }
+        assert std.sys.Fs.exists("cfg/commands.tsv") catch { std.sys.IoError { .. } => false }
+        assert std.sys.Fs.exists("cfg/snippets.tsv") catch { std.sys.IoError { .. } => false }
+        assert std.sys.Fs.exists("cfg/plugins.ini") catch { std.sys.IoError { .. } => false }
+
+        // User edit must survive a second seed call
+        let custom = std.bytes.of_str("theme=nord\r\n")
+        std.sys.Fs.write_atomic("cfg/settings.ini", custom.view_of())?
+        assert seed_config_dir(dir)
+        let kept = std.sys.Fs.read_text("cfg/settings.ini")?
+        assert kept == "theme=nord\r\n"
+    }
+}

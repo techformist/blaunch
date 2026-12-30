@@ -4,17 +4,6 @@ namespace blaunch
 // RFC 3986 percent-encoding, calculator number formatting, preview collapsing,
 // word counting, and clipboard text transformations.
 
-priv fn hex_digit_upper(n: u8) -> u16 {
-    if n < 10u8 { (48u8 + n).to_u16() } else { (55u8 + n).to_u16() }
-}
-
-priv fn is_url_unreserved(b: u8) -> bool {
-    (b >= 65u8 && b <= 90u8) ||
-    (b >= 97u8 && b <= 122u8) ||
-    (b >= 48u8 && b <= 57u8) ||
-    b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
-}
-
 priv fn is_ws_u16(c: u16) -> bool {
     c == 32u16 || c == 9u16 || c == 13u16 || c == 10u16
 }
@@ -52,25 +41,15 @@ priv fn u16_to_str_lossy(s: [u16]) -> str {
     std.text.from_utf8_lossy(bytes.view_of())
 }
 
-@export("blaunch_url_encode_utf8")
 pub fn url_encode_utf8_c(src: [u16], mut out: [u16]) -> u32 {
     if out.is_empty() { return 0u32 }
     let max_w = out.len() - 1u64
-    let utf8 = std.bytes.of_str(u16_to_str_lossy(src))
-    let w: u64 = 0u64
-    for i in 0..utf8.len() {
-        let b = utf8[i]
-        if is_url_unreserved(b) {
-            if w >= max_w { break }
-            out[w] = b.to_u16()
-            w = w + 1u64
-        } else {
-            if w + 3u64 > max_w { break }
-            out[w] = 37u16 // '%'
-            out[w + 1u64] = hex_digit_upper((b / 16u8) & 0xFu8)
-            out[w + 2u64] = hex_digit_upper(b & 0xFu8)
-            w = w + 3u64
-        }
+    let encoded: str = ""
+    std.url.encode_component(mut encoded, u16_to_str_lossy(src))
+    let eb = std.bytes.of_str(encoded)
+    let w = std.num.min(eb.len(), max_w)
+    for i in 0..w {
+        out[i] = eb[i].to_u16()
     }
     out[w] = 0u16
     w.to_u32()
@@ -161,19 +140,6 @@ pub fn format_calc_number_str(val: f64) -> str {
         }
     }
     std.text.from_utf8_lossy(b.view_of())
-}
-
-@export("blaunch_format_calc_number")
-pub fn format_calc_number_c(val: f64, mut out: [u16]) -> u32 {
-    if out.is_empty() { return 0u32 }
-    let s = format_calc_number_str(val)
-    let sb = std.bytes.of_str(s)
-    let w = std.num.min(sb.len(), out.len() - 1u64)
-    for i in 0..w {
-        out[i] = sb[i].to_u16()
-    }
-    out[w] = 0u16
-    w.to_u32()
 }
 
 priv fn eq_u16_lit(a: [u16], lit: str) -> bool {

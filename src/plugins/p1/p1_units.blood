@@ -19,6 +19,7 @@ priv struct P1UnitSpec {
     label: str
 }
 
+@derive(Copy)
 priv struct P1UnitsInt {
     val: u64
     neg: bool
@@ -185,6 +186,68 @@ priv fn p1_units_fmt(val: f64) -> str {
     format_calc_number_str(val)
 }
 
+// Formats unit results with sensible default precision: up to 4 fractional digits
+// (rounded half-up, trailing zeros stripped) for normal magnitudes, falling back
+// to full precision for tiny (< 0.01) or huge (>= 1e15) values.
+priv fn p1_units_fmt_display(val: f64) -> str {
+    if !p1_units_is_finite(val) {
+        return format_calc_number_str(val)
+    }
+    let neg = val < 0.0
+    let av = if neg { -val } else { val }
+    if av == 0.0 { return "0" }
+    if av >= 1e15 || av < 0.01 {
+        return format_calc_number_str(val)
+    }
+    let int_part = av.to_u64()
+    let frac = av - int_part.to_f64()
+    if frac < 1e-12 {
+        if int_part == 0u64 { return "0" }
+        let b = std.bytes.Bytes.new()
+        if neg { b.push_byte(45u8) }
+        b.push_u64(int_part)
+        return std.text.from_utf8_lossy(b.view_of())
+    }
+    if 1.0 - frac < 1e-12 {
+        let b = std.bytes.Bytes.new()
+        if neg { b.push_byte(45u8) }
+        b.push_u64(int_part + 1u64)
+        return std.text.from_utf8_lossy(b.view_of())
+    }
+    let scale: u64 = 10000u64
+    let frac_scaled = (frac * 10000.0 + 0.5).to_u64()
+    let whole = int_part
+    if frac_scaled >= scale {
+        whole = whole + 1u64
+        frac_scaled = frac_scaled - scale
+    }
+    if whole == 0u64 && frac_scaled == 0u64 { return "0" }
+    let b = std.bytes.Bytes.new()
+    if neg { b.push_byte(45u8) }
+    b.push_u64(whole)
+    if frac_scaled > 0u64 {
+        let digits: [u8; 4] = [48u8; 4]
+        let rem = frac_scaled
+        let k: u64 = 4u64
+        while k > 0u64 {
+            k -= 1u64
+            digits[k] = (48u64 + (rem % 10u64)).to_u8()
+            rem = rem / 10u64
+        }
+        let end: u64 = 4u64
+        while end > 0u64 && digits[end - 1u64] == 48u8 {
+            end -= 1u64
+        }
+        if end > 0u64 {
+            b.push_byte(46u8)
+            for j in 0..end {
+                b.push_byte(digits[j])
+            }
+        }
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
 priv fn p1_units_hex_digit_val(b: u8) -> i32 {
     if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
     if b >= 97u8 && b <= 102u8 { return (b - 97u8 + 10u8).to_i32() }
@@ -313,7 +376,12 @@ priv fn p1_units_base_rows(parsed: P1UnitsInt, primary_radix: i32) -> Vec<P1Row>
         } else {
             "${src_str} → ${p1_units_base_name(r)}"
         }
-        rows.push(p1_copy_row(val_s.clone(), sub, p1_units_base_badge(r), val_s, score, flags))
+        rows.push(p1_copy_row(
+            move P1RowText { title: val_s.clone(), subtitle: sub, badge: p1_units_base_badge(r) },
+            move val_s,
+            score,
+            flags,
+        ))
     }
     rows
 }
@@ -357,16 +425,16 @@ priv fn p1_units_try_percent(toks: Vec<str>, trimmed: str) -> Vec<P1Row> {
         let res_s = p1_units_fmt(res)
         let pct_s = p1_units_fmt(pct)
         let val_s = p1_units_fmt(val)
-        rows.push(p1_copy_row(res_s.clone(), "${pct_s}% of ${val_s}", "PERCENT", res_s, 58000, P1_FLAG_CALC_HERO))
+        rows.push(p1_copy_row(move P1RowText { title: res_s.clone(), subtitle: "${pct_s}% of ${val_s}", badge: "PERCENT" }, move res_s, 58000, P1_FLAG_CALC_HERO))
         let added = val + res
         let subbed = val - res
         if p1_units_is_finite(added) {
             let add_s = p1_units_fmt(added)
-            rows.push(p1_copy_row(add_s.clone(), "${val_s} + ${pct_s}%", "PERCENT", add_s, 57900, 0))
+            rows.push(p1_copy_row(move P1RowText { title: add_s.clone(), subtitle: "${val_s} + ${pct_s}%", badge: "PERCENT" }, move add_s, 57900, 0))
         }
         if p1_units_is_finite(subbed) {
             let sub_s = p1_units_fmt(subbed)
-            rows.push(p1_copy_row(sub_s.clone(), "${val_s} - ${pct_s}%", "PERCENT", sub_s, 57890, 0))
+            rows.push(p1_copy_row(move P1RowText { title: sub_s.clone(), subtitle: "${val_s} - ${pct_s}%", badge: "PERCENT" }, move sub_s, 57890, 0))
         }
         return rows
     }
@@ -379,16 +447,16 @@ priv fn p1_units_try_percent(toks: Vec<str>, trimmed: str) -> Vec<P1Row> {
         let res_s = p1_units_fmt(res)
         let pct_s = p1_units_fmt(pct)
         let val_s = p1_units_fmt(val)
-        rows.push(p1_copy_row(res_s.clone(), "${pct_s}% of ${val_s}", "PERCENT", res_s, 58000, P1_FLAG_CALC_HERO))
+        rows.push(p1_copy_row(move P1RowText { title: res_s.clone(), subtitle: "${pct_s}% of ${val_s}", badge: "PERCENT" }, move res_s, 58000, P1_FLAG_CALC_HERO))
         let added = val + res
         let subbed = val - res
         if p1_units_is_finite(added) {
             let add_s = p1_units_fmt(added)
-            rows.push(p1_copy_row(add_s.clone(), "${val_s} + ${pct_s}%", "PERCENT", add_s, 57900, 0))
+            rows.push(p1_copy_row(move P1RowText { title: add_s.clone(), subtitle: "${val_s} + ${pct_s}%", badge: "PERCENT" }, move add_s, 57900, 0))
         }
         if p1_units_is_finite(subbed) {
             let sub_s = p1_units_fmt(subbed)
-            rows.push(p1_copy_row(sub_s.clone(), "${val_s} - ${pct_s}%", "PERCENT", sub_s, 57890, 0))
+            rows.push(p1_copy_row(move P1RowText { title: sub_s.clone(), subtitle: "${val_s} - ${pct_s}%", badge: "PERCENT" }, move sub_s, 57890, 0))
         }
         return rows
     }
@@ -425,18 +493,22 @@ priv fn p1_units_try_percent(toks: Vec<str>, trimmed: str) -> Vec<P1Row> {
     let res_s = p1_units_fmt(res)
     let op_ch = if op_is_add { "+" } else { "-" }
     rows.push(p1_copy_row(
-        res_s.clone(),
-        "${val_s} ${op_ch} ${pct_s}% (${op_ch}${delta_s})",
-        "PERCENT",
-        res_s,
+        move P1RowText {
+            title: res_s.clone(),
+            subtitle: "${val_s} ${op_ch} ${pct_s}% (${op_ch}${delta_s})",
+            badge: "PERCENT",
+        },
+        move res_s,
         58000,
         P1_FLAG_CALC_HERO,
     ))
     rows.push(p1_copy_row(
-        delta_s.clone(),
-        "${pct_s}% of ${val_s}",
-        "PERCENT",
-        delta_s,
+        move P1RowText {
+            title: delta_s.clone(),
+            subtitle: "${pct_s}% of ${val_s}",
+            badge: "PERCENT",
+        },
+        move delta_s,
         57900,
         0,
     ))
@@ -675,11 +747,17 @@ priv fn p1_units_make_row(
 ) -> Option<P1Row> {
     let .Some(res) = p1_units_convert(val, from_u, to_u) else { return .None }
     let val_s = p1_units_fmt(val)
-    let res_s = p1_units_fmt(res)
-    let title = "${res_s} ${to_u.label}"
-    let sub = "${val_s} ${from_u.label} = ${res_s} ${to_u.label}"
+    let full_s = p1_units_fmt(res)
+    let disp_s = p1_units_fmt_display(res)
+    let title = "${disp_s} ${to_u.label}"
+    let sub = "${val_s} ${from_u.label} = ${full_s} ${to_u.label}"
     let flags = if is_hero { P1_FLAG_CALC_HERO } else { 0 }
-    .Some(p1_copy_row(title, sub, p1_units_cat_badge(from_u.cat), res_s, score, flags))
+    .Some(p1_copy_row(
+        move P1RowText { title: title, subtitle: sub, badge: p1_units_cat_badge(from_u.cat) },
+        move full_s,
+        score,
+        flags,
+    ))
 }
 
 priv fn p1_units_try_convert(toks: Vec<str>, is_global: bool) -> Vec<P1Row> {
@@ -756,11 +834,11 @@ priv fn p1_units_try_convert(toks: Vec<str>, is_global: bool) -> Vec<P1Row> {
 
 priv fn p1_units_examples() -> Vec<P1Row> {
     let rows: Vec<P1Row> = []
-    rows.push(p1_query_row("100 km to mi", "Convert length (kilometers to miles)", "CONV", "conv 100 km to mi", 50000))
-    rows.push(p1_query_row("72 f to c", "Convert temperature (Fahrenheit to Celsius)", "CONV", "conv 72 f to c", 49990))
-    rows.push(p1_query_row("255 to hex", "Convert decimal to hexadecimal, binary, octal", "CONV", "conv 255 to hex", 49980))
-    rows.push(p1_query_row("15% of 240", "Calculate percentage of a value", "CONV", "conv 15% of 240", 49970))
-    rows.push(p1_query_row("2.5 gb to mib", "Convert SI gigabytes to binary mebibytes", "CONV", "conv 2.5 gb to mib", 49960))
+    rows.push(p1_query_row(move P1RowText { title: "100 km to mi", subtitle: "Convert length (kilometers to miles)", badge: "CONV" }, "conv 100 km to mi", 50000))
+    rows.push(p1_query_row(move P1RowText { title: "72 f to c", subtitle: "Convert temperature (Fahrenheit to Celsius)", badge: "CONV" }, "conv 72 f to c", 49990))
+    rows.push(p1_query_row(move P1RowText { title: "255 to hex", subtitle: "Convert decimal to hexadecimal, binary, octal", badge: "CONV" }, "conv 255 to hex", 49980))
+    rows.push(p1_query_row(move P1RowText { title: "15% of 240", subtitle: "Calculate percentage of a value", badge: "CONV" }, "conv 15% of 240", 49970))
+    rows.push(p1_query_row(move P1RowText { title: "2.5 gb to mib", subtitle: "Convert SI gigabytes to binary mebibytes", badge: "CONV" }, "conv 2.5 gb to mib", 49960))
     rows
 }
 

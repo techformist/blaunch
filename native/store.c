@@ -1,5 +1,18 @@
 #include "blaunch.h"
 
+// Thin Win32 OS shim for BLaunch config store.
+// All config directory seeding, INI (settings.ini, shortcuts.ini), TSV
+// (commands.tsv, snippets.tsv), history/usage persistence, validation,
+// escaping, sorting, and atomic UTF-8 writes live in Blood:
+//   src/config_store.blood, src/store_io.blood, src/history_usage.blood,
+//   src/config.blood, src/hotkeys.blood.
+// Remaining C code holds only:
+//   - HKCU\...\Run autostart registry key
+//   - FOLDERID_LocalAppData lookup
+//   - In-memory Catalog (holding COM PIDLIST_ABSOLUTE for apps)
+//   - Zero-I/O in-memory usage ranking cache
+//   - Background COM FOLDERID_AppsFolder Start Menu scanner
+
 static struct {
     HANDLE thread;
     Catalog result;
@@ -78,6 +91,36 @@ static void sort_catalog(Catalog *catalog) {
         qsort(catalog->items, catalog->count, sizeof(*catalog->items), compare_items);
 }
 
+static size_t w_to_u8_buf(const wchar_t *src, uint8_t *dst, size_t dst_cap) {
+    if (!src || !*src || !dst || dst_cap == 0) return 0;
+    int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, (char *)dst, (int)dst_cap, NULL, NULL);
+    return n > 1 ? (size_t)(n - 1) : 0;
+}
+
+static wchar_t *u8_slice_to_wide(const uint8_t *src, size_t len) {
+    if (len == 0) return _wcsdup(L"");
+    int wn = MultiByteToWideChar(CP_UTF8, 0, (const char *)src, (int)len, NULL, 0);
+    if (wn <= 0) return NULL;
+    wchar_t *out = malloc(((size_t)wn + 1) * sizeof(*out));
+    if (!out) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, (const char *)src, (int)len, out, wn) != wn) {
+        free(out);
+        return NULL;
+    }
+    out[wn] = L'\0';
+    return out;
+}
+
+static bool u8_to_wide_buf(const uint8_t *src, size_t len, wchar_t *dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0) return false;
+    dst[0] = L'\0';
+    if (!src || len == 0) return true;
+    int wn = MultiByteToWideChar(CP_UTF8, 0, (const char *)src, (int)len, dst, (int)dst_cap - 1);
+    if (wn <= 0) return false;
+    dst[wn] = L'\0';
+    return true;
+}
+
 Settings default_settings(void) {
     return (Settings){
         .theme = THEME_BLOOD,
@@ -85,15 +128,8 @@ Settings default_settings(void) {
         .start_with_windows = false,
         .start_hidden_in_tray = true,
         .show_tray_icon = true,
-        .always_on_top = true,
-        .hide_on_blur = true,
-        .open_on_cursor_monitor = false,
-        .remember_last_query = false,
         .max_results = MAX_ROWS_DEFAULT,
         .window_width = WIDTH,
-        .opacity = 100,
-        .backdrop = BACKDROP_NONE,
-        .corners = CORNERS_ROUND,
         .position_mode = POS_UPPER,
         .last_x = -1,
         .last_y = -1,
@@ -101,20 +137,18 @@ Settings default_settings(void) {
         .wrap_selection = true,
         .show_icons = true,
         .show_subtitles = true,
-        .show_badges = true,
+        .show_badges = false,
         .show_shortcut_hints = true,
         .show_result_numbers = false,
         .calc_global = true,
         .usage_boost = true,
         .single_click_launch = true,
-        .esc_clears_first = true,
         .compact_empty_query = false,
         .search_engine = SEARCH_ENGINE_GOOGLE,
         .snippet_global_expand = true,
         .snippet_trigger_mode = SNIP_TRIG_IMMEDIATE,
         .snippet_palette_insert = true,
         .snippet_excluded_apps = L"",
-        .show_clock = true,
         .game_mode = false
     };
 }
@@ -126,8 +160,7 @@ static const wchar_t autostart_reg_val[] = L"BLaunch";
 bool platform_set_autostart(bool enabled, wchar_t *err, size_t err_cap) {
     HKEY key = NULL;
     LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER, autostart_reg_key, 0, NULL,
-                              REG_OPTION_NON_VOLATILE, KEY_SET_VALUE | KEY_QUERY_VALUE,
-                              NULL, &key, NULL);
+                              0, KEY_SET_VALUE, NULL, &key, NULL);
     if (rc != ERROR_SUCCESS) {
         if (err && err_cap) {
             wcsncpy(err, L"Could not open Windows Startup registry key.", err_cap - 1);
@@ -175,23 +208,6 @@ bool platform_set_autostart(bool enabled, wchar_t *err, size_t err_cap) {
 }
 #endif
 
-static bool seed_file(const wchar_t *path, const char *data) {
-    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW,
-                              FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE) {
-        DWORD error = GetLastError();
-        return error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS;
-    }
-    DWORD length = (DWORD)strlen(data), written = 0;
-    BOOL ok = WriteFile(file, data, length, &written, NULL);
-    CloseHandle(file);
-    if (!ok || written != length) {
-        DeleteFileW(path);
-        return false;
-    }
-    return true;
-}
-
 bool setup_config(void) {
     wchar_t directory[960];
     DWORD size = GetEnvironmentVariableW(L"BLAUNCH_CONFIG_DIR", directory, ARRAYSIZE(directory));
@@ -214,74 +230,13 @@ bool setup_config(void) {
         swprintf(g_plugin_cfg_path, ARRAYSIZE(g_plugin_cfg_path), L"%ls\\plugins.ini", directory) < 0 ||
         swprintf(g_themes_dir, ARRAYSIZE(g_themes_dir), L"%ls\\themes", directory) < 0 ||
         swprintf(g_history_path, ARRAYSIZE(g_history_path), L"%ls\\history.tsv", directory) < 0 ||
-        swprintf(g_usage_path, ARRAYSIZE(g_usage_path), L"%ls\\usage.tsv", directory) < 0)
+        swprintf(g_usage_path, ARRAYSIZE(g_usage_path), L"%ls\\usage.tsv", directory) < 0 ||
+        swprintf(g_overrides_path, ARRAYSIZE(g_overrides_path), L"%ls\\overrides.tsv", directory) < 0)
         return false;
-    int created = SHCreateDirectoryExW(NULL, directory, NULL);
-    if (created != ERROR_SUCCESS && created != ERROR_ALREADY_EXISTS &&
-        created != ERROR_FILE_EXISTS) return false;
-    int created_plugins = SHCreateDirectoryExW(NULL, g_plugins_dir, NULL);
-    if (created_plugins != ERROR_SUCCESS && created_plugins != ERROR_ALREADY_EXISTS &&
-        created_plugins != ERROR_FILE_EXISTS) return false;
-    int created_pdata = SHCreateDirectoryExW(NULL, g_plugin_data_dir, NULL);
-    if (created_pdata != ERROR_SUCCESS && created_pdata != ERROR_ALREADY_EXISTS &&
-        created_pdata != ERROR_FILE_EXISTS) return false;
-    int created_themes = SHCreateDirectoryExW(NULL, g_themes_dir, NULL);
-    if (created_themes != ERROR_SUCCESS && created_themes != ERROR_ALREADY_EXISTS &&
-        created_themes != ERROR_FILE_EXISTS) return false;
-    bool cmds = seed_file(g_command_path,
-        "# Name<TAB>Target<TAB>OptionalArgs. Save as UTF-8.\r\n"
-        "# Add custom commands, URLs, scripts, or shortcuts here, or press Ctrl+N in BLaunch.\r\n");
-    bool snips = seed_file(g_snippet_path,
-        "# Trigger<TAB>Text. Save as UTF-8.\r\n"
-        ";thanks\tThanks for your help!\r\n"
-        ";brb\tBe right back.\r\n"
-        ";sign\tBest,\\nYour name\r\n");
-    bool shortcuts = seed_file(g_key_path,
-        "# Save and choose Reload configuration in the tray, or configure in Settings > Shortcuts.\r\n"
-        "launcher=Shift+Esc\r\n");
-    bool prefs = seed_file(g_settings_path,
-        "# BLaunch preferences. Unknown keys are ignored for future compatibility.\r\n"
-        "theme=blood\r\n"
-        "start_with_windows=false\r\n"
-        "start_hidden_in_tray=true\r\n"
-        "show_tray_icon=true\r\n"
-        "always_on_top=true\r\n"
-        "hide_on_blur=true\r\n"
-        "open_on_cursor_monitor=false\r\n"
-        "remember_last_query=false\r\n"
-        "max_results=7\r\n"
-        "window_width=660\r\n"
-        "opacity=100\r\n"
-        "backdrop=none\r\n"
-        "corners=round\r\n"
-        "position_mode=upper\r\n"
-        "last_x=-1\r\n"
-        "last_y=-1\r\n"
-        "query_delay_ms=0\r\n"
-        "wrap_selection=true\r\n"
-        "show_icons=true\r\n"
-        "show_subtitles=true\r\n"
-        "show_badges=true\r\n"
-        "show_shortcut_hints=true\r\n"
-        "show_result_numbers=false\r\n"
-        "calc_global=true\r\n"
-        "usage_boost=true\r\n"
-        "single_click_launch=true\r\n"
-        "esc_clears_first=true\r\n"
-        "compact_empty_query=false\r\n"
-        "search_engine=google\r\n"
-        "snippet_global_expand=true\r\n"
-        "snippet_trigger_mode=immediate\r\n"
-        "snippet_palette_insert=true\r\n"
-        "snippet_excluded_apps=\r\n"
-        "show_clock=true\r\n"
-        "game_mode=false\r\n");
-    bool plugin_cfg = seed_file(g_plugin_cfg_path,
-        "# BLaunch plugin configuration.\r\n"
-        "# First-party (1P) plugins are built-in, out-of-the-box (OOB), and officially supported.\r\n"
-        "# Third-party (3P) plugins are external JSON-RPC extensions in plugins\\; they are user-managed and unsupported.\r\n"
-        "# Format: <plugin_id><Tab><enabled 0|1><Tab><action_keyword>\r\n");
-    return cmds && snips && shortcuts && prefs && plugin_cfg;
+
+    uint8_t dir_u8[2048];
+    size_t dn = w_to_u8_buf(directory, dir_u8, sizeof(dir_u8));
+    return dn > 0 && blaunch_seed_config_dir(dir_u8, dn) != 0;
 }
 
 wchar_t *read_utf8_file(const wchar_t *path, size_t max_bytes) {
@@ -319,10 +274,6 @@ wchar_t *read_utf8_file(const wchar_t *path, size_t max_bytes) {
     return result;
 }
 
-static wchar_t *read_utf8(const wchar_t *path) {
-    return read_utf8_file(path, 1024u * 1024u);
-}
-
 /* Atomic UTF-8 file write via Blood std.sys.Fs.write_atomic (src/store_io.blood). */
 bool write_utf8_file_atomic(const wchar_t *path, const wchar_t *text) {
     if (!path || !*path || !text) return false;
@@ -341,106 +292,92 @@ bool write_utf8_file_atomic(const wchar_t *path, const wchar_t *text) {
     return ok;
 }
 
-static bool write_utf8_atomic(const wchar_t *path, const wchar_t *wide_text) {
-    return write_utf8_file_atomic(path, wide_text);
-}
-
-static wchar_t *next_line(wchar_t **rest) {
-    if (!*rest) return NULL;
-    wchar_t *line = *rest, *eol = wcschr(line, L'\n');
-    *rest = eol ? eol + 1 : NULL;
-    if (!eol) eol = line + wcslen(line);
-    if (eol > line && eol[-1] == L'\r') --eol;
-    *eol = L'\0';
-    return line;
-}
-
-/* TSV escaping/unescaping delegated to Blood (src/store_io.blood). */
-static bool unescape_text(wchar_t *value, bool allow_empty, size_t max_len) {
-    if (!value) return false;
-    size_t cap = max_len + 2;
-    wchar_t *tmp = malloc(cap * sizeof(*tmp));
-    if (!tmp) return false;
-    int ok = blaunch_unescape_tsv(value, wcslen(value), allow_empty ? 1 : 0, (int32_t)max_len, tmp, cap);
-    if (ok) wcsncpy(value, tmp, wcslen(tmp) + 1);
-    free(tmp);
-    return ok != 0;
-}
+/* --- Binary pack helpers matching src/config_store.blood --- */
+enum { SETTING_INT_COUNT = 25, CONFIG_PACK_CAP = (1024u * 1024u) + 65536u };
 
 typedef struct {
-    wchar_t *data;
+    uint8_t *data;
     size_t len;
     size_t cap;
-} WBuf;
+} BBuf;
 
-static bool wbuf_append_n(WBuf *b, const wchar_t *s, size_t n) {
-    if (b->len + n + 1 > b->cap) {
-        size_t cap = b->cap ? b->cap * 2 : 1024;
-        while (cap < b->len + n + 1) cap *= 2;
-        wchar_t *p = realloc(b->data, cap * sizeof(*p));
-        if (!p) return false;
-        b->data = p;
-        b->cap = cap;
-    }
-    wmemcpy(b->data + b->len, s, n);
-    b->len += n;
-    b->data[b->len] = L'\0';
+static bool bbuf_reserve(BBuf *b, size_t extra) {
+    if (b->len + extra <= b->cap) return true;
+    size_t cap = b->cap ? b->cap * 2 : 4096;
+    while (cap < b->len + extra) cap *= 2;
+    uint8_t *p = realloc(b->data, cap);
+    if (!p) return false;
+    b->data = p;
+    b->cap = cap;
     return true;
 }
 
-static bool wbuf_append(WBuf *b, const wchar_t *s) {
-    return wbuf_append_n(b, s, wcslen(s));
+static bool bbuf_push_u32(BBuf *b, uint32_t v) {
+    if (!bbuf_reserve(b, 4)) return false;
+    b->data[b->len++] = (uint8_t)(v & 0xFFu);
+    b->data[b->len++] = (uint8_t)((v >> 8) & 0xFFu);
+    b->data[b->len++] = (uint8_t)((v >> 16) & 0xFFu);
+    b->data[b->len++] = (uint8_t)((v >> 24) & 0xFFu);
+    return true;
 }
 
-static bool wbuf_append_escaped(WBuf *b, const wchar_t *s) {
-    if (!s) return true;
-    size_t len = wcslen(s);
-    size_t cap = len * 2 + 2;
-    wchar_t *tmp = malloc(cap * sizeof(*tmp));
-    if (!tmp) return false;
-    uint32_t n = blaunch_escape_tsv(s, len, tmp, cap);
-    bool ok = wbuf_append_n(b, tmp, (size_t)n);
-    free(tmp);
-    return ok;
+static bool bbuf_push_lp_wide(BBuf *b, const wchar_t *s) {
+    if (!s || !*s) return bbuf_push_u32(b, 0);
+    int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, NULL, 0, NULL, NULL);
+    if (n <= 1) return bbuf_push_u32(b, 0);
+    size_t u8_len = (size_t)(n - 1);
+    if (!bbuf_push_u32(b, (uint32_t)u8_len) || !bbuf_reserve(b, u8_len + 1)) return false;
+    WideCharToMultiByte(CP_UTF8, 0, s, -1, (char *)(b->data + b->len), n, NULL, NULL);
+    b->len += u8_len;
+    return true;
 }
 
+static bool read_u32_le(const uint8_t *buf, size_t len, size_t *off, uint32_t *out) {
+    if (*off + 4 > len) return false;
+    *out = (uint32_t)buf[*off] |
+           ((uint32_t)buf[*off + 1] << 8) |
+           ((uint32_t)buf[*off + 2] << 16) |
+           ((uint32_t)buf[*off + 3] << 24);
+    *off += 4;
+    return true;
+}
+
+static wchar_t *read_lp_wide(const uint8_t *buf, size_t len, size_t *off) {
+    uint32_t slen = 0;
+    if (!read_u32_le(buf, len, off, &slen) || *off + slen > len) return NULL;
+    wchar_t *w = u8_slice_to_wide(buf + *off, slen);
+    *off += slen;
+    return w;
+}
+
+/* --- Commands & Snippets TSV (parsed, validated, sorted, written in Blood) --- */
 static bool read_commands(Catalog *result, unsigned *bad_line) {
-    wchar_t *data = read_utf8(g_command_path);
-    if (!data) return false;
-    wchar_t *rest = data, *line;
-    unsigned n = 0;
-    bool ok = true;
-    while ((line = next_line(&rest))) {
-        ++n;
-        if (!*line || *line == L'#') continue;
-        wchar_t *tab1 = wcschr(line, L'\t');
-        if (!tab1) { ok = false; break; }
-        *tab1 = L'\0';
-        wchar_t *target = tab1 + 1;
-        wchar_t *tab2 = wcschr(target, L'\t');
-        wchar_t *args = L"";
-        if (tab2) {
-            *tab2 = L'\0';
-            args = tab2 + 1;
-        }
-        if (result->count == MAX_COMMANDS ||
-            !blaunch_valid_command_name(line, wcslen(line)) ||
-            !unescape_text(target, false, MAX_CMD_TARGET) ||
-            !unescape_text(args, true, MAX_CMD_ARGS)) {
-            ok = false;
-            break;
-        }
-        for (size_t i = 0; i < result->count; ++i) {
-            if (_wcsicmp(line, result->items[i].name) == 0) { ok = false; break; }
-        }
-        if (!ok || !add_catalog_item(result, ITEM_COMMAND, line, NULL, target, args, NULL)) {
-            ok = false;
-            break;
-        }
+    uint8_t p_u8[2048];
+    size_t pn = w_to_u8_buf(g_command_path, p_u8, sizeof(p_u8));
+    uint8_t *pack = pn ? malloc(CONFIG_PACK_CAP) : NULL;
+    if (!pack) return false;
+    uint32_t bline = 0;
+    int32_t n = blaunch_load_commands_file(p_u8, pn, pack, CONFIG_PACK_CAP, &bline, 1);
+    if (n < 0) {
+        free(pack);
+        *bad_line = (unsigned)bline;
+        return false;
     }
-    free(data);
+    size_t off = 0;
+    uint32_t count = 0;
+    bool ok = read_u32_le(pack, (size_t)n, &off, &count) && count <= MAX_COMMANDS;
+    for (uint32_t i = 0; ok && i < count; ++i) {
+        wchar_t *name = read_lp_wide(pack, (size_t)n, &off);
+        wchar_t *target = read_lp_wide(pack, (size_t)n, &off);
+        wchar_t *args = read_lp_wide(pack, (size_t)n, &off);
+        ok = name && target && args &&
+             add_catalog_item(result, ITEM_COMMAND, name, NULL, target, args, NULL);
+        free(name);
+        free(target);
+        free(args);
+    }
+    free(pack);
     if (!ok) {
-        *bad_line = n;
         free_catalog(result);
         return false;
     }
@@ -449,54 +386,47 @@ static bool read_commands(Catalog *result, unsigned *bad_line) {
 }
 
 static bool save_commands(const Catalog *catalog) {
-    WBuf b = {0};
-    bool ok = wbuf_append(&b,
-        L"# Name<TAB>Target<TAB>OptionalArgs. Save as UTF-8.\r\n"
-        L"# Managed by BLaunch. Press Ctrl+N in the launcher to add a command.\r\n");
+    uint8_t p_u8[2048];
+    size_t pn = w_to_u8_buf(g_command_path, p_u8, sizeof(p_u8));
+    if (!pn) return false;
+    BBuf b = {0};
+    bool ok = bbuf_push_u32(&b, (uint32_t)catalog->count);
     for (size_t i = 0; ok && i < catalog->count; ++i) {
         const Item *it = &catalog->items[i];
-        ok = wbuf_append(&b, it->name) &&
-             wbuf_append(&b, L"\t") &&
-             wbuf_append_escaped(&b, it->target ? it->target : L"");
-        if (ok && it->args && *it->args) {
-            ok = wbuf_append(&b, L"\t") && wbuf_append_escaped(&b, it->args);
-        }
-        if (ok) ok = wbuf_append(&b, L"\r\n");
+        ok = bbuf_push_lp_wide(&b, it->name) &&
+             bbuf_push_lp_wide(&b, it->target ? it->target : L"") &&
+             bbuf_push_lp_wide(&b, it->args ? it->args : L"");
     }
-    if (ok) ok = write_utf8_atomic(g_command_path, b.data);
+    if (ok) ok = blaunch_save_commands_file(p_u8, pn, b.data, b.len) != 0;
     free(b.data);
     return ok;
 }
 
 static bool read_snippets(Catalog *result, unsigned *bad_line) {
-    wchar_t *data = read_utf8(g_snippet_path);
-    if (!data) return false;
-    wchar_t *rest = data, *line;
-    unsigned n = 0;
-    bool ok = true;
-    while ((line = next_line(&rest))) {
-        ++n;
-        if (!*line || *line == L'#') continue;
-        wchar_t *tab = wcschr(line, L'\t');
-        if (!tab) { ok = false; break; }
-        *tab = L'\0';
-        if (result->count == MAX_SNIPPETS ||
-            !blaunch_valid_trigger(line, wcslen(line)) ||
-            !unescape_text(tab + 1, false, MAX_EXPANSION)) {
-            ok = false;
-            break;
-        }
-        for (size_t i = 0; i < result->count; ++i) {
-            if (_wcsicmp(line, result->items[i].name) == 0) { ok = false; break; }
-        }
-        if (!ok || !add_catalog_item(result, ITEM_SNIPPET, line, NULL, NULL, NULL, tab + 1)) {
-            ok = false;
-            break;
-        }
+    uint8_t p_u8[2048];
+    size_t pn = w_to_u8_buf(g_snippet_path, p_u8, sizeof(p_u8));
+    uint8_t *pack = pn ? malloc(CONFIG_PACK_CAP) : NULL;
+    if (!pack) return false;
+    uint32_t bline = 0;
+    int32_t n = blaunch_load_snippets_file(p_u8, pn, pack, CONFIG_PACK_CAP, &bline, 1);
+    if (n < 0) {
+        free(pack);
+        *bad_line = (unsigned)bline;
+        return false;
     }
-    free(data);
+    size_t off = 0;
+    uint32_t count = 0;
+    bool ok = read_u32_le(pack, (size_t)n, &off, &count) && count <= MAX_SNIPPETS;
+    for (uint32_t i = 0; ok && i < count; ++i) {
+        wchar_t *trig = read_lp_wide(pack, (size_t)n, &off);
+        wchar_t *exp = read_lp_wide(pack, (size_t)n, &off);
+        ok = trig && exp &&
+             add_catalog_item(result, ITEM_SNIPPET, trig, NULL, NULL, NULL, exp);
+        free(trig);
+        free(exp);
+    }
+    free(pack);
     if (!ok) {
-        *bad_line = n;
         free_catalog(result);
         return false;
     }
@@ -505,260 +435,103 @@ static bool read_snippets(Catalog *result, unsigned *bad_line) {
 }
 
 static bool save_snippets(const Catalog *catalog) {
-    WBuf b = {0};
-    bool ok = wbuf_append(&b, L"# Trigger<TAB>Text. Save as UTF-8.\r\n");
+    uint8_t p_u8[2048];
+    size_t pn = w_to_u8_buf(g_snippet_path, p_u8, sizeof(p_u8));
+    if (!pn) return false;
+    BBuf b = {0};
+    bool ok = bbuf_push_u32(&b, (uint32_t)catalog->count);
     for (size_t i = 0; ok && i < catalog->count; ++i) {
         const Item *it = &catalog->items[i];
-        ok = wbuf_append(&b, it->name) &&
-             wbuf_append(&b, L"\t") &&
-             wbuf_append_escaped(&b, it->expansion ? it->expansion : L"") &&
-             wbuf_append(&b, L"\r\n");
+        ok = bbuf_push_lp_wide(&b, it->name) &&
+             bbuf_push_lp_wide(&b, it->expansion ? it->expansion : L"");
     }
-    if (ok) ok = write_utf8_atomic(g_snippet_path, b.data);
+    if (ok) ok = blaunch_save_snippets_file(p_u8, pn, b.data, b.len) != 0;
     free(b.data);
     return ok;
 }
 
-static bool parse_bool_val(const wchar_t *v, bool fallback) {
-    if (!v) return fallback;
-    return blaunch_parse_bool(v, wcslen(v), fallback ? 1 : 0) != 0;
-}
-
-static int clamp_int(int val, int min_v, int max_v) {
-    return (int)blaunch_clamp_int((int32_t)val, (int32_t)min_v, (int32_t)max_v);
-}
-
-static bool parse_int_val(const wchar_t *v, int *out) {
-    if (!v || !out) return false;
-    int32_t parsed = 0;
-    if (!blaunch_parse_int(v, wcslen(v), &parsed, 1)) return false;
-    *out = (int)parsed;
-    return true;
-}
-
-static BackdropMode parse_backdrop_mode(const wchar_t *v, BackdropMode fallback) {
-    if (!v) return fallback;
-    return (BackdropMode)blaunch_parse_backdrop_mode(v, wcslen(v), (int32_t)fallback);
-}
-
-static const wchar_t *backdrop_mode_name(BackdropMode mode) {
-    switch (mode) {
-        case BACKDROP_MICA:    return L"mica";
-        case BACKDROP_ACRYLIC: return L"acrylic";
-        case BACKDROP_TABBED:  return L"tabbed";
-        default:               return L"none";
-    }
-}
-
-static CornerMode parse_corner_mode(const wchar_t *v, CornerMode fallback) {
-    if (!v) return fallback;
-    return (CornerMode)blaunch_parse_corner_mode(v, wcslen(v), (int32_t)fallback);
-}
-
-static const wchar_t *corner_mode_name(CornerMode mode) {
-    switch (mode) {
-        case CORNERS_SMALL:  return L"small";
-        case CORNERS_SQUARE: return L"square";
-        default:             return L"round";
-    }
-}
-
-static PositionMode parse_position_mode(const wchar_t *v, PositionMode fallback) {
-    if (!v) return fallback;
-    return (PositionMode)blaunch_parse_position_mode(v, wcslen(v), (int32_t)fallback);
-}
-
-static const wchar_t *position_mode_name(PositionMode mode) {
-    switch (mode) {
-        case POS_CENTER:   return L"center";
-        case POS_REMEMBER: return L"remember";
-        default:           return L"upper";
-    }
-}
-
-static SearchEngine parse_search_engine(const wchar_t *v, SearchEngine fallback) {
-    if (!v) return fallback;
-    return (SearchEngine)blaunch_parse_search_engine(v, wcslen(v), (int32_t)fallback);
-}
-
-static const wchar_t *search_engine_name(SearchEngine engine) {
-    switch (engine) {
-        case SEARCH_ENGINE_DDG:    return L"duckduckgo";
-        case SEARCH_ENGINE_BING:   return L"bing";
-        case SEARCH_ENGINE_GITHUB: return L"github";
-        default:                   return L"google";
-    }
-}
-
-static SnippetTriggerMode parse_expander_trigger_mode(const wchar_t *v, SnippetTriggerMode fallback) {
-    if (!v) return fallback;
-    return (SnippetTriggerMode)blaunch_parse_expander_trigger_mode(v, wcslen(v), (int32_t)fallback);
-}
-
-static const wchar_t *expander_trigger_mode_name(SnippetTriggerMode mode) {
-    switch (mode) {
-        case SNIP_TRIG_TAB:       return L"tab";
-        case SNIP_TRIG_SPACE:     return L"space";
-        case SNIP_TRIG_ENTER:     return L"enter";
-        case SNIP_TRIG_SPACE_TAB: return L"space_tab";
-        default:                  return L"immediate";
-    }
-}
-
-static bool wbuf_append_kv_bool(WBuf *b, const wchar_t *key, bool val) {
-    return wbuf_append(b, key) &&
-           wbuf_append(b, L"=") &&
-           wbuf_append(b, val ? L"true\r\n" : L"false\r\n");
-}
-
-static bool wbuf_append_kv_str(WBuf *b, const wchar_t *key, const wchar_t *val) {
-    return wbuf_append(b, key) &&
-           wbuf_append(b, L"=") &&
-           wbuf_append(b, val) &&
-           wbuf_append(b, L"\r\n");
-}
-
-static bool wbuf_append_kv_int(WBuf *b, const wchar_t *key, int val) {
-    wchar_t num[32];
-    if (swprintf(num, ARRAYSIZE(num), L"%d\r\n", val) < 0) return false;
-    return wbuf_append(b, key) && wbuf_append(b, L"=") && wbuf_append(b, num);
-}
-
+/* --- Settings INI (parsed, clamped, formatted, written in Blood) --- */
 static bool read_settings_file(Settings *out) {
     Settings s = default_settings();
-    wchar_t *data = read_utf8(g_settings_path);
-    if (!data) {
+    uint8_t p_u8[2048], theme_u8[256] = {0}, excl_u8[1536] = {0};
+    int32_t vals[SETTING_INT_COUNT] = {0};
+    size_t pn = w_to_u8_buf(g_settings_path, p_u8, sizeof(p_u8));
+    if (!pn || blaunch_load_settings_file(p_u8, pn, vals, SETTING_INT_COUNT,
+                                          theme_u8, sizeof(theme_u8),
+                                          excl_u8, sizeof(excl_u8)) == 0) {
         *out = s;
         return false;
     }
-    wchar_t *rest = data, *line;
-    while ((line = next_line(&rest))) {
-        while (*line == L' ' || *line == L'\t') ++line;
-        if (!*line || *line == L'#' || *line == L';' || *line == L'[') continue;
-        wchar_t *sep = wcschr(line, L'=');
-        if (!sep) continue;
-        *sep = L'\0';
-        wchar_t *k = line;
-        wchar_t *v = sep + 1;
-        size_t kl = wcslen(k);
-        while (kl && (k[kl - 1] == L' ' || k[kl - 1] == L'\t')) k[--kl] = L'\0';
-        while (*v == L' ' || *v == L'\t') ++v;
-        size_t vl = wcslen(v);
-        while (vl && (v[vl - 1] == L' ' || v[vl - 1] == L'\t')) v[--vl] = L'\0';
+    s.theme = (ThemeId)vals[0];
+    s.start_with_windows = vals[1] != 0;
+    s.start_hidden_in_tray = vals[2] != 0;
+    s.show_tray_icon = vals[3] != 0;
+    s.max_results = vals[4];
+    s.window_width = vals[5];
+    s.position_mode = (PositionMode)vals[6];
+    s.last_x = vals[7];
+    s.last_y = vals[8];
+    s.query_delay_ms = vals[9];
+    s.wrap_selection = vals[10] != 0;
+    s.show_icons = vals[11] != 0;
+    s.show_subtitles = vals[12] != 0;
+    s.show_badges = vals[13] != 0;
+    s.show_shortcut_hints = vals[14] != 0;
+    s.show_result_numbers = vals[15] != 0;
+    s.calc_global = vals[16] != 0;
+    s.usage_boost = vals[17] != 0;
+    s.single_click_launch = vals[18] != 0;
+    s.compact_empty_query = vals[19] != 0;
+    s.search_engine = (SearchEngine)vals[20];
+    s.snippet_global_expand = vals[21] != 0;
+    s.snippet_trigger_mode = (SnippetTriggerMode)vals[22];
+    s.snippet_palette_insert = vals[23] != 0;
+    s.game_mode = vals[24] != 0;
 
-        int iv = 0;
-        if (!_wcsicmp(k, L"theme")) {
-            if (*v) {
-                wchar_t *folded = fold_text(v);
-                wcsncpy(s.theme_key, folded ? folded : v, ARRAYSIZE(s.theme_key) - 1);
-                s.theme_key[ARRAYSIZE(s.theme_key) - 1] = L'\0';
-                free(folded);
-                s.theme = parse_theme_id(v);
-            }
-        }
-        else if (!_wcsicmp(k, L"start_with_windows")) s.start_with_windows = parse_bool_val(v, s.start_with_windows);
-        else if (!_wcsicmp(k, L"start_hidden_in_tray")) s.start_hidden_in_tray = parse_bool_val(v, s.start_hidden_in_tray);
-        else if (!_wcsicmp(k, L"show_tray_icon")) s.show_tray_icon = parse_bool_val(v, s.show_tray_icon);
-        else if (!_wcsicmp(k, L"always_on_top")) s.always_on_top = parse_bool_val(v, s.always_on_top);
-        else if (!_wcsicmp(k, L"hide_on_blur")) s.hide_on_blur = parse_bool_val(v, s.hide_on_blur);
-        else if (!_wcsicmp(k, L"open_on_cursor_monitor")) s.open_on_cursor_monitor = parse_bool_val(v, s.open_on_cursor_monitor);
-        else if (!_wcsicmp(k, L"remember_last_query")) s.remember_last_query = parse_bool_val(v, s.remember_last_query);
-        else if (!_wcsicmp(k, L"max_results")) {
-            if (parse_int_val(v, &iv)) s.max_results = clamp_int(iv, MAX_ROWS_MIN, MAX_ROWS_CAP);
-        }
-        else if (!_wcsicmp(k, L"window_width")) {
-            if (parse_int_val(v, &iv)) s.window_width = clamp_int(iv, WIDTH_MIN, WIDTH_MAX);
-        }
-        else if (!_wcsicmp(k, L"opacity")) {
-            if (parse_int_val(v, &iv)) s.opacity = clamp_int(iv, OPACITY_MIN, OPACITY_MAX);
-        }
-        else if (!_wcsicmp(k, L"backdrop")) s.backdrop = parse_backdrop_mode(v, s.backdrop);
-        else if (!_wcsicmp(k, L"corners")) s.corners = parse_corner_mode(v, s.corners);
-        else if (!_wcsicmp(k, L"position_mode")) s.position_mode = parse_position_mode(v, s.position_mode);
-        else if (!_wcsicmp(k, L"last_x")) {
-            if (parse_int_val(v, &iv)) s.last_x = iv;
-        }
-        else if (!_wcsicmp(k, L"last_y")) {
-            if (parse_int_val(v, &iv)) s.last_y = iv;
-        }
-        else if (!_wcsicmp(k, L"query_delay_ms")) {
-            if (parse_int_val(v, &iv)) s.query_delay_ms = clamp_int(iv, 0, QUERY_DELAY_MAX);
-        }
-        else if (!_wcsicmp(k, L"wrap_selection")) s.wrap_selection = parse_bool_val(v, s.wrap_selection);
-        else if (!_wcsicmp(k, L"show_icons")) s.show_icons = parse_bool_val(v, s.show_icons);
-        else if (!_wcsicmp(k, L"show_subtitles")) s.show_subtitles = parse_bool_val(v, s.show_subtitles);
-        else if (!_wcsicmp(k, L"show_badges")) s.show_badges = parse_bool_val(v, s.show_badges);
-        else if (!_wcsicmp(k, L"show_shortcut_hints")) s.show_shortcut_hints = parse_bool_val(v, s.show_shortcut_hints);
-        else if (!_wcsicmp(k, L"show_result_numbers")) s.show_result_numbers = parse_bool_val(v, s.show_result_numbers);
-        else if (!_wcsicmp(k, L"calc_global")) s.calc_global = parse_bool_val(v, s.calc_global);
-        else if (!_wcsicmp(k, L"usage_boost")) s.usage_boost = parse_bool_val(v, s.usage_boost);
-        else if (!_wcsicmp(k, L"single_click_launch")) s.single_click_launch = parse_bool_val(v, s.single_click_launch);
-        else if (!_wcsicmp(k, L"esc_clears_first")) s.esc_clears_first = parse_bool_val(v, s.esc_clears_first);
-        else if (!_wcsicmp(k, L"compact_empty_query")) s.compact_empty_query = parse_bool_val(v, s.compact_empty_query);
-        else if (!_wcsicmp(k, L"search_engine")) s.search_engine = parse_search_engine(v, s.search_engine);
-        else if (!_wcsicmp(k, L"snippet_global_expand")) s.snippet_global_expand = parse_bool_val(v, s.snippet_global_expand);
-        else if (!_wcsicmp(k, L"snippet_trigger_mode")) s.snippet_trigger_mode = parse_expander_trigger_mode(v, s.snippet_trigger_mode);
-        else if (!_wcsicmp(k, L"snippet_palette_insert")) s.snippet_palette_insert = parse_bool_val(v, s.snippet_palette_insert);
-        else if (!_wcsicmp(k, L"snippet_excluded_apps")) {
-            wcsncpy(s.snippet_excluded_apps, v, ARRAYSIZE(s.snippet_excluded_apps) - 1);
-            s.snippet_excluded_apps[ARRAYSIZE(s.snippet_excluded_apps) - 1] = L'\0';
-        }
-        else if (!_wcsicmp(k, L"show_clock")) s.show_clock = parse_bool_val(v, s.show_clock);
-        else if (!_wcsicmp(k, L"game_mode")) s.game_mode = parse_bool_val(v, s.game_mode);
-        /* Unknown keys are silently ignored so future/cross-platform options remain safe */
-    }
-    free(data);
+    u8_to_wide_buf(theme_u8, strlen((const char *)theme_u8), s.theme_key, ARRAYSIZE(s.theme_key));
+    if (s.theme_key[0]) s.theme = parse_theme_id(s.theme_key);
+    u8_to_wide_buf(excl_u8, strlen((const char *)excl_u8),
+                   s.snippet_excluded_apps, ARRAYSIZE(s.snippet_excluded_apps));
     *out = s;
     return true;
 }
 
 bool save_settings(const Settings *settings, wchar_t *err, size_t err_cap) {
     if (!settings) return false;
-    int max_r = clamp_int(settings->max_results, MAX_ROWS_MIN, MAX_ROWS_CAP);
-    int win_w = clamp_int(settings->window_width, WIDTH_MIN, WIDTH_MAX);
-    int opac = clamp_int(settings->opacity, OPACITY_MIN, OPACITY_MAX);
-    int delay = clamp_int(settings->query_delay_ms, 0, QUERY_DELAY_MAX);
+    uint8_t p_u8[2048], theme_u8[256] = {0}, excl_u8[1536] = {0};
+    size_t pn = w_to_u8_buf(g_settings_path, p_u8, sizeof(p_u8));
     const wchar_t *tkey = settings->theme_key[0] ? settings->theme_key : get_theme(settings->theme)->key;
-
-    WBuf b = {0};
-    bool ok = wbuf_append(&b, L"# BLaunch preferences. Unknown keys are ignored for future compatibility.\r\n") &&
-              wbuf_append_kv_str(&b, L"theme", tkey) &&
-              wbuf_append_kv_bool(&b, L"start_with_windows", settings->start_with_windows) &&
-              wbuf_append_kv_bool(&b, L"start_hidden_in_tray", settings->start_hidden_in_tray) &&
-              wbuf_append_kv_bool(&b, L"show_tray_icon", settings->show_tray_icon) &&
-              wbuf_append_kv_bool(&b, L"always_on_top", settings->always_on_top) &&
-              wbuf_append_kv_bool(&b, L"hide_on_blur", settings->hide_on_blur) &&
-              wbuf_append_kv_bool(&b, L"open_on_cursor_monitor", settings->open_on_cursor_monitor) &&
-              wbuf_append_kv_bool(&b, L"remember_last_query", settings->remember_last_query) &&
-              wbuf_append_kv_int(&b, L"max_results", max_r) &&
-              wbuf_append_kv_int(&b, L"window_width", win_w) &&
-              wbuf_append_kv_int(&b, L"opacity", opac) &&
-              wbuf_append_kv_str(&b, L"backdrop", backdrop_mode_name(settings->backdrop)) &&
-              wbuf_append_kv_str(&b, L"corners", corner_mode_name(settings->corners)) &&
-              wbuf_append_kv_str(&b, L"position_mode", position_mode_name(settings->position_mode)) &&
-              wbuf_append_kv_int(&b, L"last_x", settings->last_x) &&
-              wbuf_append_kv_int(&b, L"last_y", settings->last_y) &&
-              wbuf_append_kv_int(&b, L"query_delay_ms", delay) &&
-              wbuf_append_kv_bool(&b, L"wrap_selection", settings->wrap_selection) &&
-              wbuf_append_kv_bool(&b, L"show_icons", settings->show_icons) &&
-              wbuf_append_kv_bool(&b, L"show_subtitles", settings->show_subtitles) &&
-              wbuf_append_kv_bool(&b, L"show_badges", settings->show_badges) &&
-              wbuf_append_kv_bool(&b, L"show_shortcut_hints", settings->show_shortcut_hints) &&
-              wbuf_append_kv_bool(&b, L"show_result_numbers", settings->show_result_numbers) &&
-              wbuf_append_kv_bool(&b, L"calc_global", settings->calc_global) &&
-              wbuf_append_kv_bool(&b, L"usage_boost", settings->usage_boost) &&
-              wbuf_append_kv_bool(&b, L"single_click_launch", settings->single_click_launch) &&
-              wbuf_append_kv_bool(&b, L"esc_clears_first", settings->esc_clears_first) &&
-              wbuf_append_kv_bool(&b, L"compact_empty_query", settings->compact_empty_query) &&
-              wbuf_append_kv_str(&b, L"search_engine", search_engine_name(settings->search_engine)) &&
-              wbuf_append_kv_bool(&b, L"snippet_global_expand", settings->snippet_global_expand) &&
-              wbuf_append_kv_str(&b, L"snippet_trigger_mode", expander_trigger_mode_name(settings->snippet_trigger_mode)) &&
-              wbuf_append_kv_bool(&b, L"snippet_palette_insert", settings->snippet_palette_insert) &&
-              wbuf_append_kv_str(&b, L"snippet_excluded_apps", settings->snippet_excluded_apps) &&
-              wbuf_append_kv_bool(&b, L"show_clock", settings->show_clock) &&
-              wbuf_append_kv_bool(&b, L"game_mode", settings->game_mode);
-    if (ok) ok = write_utf8_file_atomic(g_settings_path, b.data);
-    free(b.data);
+    size_t tn = w_to_u8_buf(tkey, theme_u8, sizeof(theme_u8));
+    size_t en = w_to_u8_buf(settings->snippet_excluded_apps, excl_u8, sizeof(excl_u8));
+    int32_t vals[SETTING_INT_COUNT] = {
+        (int32_t)settings->theme,
+        settings->start_with_windows ? 1 : 0,
+        settings->start_hidden_in_tray ? 1 : 0,
+        settings->show_tray_icon ? 1 : 0,
+        settings->max_results,
+        settings->window_width,
+        (int32_t)settings->position_mode,
+        settings->last_x,
+        settings->last_y,
+        settings->query_delay_ms,
+        settings->wrap_selection ? 1 : 0,
+        settings->show_icons ? 1 : 0,
+        settings->show_subtitles ? 1 : 0,
+        settings->show_badges ? 1 : 0,
+        settings->show_shortcut_hints ? 1 : 0,
+        settings->show_result_numbers ? 1 : 0,
+        settings->calc_global ? 1 : 0,
+        settings->usage_boost ? 1 : 0,
+        settings->single_click_launch ? 1 : 0,
+        settings->compact_empty_query ? 1 : 0,
+        (int32_t)settings->search_engine,
+        settings->snippet_global_expand ? 1 : 0,
+        (int32_t)settings->snippet_trigger_mode,
+        settings->snippet_palette_insert ? 1 : 0,
+        settings->game_mode ? 1 : 0,
+    };
+    bool ok = pn > 0 && blaunch_save_settings_file(p_u8, pn, vals, SETTING_INT_COUNT,
+                                                   theme_u8, tn, excl_u8, en) != 0;
     if (!ok) {
         if (err && err_cap) {
             wcsncpy(err, L"Could not write settings.ini.", err_cap - 1);
@@ -769,16 +542,8 @@ bool save_settings(const Settings *settings, wchar_t *err, size_t err_cap) {
     return true;
 }
 
-/* Query history (history.tsv) — parsing, dedup, MRU & atomic writes live in src/history_usage.blood */
-static size_t w_to_u8_buf(const wchar_t *src, uint8_t *dst, size_t cap) {
-    if (!src || !dst || cap == 0) return 0;
-    int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, (char *)dst, (int)cap, NULL, NULL);
-    if (n <= 1) return 0;
-    return (size_t)(n - 1);
-}
-
+/* Query history persistence (delegated to Blood src/history_usage.blood). */
 void history_load(void) {
-    /* Blood history_add_file reads/updates history.tsv directly on disk via std.sys.Fs. */
 }
 
 void history_add(const wchar_t *query) {
@@ -815,15 +580,7 @@ static UsageEntry g_usage[MAX_USAGE_ENTRIES];
 static int g_usage_count = 0;
 
 static int64_t current_unix_seconds(void) {
-    FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
-    ULARGE_INTEGER uli;
-    uli.LowPart = ft.dwLowDateTime;
-    uli.HighPart = ft.dwHighDateTime;
-    const uint64_t WINDOWS_TICK = 10000000ULL;
-    const uint64_t SEC_TO_UNIX_EPOCH = 11644473600ULL;
-    if (uli.QuadPart < SEC_TO_UNIX_EPOCH * WINDOWS_TICK) return 0;
-    return (int64_t)(uli.QuadPart / WINDOWS_TICK - SEC_TO_UNIX_EPOCH);
+    return blaunch_now_unix_sec();
 }
 
 static void usage_free_all(void) {
@@ -843,42 +600,54 @@ static int usage_find_folded(const wchar_t *folded) {
 
 void usage_load(void) {
     usage_free_all();
-    wchar_t *data = read_utf8_file(g_usage_path, 512u * 1024u);
-    if (!data) return;
-    wchar_t *rest = data, *line;
-    while ((line = next_line(&rest)) && g_usage_count < MAX_USAGE_ENTRIES) {
-        if (!*line || *line == L'#') continue;
-        uint8_t line_u8[2048], key_u8[1024];
-        size_t ln = w_to_u8_buf(line, line_u8, sizeof(line_u8));
-        if (ln == 0) continue;
-        int64_t vals[2] = {0, 0};
-        int32_t kn = blaunch_parse_usage_line(line_u8, ln, key_u8, sizeof(key_u8), vals, 2);
-        if (kn <= 0) continue;
-        wchar_t key_w[1024];
-        int wn = MultiByteToWideChar(CP_UTF8, 0, (const char *)key_u8, kn, key_w, (int)ARRAYSIZE(key_w) - 1);
-        if (wn <= 0) continue;
-        key_w[wn] = L'\0';
-        wchar_t *folded = fold_text(key_w);
-        if (!folded || !*folded) {
-            free(folded);
-            continue;
+    if (!g_usage_path[0]) return;
+    uint8_t p_u8[2048];
+    size_t pn = w_to_u8_buf(g_usage_path, p_u8, sizeof(p_u8));
+    if (pn == 0) return;
+    enum { USAGE_PACK_CAP = 524288 };
+    uint8_t *pack = (uint8_t *)malloc(USAGE_PACK_CAP);
+    if (!pack) return;
+    int32_t n = blaunch_load_usage_file(p_u8, pn, pack, USAGE_PACK_CAP);
+    char *p = (char *)pack;
+    for (int32_t i = 0; i < n && g_usage_count < MAX_USAGE_ENTRIES; ++i) {
+        char *rec_end = strchr(p, '\x1E');
+        if (!rec_end) break;
+        *rec_end = '\0';
+        char *sep1 = strchr(p, '\x1F');
+        if (!sep1) { p = rec_end + 1; continue; }
+        *sep1++ = '\0';
+        char *sep2 = strchr(sep1, '\x1F');
+        if (!sep2) { p = rec_end + 1; continue; }
+        *sep2++ = '\0';
+        long long launches = _atoi64(sep1);
+        long long last_ts = _atoi64(sep2);
+        if (launches > 0 && last_ts >= 0) {
+            wchar_t key_w[1024];
+            if (u8_to_wide_buf((const uint8_t *)p, strlen(p), key_w, ARRAYSIZE(key_w))) {
+                wchar_t *folded = fold_text(key_w);
+                if (folded && *folded) {
+                    int existing = usage_find_folded(folded);
+                    if (existing >= 0) {
+                        free(folded);
+                        if ((int64_t)g_usage[existing].launches + launches > INT32_MAX)
+                            g_usage[existing].launches = INT32_MAX;
+                        else
+                            g_usage[existing].launches += (int32_t)launches;
+                        if (last_ts > g_usage[existing].last_ts) g_usage[existing].last_ts = last_ts;
+                    } else {
+                        g_usage[g_usage_count].key = folded;
+                        g_usage[g_usage_count].launches = launches > INT32_MAX ? INT32_MAX : (int32_t)launches;
+                        g_usage[g_usage_count].last_ts = last_ts;
+                        ++g_usage_count;
+                    }
+                } else {
+                    free(folded);
+                }
+            }
         }
-        int existing = usage_find_folded(folded);
-        if (existing >= 0) {
-            free(folded);
-            if ((int64_t)g_usage[existing].launches + vals[0] > INT32_MAX)
-                g_usage[existing].launches = INT32_MAX;
-            else
-                g_usage[existing].launches += (int32_t)vals[0];
-            if (vals[1] > g_usage[existing].last_ts) g_usage[existing].last_ts = vals[1];
-            continue;
-        }
-        g_usage[g_usage_count].key = folded;
-        g_usage[g_usage_count].launches = vals[0] > INT32_MAX ? INT32_MAX : (int32_t)vals[0];
-        g_usage[g_usage_count].last_ts = vals[1];
-        ++g_usage_count;
+        p = rec_end + 1;
     }
-    free(data);
+    free(pack);
 }
 
 void usage_record(const wchar_t *key) {
@@ -927,7 +696,17 @@ int32_t usage_get_count(const wchar_t *key) {
     return g_usage[idx].launches;
 }
 
-/* Hotkey parsing, validation & formatting live in src/hotkeys.blood. */
+int64_t usage_get_last_ts(const wchar_t *key) {
+    if (!g_settings.usage_boost || !key || !*key) return 0;
+    wchar_t *folded = fold_text(key);
+    if (!folded) return 0;
+    int idx = usage_find_folded(folded);
+    free(folded);
+    if (idx < 0) return 0;
+    return g_usage[idx].last_ts;
+}
+
+/* Hotkey parsing, validation, formatting & file I/O live in Blood. */
 bool validate_hotkey(Hotkey hk, wchar_t *err, size_t err_cap) {
     wchar_t dummy[1] = {0};
     return blaunch_validate_hotkey((uint32_t)hk.modifiers, (uint32_t)hk.key,
@@ -943,29 +722,17 @@ bool parse_hotkey_str(const wchar_t *value, Hotkey *out) {
     return true;
 }
 
-static bool parse_hotkey(wchar_t *value, Hotkey *out) {
-    return parse_hotkey_str(value, out);
-}
-
-static void format_hotkey(Hotkey hk, wchar_t *out, size_t cap) {
-    if (!out || !cap) return;
-    (void)blaunch_format_hotkey((uint32_t)hk.modifiers, (uint32_t)hk.key, 0, out, cap);
-}
-
 void format_hotkey_display(Hotkey hk, wchar_t *out, size_t cap) {
     if (!out || !cap) return;
     (void)blaunch_format_hotkey((uint32_t)hk.modifiers, (uint32_t)hk.key, 1, out, cap);
 }
 
 bool save_hotkeys(const Hotkey keys[2], wchar_t *err, size_t err_cap) {
-    wchar_t l_str[64] = {0};
-    format_hotkey(keys[0], l_str, ARRAYSIZE(l_str));
-    wchar_t buf[512];
-    swprintf(buf, ARRAYSIZE(buf),
-             L"# Save and choose Reload configuration in the tray, or configure in Settings > Shortcuts.\r\n"
-             L"launcher=%ls\r\n",
-             l_str);
-    if (!write_utf8_atomic(g_key_path, buf)) {
+    uint8_t p_u8[2048];
+    size_t pn = w_to_u8_buf(g_key_path, p_u8, sizeof(p_u8));
+    if (pn == 0 || blaunch_save_hotkeys_file(p_u8, pn,
+                                             (uint32_t)keys[0].modifiers,
+                                             (uint32_t)keys[0].key) == 0) {
         if (err && err_cap) {
             wcsncpy(err, L"Could not write shortcuts.ini.", err_cap - 1);
             err[err_cap - 1] = L'\0';
@@ -976,32 +743,15 @@ bool save_hotkeys(const Hotkey keys[2], wchar_t *err, size_t err_cap) {
 }
 
 static bool read_hotkeys(Hotkey out[2]) {
-    wchar_t *data = read_utf8(g_key_path);
-    if (!data) return false;
-    wchar_t *rest = data, *line;
-    bool seen[2] = {false, false}, ok = true;
+    uint8_t p_u8[2048];
+    size_t pn = w_to_u8_buf(g_key_path, p_u8, sizeof(p_u8));
+    uint32_t mv[2] = {0, 0};
+    if (pn == 0 || blaunch_load_hotkeys_file(p_u8, pn, mv, 2) == 0) return false;
+    out[0].modifiers = (UINT)mv[0];
+    out[0].key = (UINT)mv[1];
     out[1].modifiers = 0;
     out[1].key = 0;
-    while ((line = next_line(&rest))) {
-        if (!*line || *line == L'#') continue;
-        wchar_t *sep = wcschr(line, L'=');
-        if (!sep) { ok = false; break; }
-        *sep = L'\0';
-        int i = !_wcsicmp(line, L"launcher") ? 0 : (!_wcsicmp(line, L"snippets") ? 1 : -1);
-        if (i < 0 || seen[i]) { ok = false; break; }
-        wchar_t *val = sep + 1;
-        if (i == 1) {
-            /* Legacy snippets= key is ignored; Text Expander is integrated without a separate hotkey. */
-            out[1].modifiers = 0;
-            out[1].key = 0;
-        } else if (!parse_hotkey(val, &out[i])) {
-            ok = false;
-            break;
-        }
-        seen[i] = true;
-    }
-    free(data);
-    return ok && seen[0];
+    return true;
 }
 
 static bool same_key(Hotkey a, Hotkey b) {
@@ -1212,6 +962,31 @@ bool delete_snippet_by_trigger(const wchar_t *trigger) {
     return true;
 }
 
+static wchar_t *normalize_app_identity(IShellFolder *folder, PITEMID_CHILD child) {
+    STRRET parse;
+    wchar_t buf[2048];
+    if (FAILED(IShellFolder_GetDisplayNameOf(folder, child, SHGDN_FORPARSING, &parse)) ||
+        FAILED(StrRetToBufW(&parse, child, buf, ARRAYSIZE(buf)))) {
+        return NULL;
+    }
+    wchar_t *start = buf;
+    while (*start == L' ' || *start == L'\t' || *start == L'\r' || *start == L'\n') ++start;
+    size_t len = wcslen(start);
+    while (len > 0 && (start[len - 1] == L' ' || start[len - 1] == L'\t' ||
+                       start[len - 1] == L'\r' || start[len - 1] == L'\n')) {
+        start[--len] = L'\0';
+    }
+    if (len == 0) return NULL;
+    for (size_t i = 0; i < len; ++i) {
+        if (start[i] == L'/') start[i] = L'\\';
+    }
+    /* Strip redundant trailing backslash unless it is a drive root like "C:\" */
+    while (len > 1 && start[len - 1] == L'\\' && !(len == 3 && start[1] == L':')) {
+        start[--len] = L'\0';
+    }
+    return fold_text(start);
+}
+
 /* Async Windows Start Menu / Store app discovery via FOLDERID_AppsFolder */
 static DWORD WINAPI scan_apps(void *unused) {
     (void)unused;
@@ -1220,6 +995,8 @@ static DWORD WINAPI scan_apps(void *unused) {
     IShellFolder *folder = NULL;
     IEnumIDList *iter = NULL;
     Catalog result = {0};
+    wchar_t **identities = NULL;
+    size_t id_cap = 0;
     bool ok = SUCCEEDED(initialized) &&
         SUCCEEDED(SHGetKnownFolderIDList(&FOLDERID_AppsFolder, 0, NULL, &root)) &&
         SUCCEEDED(SHBindToObject(NULL, root, NULL, &IID_IShellFolder, (void **)&folder)) &&
@@ -1235,13 +1012,70 @@ static DWORD WINAPI scan_apps(void *unused) {
                     CoTaskMemFree(child);
                     continue;
                 }
-                PIDLIST_ABSOLUTE id = ILCombine(root, child);
-                if (id && !add_catalog_item(&result, ITEM_APP, name, id, NULL, NULL, NULL))
+                wchar_t *folded = fold_text(name);
+                if (!folded) {
+                    CoTaskMemFree(child);
                     ok = false;
+                    break;
+                }
+                wchar_t *cur_id = normalize_app_identity(folder, child);
+                /* Deduplicate only true duplicates (same normalized AUMID/path identity).
+                 * Two distinct apps sharing a display name are kept. Only fall back to
+                 * display-name deduplication when neither item exposes a parsing identity. */
+                bool is_dup = false;
+                for (size_t j = 0; j < result.count; ++j) {
+                    if (cur_id && identities[j]) {
+                        if (wcscmp(identities[j], cur_id) == 0) {
+                            is_dup = true;
+                            break;
+                        }
+                    } else if (!cur_id && !identities[j] &&
+                               result.items[j].fold && wcscmp(result.items[j].fold, folded) == 0) {
+                        is_dup = true;
+                        break;
+                    }
+                }
+                free(folded);
+                if (is_dup) {
+                    free(cur_id);
+                    CoTaskMemFree(child);
+                    continue;
+                }
+                PIDLIST_ABSOLUTE id = ILCombine(root, child);
+                if (id) {
+                    if (result.count == id_cap) {
+                        size_t next_cap = id_cap ? id_cap * 2 : 32;
+                        wchar_t **next_ids = realloc(identities, next_cap * sizeof(*next_ids));
+                        if (!next_ids) {
+                            free(cur_id);
+                            CoTaskMemFree(id);
+                            ok = false;
+                        } else {
+                            identities = next_ids;
+                            id_cap = next_cap;
+                        }
+                    }
+                    if (ok) {
+                        size_t idx = result.count;
+                        if (!add_catalog_item(&result, ITEM_APP, name, id, NULL, NULL, NULL)) {
+                            free(cur_id);
+                            CoTaskMemFree(id);
+                            ok = false;
+                        } else {
+                            identities[idx] = cur_id;
+                        }
+                    }
+                } else {
+                    free(cur_id);
+                }
             }
             CoTaskMemFree(child);
             if (!ok) break;
         }
+    }
+    if (identities) {
+        for (size_t i = 0; i < result.count; ++i) free(identities[i]);
+        free(identities);
     }
     if (iter) IEnumIDList_Release(iter);
     if (folder) IShellFolder_Release(folder);
@@ -1259,7 +1093,6 @@ void refresh_apps(void) {
         index_job.thread = CreateThread(NULL, 0, scan_apps, NULL, 0, NULL);
         g_index_running = index_job.thread != NULL;
         g_index_failed = !index_job.thread;
-        if (g_window) InvalidateRect(g_window, NULL, FALSE);
     }
 }
 
