@@ -2,7 +2,8 @@
 param(
     [string]$Blood = 'blood.exe',
     [string]$LlvmBin,
-    [switch]$Verify
+    [switch]$Verify,
+    [switch]$Release
 )
 
 $ErrorActionPreference = 'Stop'
@@ -41,7 +42,11 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'blood test failed.' }
     }
     # SUBSYSTEM:WINDOWS, icon, and VERSIONINFO are declared natively in package.blood.
-    & $Blood build -o $outputExe
+    if ($Release) {
+        & $Blood build --release -o $outputExe
+    } else {
+        & $Blood build -o $outputExe
+    }
     if ($LASTEXITCODE -ne 0) { throw 'blood build failed.' }
     Write-Host "Built $outputExe"
 } finally {

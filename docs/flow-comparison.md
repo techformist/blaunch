@@ -1,6 +1,6 @@
 # BLaunch and Flow Launcher
 
-BLaunch 0.1.0 (Dec 30, 2026 checkout, Blood `0.0.27`) and Flow Launcher 2.1.4, Windows x64. Flow measurements taken 28 December 2026; BLaunch size, memory, idle CPU, and test counts updated 30 December 2026 (see [perf-profile.md](perf-profile.md)).
+BLaunch 0.1.1 (Dec 30, 2026 checkout, Blood `0.0.27`) and Flow Launcher 2.1.4, Windows x64. Flow measurements taken 28 December 2026; BLaunch size, memory, idle CPU, and test counts updated 30 December 2026 (see [perf-profile.md](perf-profile.md)).
 
 **BLaunch ships as one 3.78 MB executable. Flow's installer is 101.79 MB and its installed application is 258.48 MB across 982 files.** Flow bundles .NET 9 and its desktop framework in that installed size.
 

@@ -1,6 +1,6 @@
 Package {
     name: "blaunch"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "blaunch.main"
     windows: Windows {
         icon: "assets/blaunch.ico"

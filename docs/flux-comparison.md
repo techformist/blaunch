@@ -1,6 +1,6 @@
 # BLaunch and Flux Launcher
 
-BLaunch 0.1.0 (Dec 30, 2026 checkout, Blood `0.0.27`) and Flux Launcher v0.1.148, Windows x64. Flux measurements taken 28 December 2026; BLaunch size, memory, idle CPU, and test counts updated 30 December 2026 (see [perf-profile.md](perf-profile.md)).
+BLaunch 0.1.1 (Dec 30, 2026 checkout, Blood `0.0.27`) and Flux Launcher v0.1.148, Windows x64. Flux measurements taken 28 December 2026; BLaunch size, memory, idle CPU, and test counts updated 30 December 2026 (see [perf-profile.md](perf-profile.md)).
 
 **BLaunch is 3.78 MB and Flux portable is 3.34 MB.** Both are single application executables. Flux's installer download is 3.88 MB. Both use shared Windows and Microsoft VC++ runtime libraries.
 
