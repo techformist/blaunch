@@ -72,7 +72,6 @@ pub enum SettingsMsg {
     ToggleShowIcons
     ToggleShowSubtitles
     ToggleShowBadges
-    ToggleShowHints
     ToggleShowNumbers
     SetDelayMs { val: f32 }
     ToggleWrapSelection
@@ -797,17 +796,6 @@ priv fn draw_mini_preview(s: SettingsUiState, t: blaunch.ui_theme.PaletteTokens,
                 }
             }
         }
-        if s.show_shortcut_hints {
-            blaunch.ui_theme.hairline(mut v, "mp_div", t)
-            v.row("mp_foot", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
-                let hint_st = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
-                v.text("mp_sn", blaunch.ui_theme.theme_name(s.theme_idx), hint_st)
-                v.row("mp_f_r", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                    blaunch.ui_theme.keycap(mut v, "mp_fk3", "Ctrl+K", t)
-                    v.text("mp_ft3", "Actions", hint_st)
-                }
-            }
-        }
     }
 }
 
@@ -983,10 +971,6 @@ priv fn draw_appearance_tab(s: SettingsUiState, t: blaunch.ui_theme.PaletteToken
             label: "Show item kind badges"
             desc: "Tag rows with App, Command, Snippet, or Plugin labels"
         }, .ToggleShowBadges, t)
-        switch_row(mut v, "sw_hnt", s.show_shortcut_hints, ToggleCopy {
-            label: "Show shortcut hints footer"
-            desc: "Display keycap hints along the bottom of the palette"
-        }, .ToggleShowHints, t)
         switch_row(mut v, "sw_num", s.show_result_numbers, ToggleCopy {
             label: "Show result numbers (Alt+1..9)"
             desc: "Show quick-launch Alt+number keycaps on visible rows"
@@ -1785,14 +1769,6 @@ priv fn draw_search_results(s: SettingsUiState, t: blaunch.ui_theme.PaletteToken
                 badge: "Appearance"
             }, .ToggleShowBadges, t)
         }
-        if matches_setting(q, SearchQuerySpec { title: "Show shortcut hints footer", desc: "Display keycap hints along the bottom of the palette", section: "Appearance", keywords: "hint footer keycap shortcut chrome" }) {
-            matched = matched + 1
-            switch_row(mut v, "qr_hnt", s.show_shortcut_hints, ToggleCopy {
-                label: "Show shortcut hints footer"
-                desc: "Display keycap hints along the bottom of the palette"
-                badge: "Appearance"
-            }, .ToggleShowHints, t)
-        }
         if matches_setting(q, SearchQuerySpec { title: "Show result numbers (Alt+1..9)", desc: "Show quick-launch Alt+number keycaps on visible rows", section: "Appearance", keywords: "number alt index quick launch chrome" }) {
             matched = matched + 1
             switch_row(mut v, "qr_num", s.show_result_numbers, ToggleCopy {
@@ -2071,7 +2047,7 @@ priv fn help_entries() -> Vec<HelpEntry> {
     items.push(HelpEntry {
         category: "Shortcuts"
         title: "Actions menu"
-        body: "Press Ctrl+K or Ctrl+O (or click Ctrl+K Actions in the footer) to open the searchable actions menu for the selected result: Open, Run as Admin, Copy value / path / expansion, Reveal File, Toggle Preview (Ctrl+P, side-by-side on wide palettes and stacked on narrow ones), plugin context actions, Delete, Help (F1), or Settings."
+        body: "Press Ctrl+K or Ctrl+O to open the searchable actions menu for the selected result: Open, Run as Admin, Copy value / path / expansion, Reveal File, Toggle Preview (Ctrl+P, side-by-side on wide palettes and stacked on narrow ones), plugin context actions, Delete, Help (F1), or Settings."
         token: "Ctrl+K"
         keywords: "actions menu ctrl+k ctrl+o ctrl+p copy target reveal file preview delete"
     })
@@ -2583,7 +2559,6 @@ pub fn on_settings_msg(mut s: SettingsUiState, move msg: SettingsMsg, mut cmds: 
         .ToggleShowIcons => s.show_icons = !s.show_icons
         .ToggleShowSubtitles => s.show_subtitles = !s.show_subtitles
         .ToggleShowBadges => s.show_badges = !s.show_badges
-        .ToggleShowHints => s.show_shortcut_hints = !s.show_shortcut_hints
         .ToggleShowNumbers => s.show_result_numbers = !s.show_result_numbers
         .SetDelayMs { val } => s.query_delay_ms = val
         .ToggleWrapSelection => s.wrap_selection = !s.wrap_selection

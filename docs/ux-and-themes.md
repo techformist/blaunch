@@ -139,7 +139,7 @@ All **25** keys saved by BLaunch:
 | `show_icons` | bool | bool | `true` | Displays row icon tiles / shell app icons. |
 | `show_subtitles` | bool | bool | `true` | Displays secondary target/description/preview text on each row. |
 | `show_badges` | bool | bool | `false` | Displays source badges (`Start Menu`, `Custom`, `Ad-hoc`, `Snippet`, plugin badge). |
-| `show_shortcut_hints` | bool | bool | `true` | Displays key-hint chips in the palette footer. |
+| `show_shortcut_hints` | bool | bool | `true` | Deprecated (retained for config/ABI compatibility; palette footer was removed). |
 | `show_result_numbers` | bool | bool | `false` | Displays `Alt+1`–`Alt+9` quick-launch index markers on actionable rows. |
 | `calc_global` | bool | bool | `true` | Evaluates math expressions inline without requiring `=`. |
 | `usage_boost` | bool | bool | `true` | Boosts frequently/recently used items using `usage.tsv`. |

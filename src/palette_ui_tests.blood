@@ -270,23 +270,25 @@ test "palette respects max_results limit when rendering rows" {
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
 }
 
-test "palette header omits ? button while footer uses compact blended height" {
+test "palette omits ? button and footer while keeping snippets mode exit pill in header" {
     let s = PaletteState.with_demo_rows()
-    s.show_hints = false
-    let h_no_foot = PaletteState.desired_height(s)
-    s.show_hints = true
-    let h_foot = PaletteState.desired_height(s)
-    assert h_foot - h_no_foot == 28.0
-
-    let w = ui.Scene.open<PaletteMsg>(64, 660.0, h_foot)
+    let w = ui.Scene.open<PaletteMsg>(64, 660.0, PaletteState.desired_height(s))
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
     let q_btn = ui.key("pal").child("pal_root").child("search_bar").child("sb_right").child("q_hint_btn")
     assert w.rect_of(q_btn).is_none()
 
-    // Footer omits the Tools discovery hint in zero-query Apps mode as well as query/Snippets modes.
-    let tools_hint = ui.key("pal").child("pal_root").child("pal_foot").child("tools_hint")
-    assert w.rect_of(tools_hint).is_none()
+    let foot = ui.key("pal").child("pal_root").child("pal_foot")
+    assert w.rect_of(foot).is_none()
+
+    let mode_btn = ui.key("pal").child("pal_root").child("search_bar").child("sb_right").child("mode_btn")
+    assert w.rect_of(mode_btn).is_none()
+
+    s.snippets_mode = true
+    let w_snip = ui.Scene.open<PaletteMsg>(64, 660.0, PaletteState.desired_height(s))
+    let _ = w_snip.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
+    assert w_snip.rect_of(mode_btn).is_some()
+    assert w_snip.rect_of(foot).is_none()
 }
 
 test "palette distinguishes calculator errors from copyable results" {

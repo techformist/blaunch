@@ -560,7 +560,6 @@ priv fn mirror_settings_to_ui(mut s: AppState) {
     s.palette.show_icons = s.settings.show_icons
     s.palette.show_subtitles = s.settings.show_subtitles
     s.palette.show_badges = s.settings.show_badges
-    s.palette.show_hints = s.settings.show_shortcut_hints
     s.palette.show_result_numbers = s.settings.show_result_numbers
     s.palette.single_click_launch = s.settings.single_click_launch
     s.palette.wrap_selection = s.settings.wrap_selection

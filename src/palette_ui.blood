@@ -62,7 +62,6 @@ pub struct PaletteState {
     pub show_icons: bool = true
     pub show_subtitles: bool = true
     pub show_badges: bool = false
-    pub show_hints: bool = true
     pub show_result_numbers: bool = false
     pub single_click_launch: bool = true
     pub wrap_selection: bool = true
@@ -311,15 +310,14 @@ priv fn actions_drawer_height(s: PaletteState) -> f32 {
 
 pub fn PaletteState.desired_height(s: PaletteState) -> f32 {
     let base: f32 = 54.0 + 1.0
-    let foot: f32 = if s.show_hints { 28.0 } else { 0.0 }
     let toast_h: f32 = if !s.toast_text.is_empty() { 34.0 } else { 0.0 }
     let act_h: f32 = actions_drawer_height(s)
     if s.rows.is_empty() {
         if s.query.is_empty() && s.compact_empty_query && !s.actions_open {
-            return base + foot + toast_h + 2.0
+            return base + toast_h + 2.0
         }
         let empty_h: f32 = if s.snippets_mode { 112.0 } else { 84.0 }
-        return std.num.clamp((base + empty_h + act_h + foot + toast_h).to_i32(), 96, 660).to_f32()
+        return std.num.clamp((base + empty_h + act_h + toast_h).to_i32(), 96, 660).to_f32()
     }
     let row_h: f32 = if s.show_subtitles { 50.0 } else { 38.0 }
     let vis = std.num.min(s.rows.len().to_i32(), std.num.clamp(s.max_results, 5, 12))
@@ -328,7 +326,7 @@ pub fn PaletteState.desired_height(s: PaletteState) -> f32 {
     let prev_h: f32 = preview_panel_height(s)
     let raw_list_h: f32 = header_h + vis.to_f32() * row_h + hero_extra + 16.0
     let body_h: f32 = if uses_side_preview(s) && raw_list_h < 180.0 { 180.0 } else { raw_list_h }
-    std.num.clamp((base + body_h + prev_h + act_h + foot + toast_h).to_i32(), 96, 660).to_f32()
+    std.num.clamp((base + body_h + prev_h + act_h + toast_h).to_i32(), 96, 660).to_f32()
 }
 
 pub fn update_palette(mut s: PaletteState, move msg: PaletteMsg) {
@@ -1241,6 +1239,19 @@ pub fn draw_palette(s: PaletteState, mut v: ui.View<PaletteMsg>) {
             }
 
             v.row("sb_right", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                if s.snippets_mode {
+                    let mode_st = v.style(ui.Style {
+                        bg: .Some(t.accent_soft)
+                        hover_bg: .Some(t.hover)
+                        border: .Some(t.accent_text.with_alpha(0.45))
+                        border_w: 1.0
+                        radius: 99.0
+                        pad: ui.Insets.xy(8.0, 2.0)
+                        font: blaunch.ui_theme.font_keycap()
+                        color: .Some(t.accent_text)
+                    })
+                    v.button_styled("mode_btn", "Snippets  ×", mode_st, PaletteMsg.ToggleMode)
+                }
                 if s.game_mode {
                     let gm_st = v.style(ui.Style {
                         bg: .Some(t.warn_soft)
@@ -1398,43 +1409,6 @@ pub fn draw_palette(s: PaletteState, mut v: ui.View<PaletteMsg>) {
                 }
                 v.on_click(PaletteMsg.DismissToast)
             }
-        }
-
-        // --- 6. Subtle blended footer matching the palette canvas ---
-        if s.show_hints {
-            let foot_st = v.style(ui.Style {
-                bg: .Some(t.canvas)
-                pad: ui.Insets.xy(14.0, 2.0)
-            })
-            v.row("pal_foot", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, justify: if s.snippets_mode { .SpaceBetween } else { .End }, style: foot_st }) { mut v =>
-                if s.snippets_mode {
-                    v.row("fl", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                        let mode_st = v.style(ui.Style {
-                            bg: .Some(t.accent_soft)
-                            hover_bg: .Some(t.hover)
-                            border: .Some(t.accent_text.with_alpha(0.45))
-                            border_w: 1.0
-                            radius: 5.0
-                            pad: ui.Insets.xy(8.0, 2.0)
-                            font: blaunch.ui_theme.font_keycap()
-                            color: .Some(t.accent_text)
-                        })
-                        v.button_styled("mode_btn", "Snippets  ·  Back to Apps", mode_st, PaletteMsg.ToggleMode)
-                    }
-                }
-                v.row("fr", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                    let act_btn_st = v.style(ui.Style {
-                        hover_bg: .Some(t.hover)
-                        radius: 4.0
-                        pad: ui.Insets.xy(4.0, 2.0)
-                    })
-                    v.row("hk_act_wrap", ui.Box { w: .Hug, style: act_btn_st }) { mut v =>
-                        blaunch.ui_theme.keycap_hint(mut v, "hk_act", "Ctrl+K", "Actions", t)
-                    }
-                    v.on_click(PaletteMsg.ToggleActions)
-                }
-            }
-            v.on_drag({ ev => if ev.kind is .Start { .Some(PaletteMsg.BeginDrag) } else { .None } })
         }
     }
 }
