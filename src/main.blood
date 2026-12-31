@@ -1,7 +1,7 @@
 namespace blaunch
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, blaunch.os.BLaunchOs } { blaunch.app.run() }
+    provide { ui.WindowHost, blaunch.os.BLaunchOs, std.sys.SystemFs, std.sys.Clock.Live } { blaunch.app.run() }
 }
 
 fn word_break(c: u16) -> bool {

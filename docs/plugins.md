@@ -86,7 +86,8 @@ All install and update operations run on a background worker thread and emit
   - Max total inflated bytes: **128 MiB**
 - **Install local folder**: Select an unpacked folder containing a valid
   `plugin.json`. BLaunch validates the manifest and copies the plugin into
-  `%LOCALAPPDATA%\BLaunch\plugins\<plugin-id>\`.
+  `<config-dir>\plugins\<plugin-id>\` (`%LOCALAPPDATA%\BLaunch\plugins\<plugin-id>\`
+  by default, or `<exe_dir>\data\plugins\<plugin-id>\` in portable mode).
 - **Link / Install from GitHub**: Enter `owner/repo` or an HTTPS GitHub URL
   (`https://github.com/owner/repo`). Validated in Blood via
   `blaunch_normalize_github_repo`, downloaded with a `20` s metadata timeout and

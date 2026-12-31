@@ -1,0 +1,195 @@
+namespace blaunch.updater
+
+test "parse_semver handles valid versions, v prefix, prerelease, build, and rejects invalid input" {
+    let .Some(v1) = parse_semver("  v0.1.1  ") else {
+        assert false
+        return
+    }
+    assert v1.major == 0u64
+    assert v1.minor == 1u64
+    assert v1.patch == 1u64
+    assert v1.prerelease == ""
+
+    let .Some(v2) = parse_semver("V1.2") else {
+        assert false
+        return
+    }
+    assert v2.major == 1u64
+    assert v2.minor == 2u64
+    assert v2.patch == 0u64
+
+    let .Some(v3) = parse_semver("2.3.4-alpha.1+build.42") else {
+        assert false
+        return
+    }
+    assert v3.major == 2u64
+    assert v3.minor == 3u64
+    assert v3.patch == 4u64
+    assert v3.prerelease == "alpha.1"
+
+    assert parse_semver("") is .None
+    assert parse_semver("v") is .None
+    assert parse_semver("1") is .None
+    assert parse_semver("1.2.3.4") is .None
+    assert parse_semver("1.2.") is .None
+    assert parse_semver("1.2.x") is .None
+    assert parse_semver("1.2.3-") is .None
+    assert parse_semver("1.2.3+") is .None
+    assert parse_semver("1.2.3-alpha..1") is .None
+    assert parse_semver("1.2.3 junk") is .None
+}
+
+test "compare_semver and is_newer_version order numeric and prerelease versions accurately" {
+    assert is_newer_version("v0.1.1", "0.1.2")
+    assert !is_newer_version("0.1.2", "v0.1.1")
+    assert !is_newer_version("v0.1.1", "0.1.1")
+    assert is_newer_version("0.1.2", "0.1.10")
+    assert !is_newer_version("0.1.10", "0.1.2")
+
+    // Prerelease ordering per SemVer 2.0.0
+    assert is_newer_version("1.0.0-alpha.1", "1.0.0")
+    assert !is_newer_version("1.0.0", "1.0.0-alpha.1")
+    assert is_newer_version("1.0.0-alpha.2", "1.0.0-alpha.10")
+    assert is_newer_version("1.0.0-1", "1.0.0-alpha")
+    assert is_newer_version("1.0.0-alpha", "1.0.0-beta")
+    assert is_newer_version("1.0.0-alpha", "1.0.0-alpha.1")
+
+    // Build metadata ignored in precedence
+    let .Some(a) = parse_semver("1.0.0+001") else { assert false; return }
+    let .Some(b) = parse_semver("1.0.0+20130313") else { assert false; return }
+    assert compare_semver(a, b) == 0
+
+    // Invalid inputs never trigger update
+    assert !is_newer_version("0.1.1", "not-a-version")
+    assert !is_newer_version("bad", "0.2.0")
+}
+
+test "is_allowed_update_url enforces HTTPS and strict GitHub host allowlist" {
+    assert is_allowed_update_url("https://api.github.com/repos/techformist/blaunch/releases/latest")
+    assert is_allowed_update_url("https://github.com/techformist/blaunch/releases/download/v0.1.2/BLaunch.exe")
+    assert is_allowed_update_url("https://objects.githubusercontent.com/github-production-release-asset/12345")
+    assert is_allowed_update_url("https://release-assets.githubusercontent.com/asset.exe")
+    assert is_allowed_update_url("HTTPS://API.GITHUB.COM:443/repos/techformist/blaunch/releases/latest")
+
+    assert !is_allowed_update_url("")
+    assert !is_allowed_update_url("http://github.com/techformist/blaunch/releases/latest")
+    assert !is_allowed_update_url("https://evil.com/BLaunch.exe")
+    assert !is_allowed_update_url("https://github.com.evil.com/BLaunch.exe")
+    assert !is_allowed_update_url("https://github.com@evil.com/BLaunch.exe")
+    assert !is_allowed_update_url("https://github.com:8443/BLaunch.exe")
+    assert !is_allowed_update_url("https://github.com:80/BLaunch.exe")
+    assert !is_allowed_update_url("https://github.com\\evil.com/BLaunch.exe")
+    assert !is_allowed_update_url("https://github.com/a b")
+    assert !is_allowed_update_url("https://github.com/a\nb")
+    assert !is_allowed_update_url("https://github.com/a#frag")
+}
+
+test "normalize_sha256_digest validates and lowercases digests" {
+    let hex_upper = "0D9DF538F8BE481957C7CAFF16A23290BD3A638CBC2EFE7E9A0D840E4FE233BC"
+    let hex_lower = "0d9df538f8be481957c7caff16a23290bd3a638cbc2efe7e9a0d840e4fe233bc"
+    let .Some(d1) = normalize_sha256_digest("SHA256:${hex_upper}") else { assert false; return }
+    assert d1 == hex_lower
+    let .Some(d2) = normalize_sha256_digest("  ${hex_lower}  ") else { assert false; return }
+    assert d2 == hex_lower
+    assert normalize_sha256_digest("md5:${hex_lower}") is .None
+    assert normalize_sha256_digest("0d9df5") is .None
+    assert normalize_sha256_digest("sha256:zzzzf538f8be481957c7caff16a23290bd3a638cbc2efe7e9a0d840e4fe233bc") is .None
+}
+
+test "parse_latest_release_json parses real techformist/blaunch release schema" {
+    let real_json = "{\"tag_name\":\"v0.1.1\",\"name\":\"BLaunch v0.1.1\",\"html_url\":\"https://github.com/techformist/blaunch/releases/tag/v0.1.1\",\"published_at\":\"2026-04-01T12:00:00Z\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"BLaunch.exe\",\"size\":1234567,\"digest\":\"sha256:0d9df538f8be481957c7caff16a23290bd3a638cbc2efe7e9a0d840e4fe233bc\",\"browser_download_url\":\"https://github.com/techformist/blaunch/releases/download/v0.1.1/BLaunch.exe\"},{\"name\":\"SHA256SUMS.txt\",\"size\":120,\"browser_download_url\":\"https://github.com/techformist/blaunch/releases/download/v0.1.1/SHA256SUMS.txt\"}]}"
+    let info = match parse_latest_release_json(real_json) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert info.tag_name == "v0.1.1"
+    assert info.version == "0.1.1"
+    assert info.name == "BLaunch v0.1.1"
+    assert info.html_url == "https://github.com/techformist/blaunch/releases/tag/v0.1.1"
+    assert info.published_at == "2026-04-01T12:00:00Z"
+    assert !info.draft
+    assert !info.prerelease
+    assert info.asset_name == "BLaunch.exe"
+    assert info.asset_size == 1234567u64
+    assert info.asset_sha256 == "0d9df538f8be481957c7caff16a23290bd3a638cbc2efe7e9a0d840e4fe233bc"
+    assert !info.asset_is_zip
+    assert info.sums_url == "https://github.com/techformist/blaunch/releases/download/v0.1.1/SHA256SUMS.txt"
+}
+
+test "parse_latest_release_json supports zip fallback and rejects draft, prerelease, evil host, bad JSON" {
+    let zip_json = "{\"tag_name\":\"v0.2.0\",\"name\":\"v0.2.0\",\"html_url\":\"https://evil.example/tag\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"BLaunch-win64.zip\",\"size\":204800,\"browser_download_url\":\"https://release-assets.githubusercontent.com/BLaunch-win64.zip\"},{\"name\":\"SHA256SUMS.txt\",\"size\":90,\"browser_download_url\":\"https://github.com/techformist/blaunch/releases/download/v0.2.0/SHA256SUMS.txt\"}]}"
+    let zinfo = match parse_latest_release_json(zip_json) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert zinfo.asset_is_zip
+    assert zinfo.asset_name == "BLaunch-win64.zip"
+    assert zinfo.html_url == "https://github.com/techformist/blaunch/releases/latest"
+    assert zinfo.asset_sha256 == ""
+    assert zinfo.sums_url != ""
+
+    // Draft rejected
+    let draft_json = "{\"tag_name\":\"v0.2.0\",\"draft\":true,\"prerelease\":false,\"assets\":[{\"name\":\"BLaunch.exe\",\"size\":100000,\"browser_download_url\":\"https://github.com/techformist/blaunch/releases/download/v0.2.0/BLaunch.exe\"}]}"
+    assert parse_latest_release_json(draft_json) is .Err(_)
+
+    // Prerelease rejected
+    let pre_json = "{\"tag_name\":\"v0.2.0-beta.1\",\"draft\":false,\"prerelease\":true,\"assets\":[{\"name\":\"BLaunch.exe\",\"size\":100000,\"browser_download_url\":\"https://github.com/techformist/blaunch/releases/download/v0.2.0-beta.1/BLaunch.exe\"}]}"
+    assert parse_latest_release_json(pre_json) is .Err(_)
+
+    // Disallowed host rejected
+    let evil_json = "{\"tag_name\":\"v0.2.0\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"BLaunch.exe\",\"size\":100000,\"browser_download_url\":\"https://evil.com/BLaunch.exe\"}]}"
+    assert parse_latest_release_json(evil_json) is .Err(_)
+
+    // Oversized asset rejected
+    let big_json = "{\"tag_name\":\"v0.2.0\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"BLaunch.exe\",\"size\":99999999,\"browser_download_url\":\"https://github.com/techformist/blaunch/releases/download/v0.2.0/BLaunch.exe\"}]}"
+    assert parse_latest_release_json(big_json) is .Err(_)
+
+    // Invalid JSON rejected
+    assert parse_latest_release_json("{not valid json") is .Err(_)
+    assert parse_latest_release_json("[]") is .Err(_)
+}
+
+test "update.ini round-trip, should_auto_check, and MemFs persistence" {
+    let cfg = UpdateConfig {
+        auto_check: false
+        last_check_ts: 1700000000
+        etag: "W/\"abc123\"\r\ninjected=true"
+    }
+    let text = format_update_ini(cfg)
+    assert !text.contains("\r\ninjected=true")
+    let parsed = parse_update_ini("${text}unknown_key=xyz\r\n")
+    assert !parsed.auto_check
+    assert parsed.last_check_ts == 1700000000
+    assert parsed.etag == "W/\"abc123\"injected=true"
+
+    // should_auto_check rules
+    assert !should_auto_check(UpdateConfig { auto_check: false, last_check_ts: 0, etag: "" }, 100000)
+    assert should_auto_check(UpdateConfig { auto_check: true, last_check_ts: 0, etag: "" }, 100000)
+    assert should_auto_check(UpdateConfig { auto_check: true, last_check_ts: 200000, etag: "" }, 100000)
+    assert !should_auto_check(UpdateConfig { auto_check: true, last_check_ts: 100000, etag: "" }, 100000 + UPDATE_CHECK_INTERVAL_SEC - 1)
+    assert should_auto_check(UpdateConfig { auto_check: true, last_check_ts: 100000, etag: "" }, 100000 + UPDATE_CHECK_INTERVAL_SEC)
+
+    provide { std.sys.MemFs } {
+        let def = load_update_config("update.ini")
+        assert def.auto_check
+        assert def.last_check_ts == 0
+        assert def.etag == ""
+
+        let saved = UpdateConfig {
+            auto_check: true
+            last_check_ts: 1750000000
+            etag: "\"etag-v1\""
+        }
+        assert save_update_config("update.ini", saved)
+        let loaded = load_update_config("update.ini")
+        assert loaded.auto_check
+        assert loaded.last_check_ts == 1750000000
+        assert loaded.etag == "\"etag-v1\""
+    }
+}

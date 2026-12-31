@@ -284,21 +284,9 @@ test "palette header omits ? button while footer uses compact blended height" {
     let q_btn = ui.key("pal").child("pal_root").child("search_bar").child("sb_right").child("q_hint_btn")
     assert w.rect_of(q_btn).is_none()
 
-    // Zero-query footer displays the unobtrusive Tools discovery hint.
+    // Footer omits the Tools discovery hint in zero-query Apps mode as well as query/Snippets modes.
     let tools_hint = ui.key("pal").child("pal_root").child("pal_foot").child("tools_hint")
-    assert w.rect_of(tools_hint).is_some()
-
-    // Hint hides while typing a query or switching into Snippets mode.
-    s.query = "term"
-    let w_q = ui.Scene.open<PaletteMsg>(64, 660.0, PaletteState.desired_height(s))
-    let _ = w_q.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
-    assert w_q.rect_of(tools_hint).is_none()
-
-    s.query = ""
-    s.snippets_mode = true
-    let w_sn = ui.Scene.open<PaletteMsg>(64, 660.0, PaletteState.desired_height(s))
-    let _ = w_sn.step_with(s, mut sh, ui.OutlineText {}, draw_scoped)
-    assert w_sn.rect_of(tools_hint).is_none()
+    assert w.rect_of(tools_hint).is_none()
 }
 
 test "palette distinguishes calculator errors from copyable results" {

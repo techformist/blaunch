@@ -52,6 +52,14 @@ pub struct AppState {
     pub last_poll_ms: u64 = 32u64
     pub last_wake_hwnd: u64 = 0u64
     pub settings_dirty: bool = false
+    pub update_cfg: blaunch.updater.UpdateConfig = blaunch.updater.UpdateConfig {}
+    pub update_cfg_path: str = ""
+    pub update_dir: str = ""
+    pub update_release: Option<blaunch.updater.ReleaseInfo> = .None
+    pub update_staged_path: str = ""
+    pub update_staged_sha256: str = ""
+    pub update_manual_check: bool = false
+    pub update_phase: i32 = 0 // 0=idle, 1=checking, 2=downloading
 }
 
 priv fn desired_poll_ms(
@@ -60,8 +68,9 @@ priv fn desired_poll_ms(
     plugins_loading: bool,
     has_toast: bool,
     saved_active: bool,
+    update_busy: bool,
 ) -> u64 {
-    if palette_visible || hub_open || plugins_loading || has_toast || saved_active {
+    if palette_visible || hub_open || plugins_loading || has_toast || saved_active || update_busy {
         32u64
     } else {
         250u64
@@ -185,6 +194,245 @@ priv fn sync_exe_path_from_os(mut s: AppState) needs { blaunch.os.BLaunchOs } {
     let p = if n > 0 { u8_to_str(b, n) } else { "BLaunch.exe" }
     s.settings.exe_path = p.clone()
     s.manager.exe_path = p
+}
+
+priv fn cstr_u8_to_str(buf: [u8]) -> str {
+    let n: u64 = 0u64
+    while n < buf.len() && buf[n] != 0u8 {
+        n = n + 1u64
+    }
+    if n == 0u64 { return "" }
+    std.text.from_utf8_lossy(buf[0..n])
+}
+
+priv fn now_unix_sec() -> i64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 { 0 } else { ns / 1_000_000_000 }
+}
+
+priv fn update_init_paths(mut s: AppState) needs { blaunch.os.BLaunchOs, std.sys.Fs } {
+    let b: [u8; 1024] = [0; 1024]
+    let n = blaunch.os.BLaunchOs.config_dir(mut b)
+    let cfg_dir = if n > 0 { u8_to_str(b, n) } else { "" }
+    if !cfg_dir.is_empty() {
+        s.update_cfg_path = std.path.join(cfg_dir, "update.ini")
+        s.update_dir = std.path.join(cfg_dir, "updates")
+        s.update_cfg = blaunch.updater.load_update_config(s.update_cfg_path)
+    }
+    s.settings.app_version = blaunch.updater.APP_VERSION
+    s.settings.auto_check_updates = s.update_cfg.auto_check
+    s.settings.update_can_apply = blaunch.os.BLaunchOs.can_write_exe_dir() != 0
+}
+
+priv fn update_save_cfg(s: AppState) needs { std.sys.Fs } {
+    if s.update_cfg_path.is_empty() { return }
+    let _ok = blaunch.updater.save_update_config(s.update_cfg_path, s.update_cfg)
+}
+
+priv fn start_update_check(mut s: AppState, manual: bool) needs { blaunch.os.BLaunchOs } {
+    if s.update_phase != 0 {
+        if manual {
+            s.settings.update_state = 2
+            s.settings.update_status = "Update check is already in progress."
+        }
+        return
+    }
+    let url_b = std.bytes.of_str(blaunch.updater.GITHUB_LATEST_API_URL)
+    let etag_src = if manual { "" } else { s.update_cfg.etag }
+    let etag_b = std.bytes.of_str(etag_src)
+    let ok = blaunch.os.BLaunchOs.update_check_start(url_b.view_of(), etag_b.view_of())
+    if ok != 0 {
+        s.update_phase = 1
+        s.update_manual_check = manual
+        if manual {
+            s.settings.update_state = 2
+            s.settings.update_status = "Checking GitHub Releases..."
+        }
+    } else if manual {
+        s.settings.update_state = 6
+        s.settings.update_status = "Could not start update check."
+    }
+}
+
+priv fn start_update_download(mut s: AppState) needs { blaunch.os.BLaunchOs } {
+    if s.update_phase != 0 {
+        s.settings.update_state = 4
+        s.settings.update_status = "An update operation is already in progress."
+        return
+    }
+    let rel_opt = s.update_release
+    let .Some(rel) = rel_opt else {
+        s.settings.update_state = 6
+        s.settings.update_status = "No update release selected. Check for updates first."
+        return
+    }
+    if s.update_dir.is_empty() {
+        s.settings.update_state = 6
+        s.settings.update_status = "Could not locate BLaunch updates directory."
+        return
+    }
+    if !blaunch.updater.is_allowed_update_url(rel.asset_url) {
+        s.settings.update_can_apply = false
+        s.settings.update_state = 3
+        s.settings.update_status = "Update URL is not allowlisted; please open the release page."
+        return
+    }
+    if rel.asset_sha256.is_empty() {
+        s.settings.update_can_apply = false
+        s.settings.update_state = 3
+        s.settings.update_status = "Release v${rel.version} has no SHA-256 digest; please open the release page."
+        return
+    }
+    let fname = if rel.asset_is_zip { "BLaunch-update.zip" } else { "BLaunch.exe" }
+    let dest = std.path.join(s.update_dir, fname)
+    let url_b = std.bytes.of_str(rel.asset_url)
+    let dest_b = std.bytes.of_str(dest)
+    let sha_b = std.bytes.of_str(rel.asset_sha256)
+    let ok = blaunch.os.BLaunchOs.update_download_start(url_b.view_of(), dest_b.view_of(), sha_b.view_of())
+    if ok != 0 {
+        s.update_phase = 2
+        s.update_staged_path = dest
+        s.update_staged_sha256 = rel.asset_sha256.clone()
+        s.settings.update_state = 4
+        s.settings.update_status = "Downloading & verifying v${rel.version}..."
+    } else {
+        s.settings.update_state = 6
+        s.settings.update_status = "Could not start update download."
+    }
+}
+
+priv fn find_exe_in_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let full = std.path.join(dir, e.name)
+        match e.kind {
+            .File => {
+                if std.text.eq_ignore_ascii_case(e.name, "BLaunch.exe") {
+                    return .Some(full)
+                }
+            }
+            .Dir | .Symlink | .Other => {}
+        }
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        match e.kind {
+            .Dir => {
+                let sub = std.path.join(dir, e.name)
+                if find_exe_in_dir(sub) is .Some(found) {
+                    return .Some(found)
+                }
+            }
+            .File | .Symlink | .Other => {}
+        }
+    }
+    .None
+}
+
+priv fn handle_update_done(mut s: AppState) needs { blaunch.os.BLaunchOs, std.sys.Fs, std.sys.Clock } {
+    let meta: [i32; 5] = [0; 5]
+    let body = Vec.filled(524288u64, 0u8)
+    let etag: [u8; 256] = [0; 256]
+    let got = blaunch.os.BLaunchOs.update_take_result(mut meta, mut body.items.slice_mut(0u64, body.len()), mut etag)
+    if got == 0 { return }
+    let op = meta[0]
+    let st = meta[1]
+    let http_status = meta[2]
+    let body_len = if meta[3] > 0 { std.num.min(meta[3].to_u64(), body.len()) } else { 0u64 }
+    let etag_len = if meta[4] > 0 { meta[4] } else { 0 }
+    let body_str = std.text.from_utf8_lossy(body.view_of()[0..body_len])
+    let etag_str = u8_to_str(etag, etag_len)
+
+    let manual = s.update_manual_check
+    s.update_phase = 0
+    s.update_manual_check = false
+
+    if op == blaunch.os.UPD_OP_CHECK {
+        if st == blaunch.os.UPD_STATUS_NOT_MODIFIED {
+            s.update_cfg.last_check_ts = now_unix_sec()
+            update_save_cfg(s)
+            if manual {
+                s.settings.update_state = 1
+                s.settings.update_status = "You're on the latest version (v${blaunch.updater.APP_VERSION})."
+            }
+            return
+        }
+        if st != blaunch.os.UPD_STATUS_OK {
+            if manual {
+                s.settings.update_state = 6
+                let fallback = if http_status > 0 { "GitHub returned HTTP ${http_status}." } else { "Could not check for updates." }
+                s.settings.update_status = if body_str.is_empty() { fallback } else { body_str }
+            }
+            return
+        }
+        s.update_cfg.last_check_ts = now_unix_sec()
+        if !etag_str.is_empty() {
+            s.update_cfg.etag = etag_str
+        }
+        update_save_cfg(s)
+        let parsed = blaunch.updater.parse_latest_release_json(body_str)
+        match move parsed {
+            .Err(err_msg) => {
+                if manual {
+                    s.settings.update_state = 6
+                    s.settings.update_status = err_msg
+                }
+            }
+            .Ok(rel) => {
+                if blaunch.updater.is_newer_version(blaunch.updater.APP_VERSION, rel.version) {
+                    let writable = blaunch.os.BLaunchOs.can_write_exe_dir() != 0
+                    let has_asset = !rel.asset_url.is_empty() && !rel.asset_sha256.is_empty()
+                    s.settings.update_latest_version = rel.version.clone()
+                    s.settings.update_release_url = rel.html_url.clone()
+                    s.settings.update_asset_is_zip = rel.asset_is_zip
+                    s.settings.update_can_apply = writable && has_asset
+                    s.settings.update_state = 3
+                    s.settings.update_status = if writable && has_asset {
+                        "Update v${rel.version} is available."
+                    } else if !writable {
+                        "Update v${rel.version} is available (install folder is read-only — download from release page)."
+                    } else {
+                        "Update v${rel.version} is available (open release page to install)."
+                    }
+                    s.update_release = .Some(rel)
+                } else {
+                    s.update_release = .None
+                    if manual {
+                        s.settings.update_state = 1
+                        s.settings.update_status = "You're on the latest version (v${blaunch.updater.APP_VERSION})."
+                    }
+                }
+            }
+        }
+    } else if op == blaunch.os.UPD_OP_DOWNLOAD {
+        if st != blaunch.os.UPD_STATUS_OK {
+            s.settings.update_state = 6
+            s.settings.update_status = if body_str.is_empty() { "Download or verification failed." } else { body_str }
+            return
+        }
+        if s.settings.update_asset_is_zip {
+            let extract_dir = std.path.join(s.update_dir, "extracted")
+            let ext_res = blaunch.extract_zip_safe(s.update_staged_path, extract_dir)
+            if ext_res is .Err(msg) {
+                s.settings.update_state = 6
+                s.settings.update_status = msg
+                return
+            }
+            let found_exe = find_exe_in_dir(extract_dir)
+            let .Some(exe_p) = found_exe else {
+                s.settings.update_state = 6
+                s.settings.update_status = "Update zip did not contain BLaunch.exe."
+                return
+            }
+            s.update_staged_path = exe_p
+            s.update_staged_sha256 = ""
+        }
+        s.settings.update_state = 5
+        s.settings.update_status = "Update v${s.settings.update_latest_version} verified and ready. Restart to apply."
+    }
 }
 
 priv fn sync_game_mode(mut s: AppState) needs { blaunch.os.BLaunchOs } {
@@ -680,7 +928,7 @@ priv fn handle_cli_command(mut s: AppState, raw: str) needs { blaunch.os.BLaunch
     }
 }
 
-priv fn flush_os_requests(mut s: AppState) needs { blaunch.os.BLaunchOs } {
+priv fn flush_os_requests(mut s: AppState) needs { blaunch.os.BLaunchOs, std.sys.Fs, std.sys.Clock } {
     // 0. Periodic Game Mode sync (~once per second regardless of adaptive poll interval)
     s.clock_elapsed_ms = s.clock_elapsed_ms + s.last_poll_ms.to_i32()
     if s.clock_elapsed_ms >= 1000 {
@@ -761,6 +1009,8 @@ priv fn flush_os_requests(mut s: AppState) needs { blaunch.os.BLaunchOs } {
             run_query(mut s, s.palette.query.clone(), s.palette.snippets_mode)
         } else if ev == blaunch.os.EV_ICON_READY {
             // Wakeup signal; sync_app_icons runs at the end of the frame loop.
+        } else if ev == blaunch.os.EV_UPDATE_DONE {
+            handle_update_done(mut s)
         } else if ev == blaunch.os.EV_QUIT {
             s.quit_req = true
         }
@@ -1066,6 +1316,34 @@ priv fn flush_os_requests(mut s: AppState) needs { blaunch.os.BLaunchOs } {
             s.settings.game_mode = enabled
             s.palette.game_mode = enabled
             sync_hotkeys_from_os(mut s)
+        }
+        .SetAutoCheckUpdates { on } => {
+            s.update_cfg.auto_check = on
+            update_save_cfg(s)
+        }
+        .CheckForUpdates => {
+            start_update_check(mut s, true)
+        }
+        .DownloadUpdate => {
+            start_update_download(mut s)
+        }
+        .ApplyUpdate => {
+            if s.update_staged_path.is_empty() {
+                s.settings.update_state = 6
+                s.settings.update_status = "No verified update file staged."
+            } else {
+                let path_b = std.bytes.of_str(s.update_staged_path)
+                let sha_b = std.bytes.of_str(s.update_staged_sha256)
+                let err_b: [u8; 512] = [0; 512]
+                let ok = blaunch.os.BLaunchOs.update_apply_exe(path_b.view_of(), sha_b.view_of(), mut err_b)
+                if ok != 0 {
+                    s.quit_req = true
+                } else {
+                    s.settings.update_state = 6
+                    let em = cstr_u8_to_str(err_b).trim()
+                    s.settings.update_status = if em.is_empty() { "Failed to apply update." } else { em }
+                }
+            }
         }
     }
 
@@ -1645,7 +1923,7 @@ priv fn sync_app_icons(
     if hub_dirty { runner.invalidate(WinId.Hub) }
 }
 
-pub fn run() -> u8 needs { ui.WindowHost, blaunch.os.BLaunchOs } {
+pub fn run() -> u8 needs { ui.WindowHost, blaunch.os.BLaunchOs, std.sys.Fs, std.sys.Clock } {
     if blaunch.os.BLaunchOs.init() == 0 {
         return 0u8
     }
@@ -1657,11 +1935,15 @@ pub fn run() -> u8 needs { ui.WindowHost, blaunch.os.BLaunchOs } {
         manager: blaunch.manager_ui.ManagerState.new()
     }
     sync_exe_path_from_os(mut state)
+    update_init_paths(mut state)
     sync_settings_from_os(mut state)
     sync_game_mode(mut state)
     load_plugins_into_settings(mut state)
     load_overrides_into_settings(mut state)
     load_catalog_into_manager(mut state)
+    if blaunch.updater.should_auto_check(state.update_cfg, now_unix_sec()) {
+        start_update_check(mut state, false)
+    }
     state.palette_visible = !state.settings.start_hidden_in_tray
     if state.palette_visible {
         state.palette.req_focus_query = true
@@ -1690,6 +1972,7 @@ pub fn run() -> u8 needs { ui.WindowHost, blaunch.os.BLaunchOs } {
             state.palette.plugins_loading,
             !state.palette.toast_text.is_empty(),
             state.settings.saved_ticks > 0,
+            state.update_phase != 0,
         )
         if poll_ms != state.last_poll_ms {
             state.last_poll_ms = poll_ms
@@ -1742,6 +2025,7 @@ pub fn run() -> u8 needs { ui.WindowHost, blaunch.os.BLaunchOs } {
                     s.palette.plugins_loading,
                     !s.palette.toast_text.is_empty(),
                     s.settings.saved_ticks > 0,
+                    s.update_phase != 0,
                 )
                 sh.every("os_poll", std.time.millis(next_poll.to_i64()), AppMsg.PollOs)
             },

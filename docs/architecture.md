@@ -1,6 +1,6 @@
 # BLaunch Architecture
 
-BLaunch (`0.1.1`) is a **Blood-first** Windows tray launcher and text expander.
+BLaunch (`0.1.2`) is a **Blood-first** Windows tray launcher and text expander.
 UI (`pkg/ui` over Direct3D 12 + DirectWrite), ranking, validation, parsing,
 JSON/JSON-RPC codecs, atomic config writes, zip extraction (`pkg/zip`), the
 out-of-process 3P stdio runner (`std.sys.spawn_io` / `IoChild`), CLI/IPC
@@ -74,7 +74,7 @@ flowchart TB
 
 | Area | Modules | Responsibility |
 | --- | --- | ---: | --- |
-| **UI (`pkg/ui` + `ui.app`)** | `app.blood`, `palette_ui.blood`, `settings_ui.blood`, `manager_ui.blood`, `ui_theme.blood` | Multi-window coordinator (packed `blaunch_os_hits_pack` loading with `stable_id` selection preservation), floating palette (highlights, `Ctrl+K` actions, adaptive `Ctrl+P` preview, calc hero card & error styling, zero-query hint), 8-section left-rail Settings (incl. Results, Automation & CLI, Help, About), Library/Manager, shared 10-theme design tokens & vector icons. |
+| **UI (`pkg/ui` + `ui.app`)** | `app.blood`, `palette_ui.blood`, `settings_ui.blood`, `manager_ui.blood`, `ui_theme.blood` | Multi-window coordinator (packed `blaunch_os_hits_pack` loading with `stable_id` selection preservation), floating palette (highlights, `Ctrl+K` actions, adaptive `Ctrl+P` preview, calc hero card & error styling), 8-section left-rail Settings (incl. Results, Automation & CLI, Help, About), Library/Manager, shared 10-theme design tokens & vector icons. |
 | **Core logic & validation** | `main.blood`, `config.blood`, `themes.blood`, `hotkeys.blood`, `cli_cmd.blood`, `plugins/{plugins,plugins_1p,runtime}.blood`, `plugins/p1/*.blood` | Fuzzy/prefix/word-break ranking + `.exe` alias matching + bounded Damerau-Levenshtein typo fallback + match mask, template expansion (`{date}`, `{time}`, `{clipboard}`, `{cursor}`), app indexing filter, math evaluator, keyword/ID/URL validation, usage boost, settings/enum/color/expander parsers, 10 built-in themes + JSON theme parser, hotkey parse/validate/format, CLI/IPC parser, UUID v4, web engines, URL encode, text transforms, bounded bookmarks, unit display precision. |
 | **Codecs & safe IO** | `store_io.blood`, `config_store.blood`, `history_usage.blood`, `plugins/{json_manifest,zip,stdio,fs_ops}.blood` | `std.json` `plugin.json` manifest & Flow Launcher JSON-RPC codec, `std.sys.Fs` atomic config/INI/TSV writes & directory ops, MRU history/usage TSV persistence, `pkg/zip` extractor with zip-slip/size limits, `std.sys.spawn_io` 3P stdio runner with cancellation & Job Object child-tree cleanup. |
 | **FFI & manifest** | `os_bridge.blood`, `package.blood` | `extern service BLaunchOs` declarations (77 calls), `ffi.symbols` (146), deps (`ui`, `ui.app`, `ui.tokens`, `zip`), Windows icon/PE metadata & linker flags. |
@@ -192,11 +192,11 @@ a dedicated Blood Windows interop package later):
 
 ## Blood ↔ Win32 C FFI boundary
 
-All **140** cross-language symbols are declared in
+All **146** cross-language symbols are declared in
 [package.blood](../package.blood) (`ffi.symbols`), mirrored in
 [src/os_bridge.blood](../src/os_bridge.blood) (`extern service BLaunchOs`,
-**71** symbols) and [native/blaunch.h](../native/blaunch.h) (`@export`,
-**69** symbols, plus 5 internal `blaunch_os_*` C helper prototypes).
+**77** symbols) and [native/blaunch.h](../native/blaunch.h) (`@export`,
+**69** symbols, plus internal `blaunch_os_*` C helper prototypes).
 
 Key recent FFI & matching contracts:
 
@@ -225,11 +225,12 @@ Key recent FFI & matching contracts:
   folded) so distinct apps sharing a display name are preserved; display-name
   deduplication is used only when neither item exposes a parsing identity.
 
-### `extern service BLaunchOs` (Blood → C, 71 symbols in `native/os_bridge.c`)
+### `extern service BLaunchOs` (Blood → C, 77 symbols in `native/os_bridge.c`)
 
 | Group | Symbols |
 | --- | --- |
-| **Lifecycle & events** | `blaunch_os_init`, `blaunch_os_shutdown`, `blaunch_os_poll_event`, `blaunch_os_last_msg`, `blaunch_os_take_cmd_payload`, `blaunch_os_take_plugin_op_msg`, `blaunch_os_plugin_op_busy`, `blaunch_os_exe_path`, `blaunch_os_reload_all`, `blaunch_os_open_config_dir`, `blaunch_os_refresh_apps`, `blaunch_os_set_wake_hwnd` |
+| **Lifecycle & events** | `blaunch_os_init`, `blaunch_os_shutdown`, `blaunch_os_poll_event`, `blaunch_os_last_msg`, `blaunch_os_take_cmd_payload`, `blaunch_os_take_plugin_op_msg`, `blaunch_os_plugin_op_busy`, `blaunch_os_exe_path`, `blaunch_os_config_dir`, `blaunch_os_can_write_exe_dir`, `blaunch_os_reload_all`, `blaunch_os_open_config_dir`, `blaunch_os_refresh_apps`, `blaunch_os_set_wake_hwnd` |
+| **Auto-update (WinHTTP + CNG)** | `blaunch_os_update_check_start`, `blaunch_os_update_download_start`, `blaunch_os_update_take_result`, `blaunch_os_update_apply_exe` |
 | **Query & hits** | `blaunch_os_query`, `blaunch_os_query_has_async`, `blaunch_os_take_async`, `blaunch_os_hits_pack`, `blaunch_os_hit_execute`, `blaunch_os_hit_copy`, `blaunch_os_hit_open_location`, `blaunch_os_hit_delete`, `blaunch_os_hit_context_count`, `blaunch_os_hit_context_field`, `blaunch_os_hit_context_exec` |
 | **Overrides** | `blaunch_os_override_set`, `blaunch_os_override_count`, `blaunch_os_override_field`, `blaunch_os_override_clear` |
 | **Settings, hotkeys & UI host** | `blaunch_os_setting_get`, `blaunch_os_setting_set`, `blaunch_os_setting_str_get`, `blaunch_os_setting_str_set`, `blaunch_os_settings_save`, `blaunch_os_settings_reset_defaults`, `blaunch_os_hotkey_display`, `blaunch_os_hotkey_set`, `blaunch_os_hotkey_ok`, `blaunch_os_hotkey_status`, `blaunch_os_clear_history`, `blaunch_os_clear_usage`, `blaunch_os_game_mode_get`, `blaunch_os_game_mode_set`, `blaunch_os_begin_window_drag`, `blaunch_os_palette_origin` |
@@ -266,7 +267,7 @@ Defined natively in [package.blood](../package.blood):
 
 - `windows: Windows { icon: "assets/blaunch.ico", product: "BLaunch", description: "..." }` embeds the application icon and PE `VERSIONINFO` without `rc.exe` or post-build icon scripts.
 - `ffi.windows.ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]` produces a Windows GUI executable without `editbin.exe`.
-- `ffi.windows.libs`: `user32`, `gdi32`, `shell32`, `shlwapi`, `ole32`, `uuid`, `comctl32`, `advapi32`, `comdlg32`.
+- `ffi.windows.libs`: `user32`, `gdi32`, `shell32`, `shlwapi`, `ole32`, `uuid`, `comctl32`, `advapi32`, `comdlg32`, `winhttp`, `bcrypt`.
 
 ## Threading, IPC & isolation model
 
@@ -281,11 +282,15 @@ Defined natively in [package.blood](../package.blood):
 
 ## Configuration directory layout
 
-Default location: `%LOCALAPPDATA%\BLaunch\`. Override by setting
-`BLAUNCH_CONFIG_DIR` to an absolute path before launch.
+Resolved in priority order by `setup_config()` in `native/store.c`:
+
+1. `BLAUNCH_CONFIG_DIR` environment variable (absolute path).
+2. `<exe_dir>\data\` **if** the folder already exists and is writable (opt-in
+   portable mode — e.g. create an empty `data\` folder next to `BLaunch.exe`).
+3. `%LOCALAPPDATA%\BLaunch\` (default fallback).
 
 ```text
-%LOCALAPPDATA%\BLaunch\
+<config-dir>\   (default: %LOCALAPPDATA%\BLaunch\)
 ├── commands.tsv          # Custom commands: name<TAB>target[<TAB>args] (UTF-8, atomic writes)
 ├── snippets.tsv          # Text expander snippets: ;trigger<TAB>text (UTF-8, atomic writes)
 ├── shortcuts.ini         # Global hotkeys: launcher= / snippets=

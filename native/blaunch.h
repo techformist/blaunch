@@ -463,6 +463,19 @@ int32_t blaunch_os_palette_origin(float width, float height, float *out, size_t 
 int32_t blaunch_os_app_icon_rgba(const uint8_t *app_name, size_t name_len,
                                  uint8_t *out_rgba, size_t out_cap);
 int32_t blaunch_os_open_url(const uint8_t *url, size_t len);
+int32_t blaunch_os_update_check_start(const uint8_t *url, size_t url_len,
+                                      const uint8_t *etag, size_t etag_len);
+int32_t blaunch_os_update_download_start(const uint8_t *url, size_t url_len,
+                                         const uint8_t *dest_path, size_t dest_len,
+                                         const uint8_t *expected_sha256, size_t sha_len);
+int32_t blaunch_os_update_take_result(int32_t *out_meta, size_t meta_len,
+                                      uint8_t *out_body, size_t body_len,
+                                      uint8_t *out_etag, size_t etag_len);
+int32_t blaunch_os_update_apply_exe(const uint8_t *staged_path, size_t staged_len,
+                                    const uint8_t *expected_sha256, size_t sha_len,
+                                    uint8_t *out_err, size_t err_len);
+int32_t blaunch_os_config_dir(uint8_t *out, size_t out_len);
+int32_t blaunch_os_can_write_exe_dir(void);
 
 /* Store & sync functions (store.c) */
 void free_catalog(Catalog *catalog);

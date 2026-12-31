@@ -1,6 +1,6 @@
 Package {
     name: "blaunch"
-    version: "0.1.1"
+    version: "0.1.2"
     entry: "blaunch.main"
     windows: Windows {
         icon: "assets/blaunch.ico"
@@ -149,12 +149,18 @@ Package {
             "blaunch_os_override_set",
             "blaunch_os_override_count",
             "blaunch_os_override_field",
-            "blaunch_os_override_clear"
+            "blaunch_os_override_clear",
+            "blaunch_os_update_check_start",
+            "blaunch_os_update_download_start",
+            "blaunch_os_update_take_result",
+            "blaunch_os_update_apply_exe",
+            "blaunch_os_config_dir",
+            "blaunch_os_can_write_exe_dir"
         ]
         windows: Link {
             c_sources: ["native/host.c", "native/store.c", "native/plugins.c", "native/os_bridge.c"]
             include_dirs: ["native"]
-            libs: ["user32", "gdi32", "shell32", "shlwapi", "ole32", "uuid", "comctl32", "advapi32", "comdlg32"]
+            libs: ["user32", "gdi32", "shell32", "shlwapi", "ole32", "uuid", "comctl32", "advapi32", "comdlg32", "winhttp", "bcrypt"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     }

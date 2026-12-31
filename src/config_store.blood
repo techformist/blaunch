@@ -82,7 +82,7 @@ pub fn default_settings_data() -> SettingsData {
             0,   // compact_empty_query
             0,   // search_engine (google)
             1,   // snippet_global_expand
-            0,   // snippet_trigger_mode (immediate)
+            1,   // snippet_trigger_mode (tab)
             1,   // snippet_palette_insert
             0,   // game_mode
         ],

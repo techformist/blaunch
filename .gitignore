@@ -1,5 +1,8 @@
 .blood/
-build/
+build/*
+!build/data/
+build/data/*
+!build/data/.gitkeep
 *.exe
 *.dll
 *.pdb

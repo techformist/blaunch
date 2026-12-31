@@ -18,6 +18,13 @@ pub const EV_OPEN_PLUGINS: i32 = 9
 pub const EV_CLI_COMMAND: i32 = 10
 pub const EV_PLUGIN_OP_DONE: i32 = 11
 pub const EV_ICON_READY: i32 = 12
+pub const EV_UPDATE_DONE: i32 = 13
+
+pub const UPD_OP_CHECK: i32 = 1
+pub const UPD_OP_DOWNLOAD: i32 = 2
+pub const UPD_STATUS_ERR: i32 = 0
+pub const UPD_STATUS_OK: i32 = 1
+pub const UPD_STATUS_NOT_MODIFIED: i32 = 2
 
 pub const APP_ICON_PX: i32 = 48
 
@@ -168,4 +175,12 @@ pub extern service BLaunchOs {
     fn override_count() -> i32 = "blaunch_os_override_count";
     fn override_field(idx: i32, field: i32, mut out: [u8]) -> i32 = "blaunch_os_override_field";
     fn override_clear() -> () = "blaunch_os_override_clear";
+
+    // Auto-update OS shims (WinHTTP Schannel HTTPS + CNG SHA-256 + same-volume exe swap).
+    fn update_check_start(url: [u8], etag: [u8]) -> i32 = "blaunch_os_update_check_start";
+    fn update_download_start(url: [u8], dest_path: [u8], expected_sha256: [u8]) -> i32 = "blaunch_os_update_download_start";
+    fn update_take_result(mut out_meta: [i32], mut out_body: [u8], mut out_etag: [u8]) -> i32 = "blaunch_os_update_take_result";
+    fn update_apply_exe(staged_path: [u8], expected_sha256: [u8], mut out_err: [u8]) -> i32 = "blaunch_os_update_apply_exe";
+    fn config_dir(mut out: [u8]) -> i32 = "blaunch_os_config_dir";
+    fn can_write_exe_dir() -> i32 = "blaunch_os_can_write_exe_dir";
 }

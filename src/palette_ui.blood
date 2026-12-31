@@ -1402,12 +1402,11 @@ pub fn draw_palette(s: PaletteState, mut v: ui.View<PaletteMsg>) {
 
         // --- 6. Subtle blended footer matching the palette canvas ---
         if s.show_hints {
-            let show_tools_hint = !s.snippets_mode && s.query.is_empty() && !s.actions_open
             let foot_st = v.style(ui.Style {
                 bg: .Some(t.canvas)
                 pad: ui.Insets.xy(14.0, 2.0)
             })
-            v.row("pal_foot", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, justify: if s.snippets_mode || show_tools_hint { .SpaceBetween } else { .End }, style: foot_st }) { mut v =>
+            v.row("pal_foot", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, justify: if s.snippets_mode { .SpaceBetween } else { .End }, style: foot_st }) { mut v =>
                 if s.snippets_mode {
                     v.row("fl", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
                         let mode_st = v.style(ui.Style {
@@ -1422,12 +1421,6 @@ pub fn draw_palette(s: PaletteState, mut v: ui.View<PaletteMsg>) {
                         })
                         v.button_styled("mode_btn", "Snippets  ·  Back to Apps", mode_st, PaletteMsg.ToggleMode)
                     }
-                } else if show_tools_hint {
-                    let hint_st = v.style(ui.Style {
-                        font: blaunch.ui_theme.font_keycap()
-                        color: .Some(t.text_muted)
-                    })
-                    v.text("tools_hint", "? Tools  ·  = Calculator  ·  ; Snippets", hint_st)
                 }
                 v.row("fr", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
                     let act_btn_st = v.style(ui.Style {

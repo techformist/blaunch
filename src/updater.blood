@@ -1,0 +1,759 @@
+namespace blaunch.updater
+
+// Pure Blood self-update metadata parser, SemVer comparator, URL allowlist,
+// SHA-256 digest validator, and atomic update configuration persistence.
+
+pub const APP_VERSION: str = "0.1.2"
+pub const GITHUB_REPO: str = "techformist/blaunch"
+pub const GITHUB_LATEST_API_URL: str = "https://api.github.com/repos/techformist/blaunch/releases/latest"
+pub const UPDATE_CHECK_INTERVAL_SEC: i64 = 86400
+pub const UPDATE_MAX_BYTES: u64 = 67108864u64
+pub const UPDATE_MIN_EXE_BYTES: u64 = 65536u64
+
+priv const UPDATE_CONFIG_MAX_BYTES: u64 = 65536u64
+priv const FALLBACK_RELEASE_URL: str = "https://github.com/techformist/blaunch/releases/latest"
+priv const U64_MAX: u64 = 18446744073709551615u64
+priv const I64_MAX: u64 = 9223372036854775807u64
+
+@derive(Eq)
+pub struct SemVer {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    pub prerelease: str
+}
+
+pub struct ReleaseInfo {
+    pub tag_name: str
+    pub version: str
+    pub name: str
+    pub html_url: str
+    pub published_at: str
+    pub draft: bool
+    pub prerelease: bool
+    pub asset_name: str
+    pub asset_url: str
+    pub asset_size: u64
+    pub asset_sha256: str
+    pub asset_is_zip: bool
+    pub sums_url: str
+}
+
+pub struct UpdateConfig {
+    pub auto_check: bool = true
+    pub last_check_ts: i64 = 0
+    pub etag: str = ""
+}
+
+// --- Low-level ASCII / byte helpers ---
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_prerelease_char(b: u8) -> bool {
+    is_ascii_digit(b) || is_ascii_alpha(b) || b == 45u8 // '-'
+}
+
+priv fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) ||
+    (b >= 65u8 && b <= 70u8) ||
+    (b >= 97u8 && b <= 102u8)
+}
+
+priv fn trim_ascii_ws(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let st: u64 = 0u64
+    let en = b.len()
+    while st < en && is_ascii_ws(b[st]) { st = st + 1u64 }
+    while en > st && is_ascii_ws(b[en - 1u64]) { en = en - 1u64 }
+    if st == 0u64 && en == b.len() {
+        s.clone()
+    } else {
+        std.text.from_utf8_lossy(b.view_of()[st..en])
+    }
+}
+
+priv fn trim_inline_ws(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let st: u64 = 0u64
+    let en = b.len()
+    while st < en && (b[st] == 32u8 || b[st] == 9u8) { st = st + 1u64 }
+    while en > st && (b[en - 1u64] == 32u8 || b[en - 1u64] == 9u8) { en = en - 1u64 }
+    if st == 0u64 && en == b.len() {
+        s.clone()
+    } else {
+        std.text.from_utf8_lossy(b.view_of()[st..en])
+    }
+}
+
+priv fn strip_crlf(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch != 13u8 && ch != 10u8 {
+            out.push_byte(ch)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn eq_bytes_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if to_lower_ascii(a[i]) != to_lower_ascii(b[i]) { return false }
+    }
+    true
+}
+
+priv fn eq_key_ci(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+priv fn starts_with_bytes_ci(s: [u8], prefix: [u8]) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if to_lower_ascii(s[i]) != to_lower_ascii(prefix[i]) { return false }
+    }
+    true
+}
+
+priv fn contains_bytes(hay: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() { return true }
+    if hay.len() < needle.len() { return false }
+    let limit = hay.len() - needle.len() + 1u64
+    for i in 0..limit {
+        let matched = for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn contains_str(hay: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(hay)
+    let nb = std.bytes.of_str(needle)
+    contains_bytes(hb.view_of(), nb.view_of())
+}
+
+priv fn is_all_digits(b: [u8]) -> bool {
+    if b.is_empty() { return false }
+    for i in 0..b.len() {
+        if !is_ascii_digit(b[i]) { return false }
+    }
+    true
+}
+
+priv fn parse_u64_dec(b: [u8]) -> Option<u64> {
+    if b.is_empty() { return .None }
+    let v: u64 = 0u64
+    for i in 0..b.len() {
+        let ch = b[i]
+        if !is_ascii_digit(ch) { return .None }
+        let d = (ch - 48u8).to_u64()
+        if v > (U64_MAX - d) / 10u64 { return .None }
+        v = v * 10u64 + d
+    }
+    .Some(v)
+}
+
+priv fn parse_i64_dec(s: str) -> Option<i64> {
+    let trimmed = trim_ascii_ws(s)
+    let b = std.bytes.of_str(trimmed)
+    if b.is_empty() { return .None }
+    let start: u64 = 0u64
+    let neg = false
+    if b[0] == 45u8 {
+        neg = true
+        start = 1u64
+    } else if b[0] == 43u8 {
+        start = 1u64
+    }
+    if start >= b.len() { return .None }
+    let mag: u64 = 0u64
+    let max_mag = if neg { I64_MAX + 1u64 } else { I64_MAX }
+    for i in start..b.len() {
+        let ch = b[i]
+        if !is_ascii_digit(ch) { return .None }
+        let d = (ch - 48u8).to_u64()
+        if mag > (max_mag - d) / 10u64 { return .None }
+        mag = mag * 10u64 + d
+    }
+    if neg {
+        if mag == I64_MAX + 1u64 {
+            .Some(-9223372036854775807 - 1)
+        } else {
+            .Some(0 - mag.to_i64())
+        }
+    } else {
+        .Some(mag.to_i64())
+    }
+}
+
+priv fn validate_dot_idents(b: [u8]) -> bool {
+    if b.is_empty() { return false }
+    let seg_len: u64 = 0u64
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch == 46u8 { // '.'
+            if seg_len == 0u64 { return false }
+            seg_len = 0u64
+        } else if is_prerelease_char(ch) {
+            seg_len = seg_len + 1u64
+        } else {
+            return false
+        }
+    }
+    seg_len > 0u64
+}
+
+priv fn find_byte(b: [u8], target: u8) -> Option<u64> {
+    for i in 0..b.len() {
+        if b[i] == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn split_lines(text: str) -> Vec<str> {
+    let b = std.bytes.of_str(text)
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 10u8 {
+            let end = if i > start && b[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            out.push(std.text.from_utf8_lossy(b.view_of()[start..end]))
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < b.len() {
+        let end = if b.len() > start && b[b.len() - 1u64] == 13u8 { b.len() - 1u64 } else { b.len() }
+        out.push(std.text.from_utf8_lossy(b.view_of()[start..end]))
+    }
+    out
+}
+
+priv fn strip_leading_v(raw: str) -> str {
+    let trimmed = trim_ascii_ws(raw)
+    let b = std.bytes.of_str(trimmed)
+    if !b.is_empty() && (b[0] == 118u8 || b[0] == 86u8) {
+        std.text.from_utf8_lossy(b.view_of()[1u64..b.len()])
+    } else {
+        trimmed
+    }
+}
+
+// --- SemVer ---
+
+pub fn parse_semver(raw: str) -> Option<SemVer> {
+    let trimmed = trim_ascii_ws(raw)
+    let tb = std.bytes.of_str(trimmed)
+    if tb.is_empty() { return .None }
+    let start: u64 = if tb[0] == 118u8 || tb[0] == 86u8 { 1u64 } else { 0u64 }
+    if start >= tb.len() { return .None }
+    let body = tb.view_of()[start..tb.len()]
+
+    // Split optional +build metadata.
+    let no_build = match find_byte(body, 43u8) {
+        .Some(plus_idx) => {
+            let build_part = body[(plus_idx + 1u64)..body.len()]
+            if !validate_dot_idents(build_part) { return .None }
+            body[0u64..plus_idx]
+        }
+        .None => body
+    }
+
+    // Split optional -prerelease.
+    let core = no_build
+    let pre_str = ""
+    match find_byte(no_build, 45u8) {
+        .Some(dash_idx) => {
+            let pre_part = no_build[(dash_idx + 1u64)..no_build.len()]
+            if !validate_dot_idents(pre_part) { return .None }
+            core = no_build[0u64..dash_idx]
+            pre_str = std.text.from_utf8_lossy(pre_part)
+        }
+        .None => {}
+    }
+
+    if core.is_empty() { return .None }
+    let d1 = match find_byte(core, 46u8) {
+        .Some(idx) => idx
+        .None => return .None
+    }
+    let maj_part = core[0u64..d1]
+    let .Some(major) = parse_u64_dec(maj_part) else { return .None }
+
+    let rest1 = core[(d1 + 1u64)..core.len()]
+    let minor: u64 = 0u64
+    let patch: u64 = 0u64
+    match find_byte(rest1, 46u8) {
+        .Some(d2_rel) => {
+            let min_part = rest1[0u64..d2_rel]
+            let pat_part = rest1[(d2_rel + 1u64)..rest1.len()]
+            let .Some(mn) = parse_u64_dec(min_part) else { return .None }
+            let .Some(pt) = parse_u64_dec(pat_part) else { return .None }
+            minor = mn
+            patch = pt
+        }
+        .None => {
+            let .Some(mn) = parse_u64_dec(rest1) else { return .None }
+            minor = mn
+            patch = 0u64
+        }
+    }
+
+    .Some(SemVer {
+        major: major
+        minor: minor
+        patch: patch
+        prerelease: pre_str
+    })
+}
+
+priv fn next_dot_segment(b: [u8], start: u64) -> (u64, u64, bool) {
+    let i = start
+    while i < b.len() && b[i] != 46u8 {
+        i = i + 1u64
+    }
+    if i < b.len() {
+        (start, i, true)
+    } else {
+        (start, b.len(), false)
+    }
+}
+
+priv fn cmp_bytes_lex(a: [u8], b: [u8]) -> i32 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    if a.len() < b.len() { -1 }
+    else if a.len() > b.len() { 1 }
+    else { 0 }
+}
+
+priv fn cmp_numeric_ident(a: [u8], b: [u8]) -> i32 {
+    let pa = parse_u64_dec(a)
+    let pb = parse_u64_dec(b)
+    if pa is .Some(va) && pb is .Some(vb) {
+        if va < vb { -1 } else if va > vb { 1 } else { 0 }
+    } else {
+        let sa: u64 = 0u64
+        while sa + 1u64 < a.len() && a[sa] == 48u8 { sa = sa + 1u64 }
+        let sb: u64 = 0u64
+        while sb + 1u64 < b.len() && b[sb] == 48u8 { sb = sb + 1u64 }
+        let ta = a[sa..a.len()]
+        let tb = b[sb..b.len()]
+        if ta.len() < tb.len() { -1 }
+        else if ta.len() > tb.len() { 1 }
+        else { cmp_bytes_lex(ta, tb) }
+    }
+}
+
+pub fn compare_semver(a: SemVer, b: SemVer) -> i32 {
+    if a.major < b.major { return -1 }
+    if a.major > b.major { return 1 }
+    if a.minor < b.minor { return -1 }
+    if a.minor > b.minor { return 1 }
+    if a.patch < b.patch { return -1 }
+    if a.patch > b.patch { return 1 }
+
+    let a_empty = a.prerelease.is_empty()
+    let b_empty = b.prerelease.is_empty()
+    if a_empty && b_empty { return 0 }
+    if a_empty { return 1 }
+    if b_empty { return -1 }
+
+    let ab = std.bytes.of_str(a.prerelease)
+    let bb = std.bytes.of_str(b.prerelease)
+    let av = ab.view_of()
+    let bv = bb.view_of()
+    let a_pos: u64 = 0u64
+    let b_pos: u64 = 0u64
+    while true {
+        let (a_s, a_e, a_more) = next_dot_segment(av, a_pos)
+        let (b_s, b_e, b_more) = next_dot_segment(bv, b_pos)
+        let ai = av[a_s..a_e]
+        let bi = bv[b_s..b_e]
+        let a_num = is_all_digits(ai)
+        let b_num = is_all_digits(bi)
+        let c = if a_num && b_num {
+            cmp_numeric_ident(ai, bi)
+        } else if a_num && !b_num {
+            -1
+        } else if !a_num && b_num {
+            1
+        } else {
+            cmp_bytes_lex(ai, bi)
+        }
+        if c != 0 { return c }
+        if !a_more && !b_more { return 0 }
+        if !a_more { return -1 }
+        if !b_more { return 1 }
+        a_pos = a_e + 1u64
+        b_pos = b_e + 1u64
+    }
+    0
+}
+
+pub fn is_newer_version(current: str, candidate: str) -> bool {
+    let .Some(curr) = parse_semver(current) else { return false }
+    let .Some(cand) = parse_semver(candidate) else { return false }
+    compare_semver(cand, curr) > 0
+}
+
+// --- URL allowlist ---
+
+pub fn is_allowed_update_url(url: str) -> bool {
+    let b = std.bytes.of_str(url)
+    if b.len() < 8u64 { return false }
+    for i in 0..b.len() {
+        let ch = b[i]
+        // Reject control chars, spaces, DEL, '@', backslash, and '#'.
+        if ch <= 32u8 || ch == 127u8 || ch == 64u8 || ch == 92u8 || ch == 35u8 {
+            return false
+        }
+    }
+    let scheme = std.bytes.of_str("https://")
+    if !starts_with_bytes_ci(b.view_of(), scheme.view_of()) { return false }
+
+    let auth_start: u64 = 8u64
+    let auth_end = b.len()
+    for i in auth_start..b.len() {
+        if b[i] == 47u8 || b[i] == 63u8 { // '/' or '?'
+            auth_end = i
+            break
+        }
+    }
+    if auth_end <= auth_start { return false }
+    let auth = b.view_of()[auth_start..auth_end]
+
+    let host_bytes = match find_byte(auth, 58u8) { // ':'
+        .Some(colon_idx) => {
+            let port_bytes = auth[(colon_idx + 1u64)..auth.len()]
+            let p443 = std.bytes.of_str("443")
+            if !eq_bytes_ci(port_bytes, p443.view_of()) {
+                return false
+            }
+            auth[0u64..colon_idx]
+        }
+        .None => auth
+    }
+    if host_bytes.is_empty() { return false }
+
+    let host = std.text.ascii_lower_str(std.text.from_utf8_lossy(host_bytes))
+    host == "api.github.com" ||
+    host == "github.com" ||
+    host == "objects.githubusercontent.com" ||
+    host == "release-assets.githubusercontent.com"
+}
+
+// --- SHA-256 digest & SHA256SUMS.txt parsing ---
+
+pub fn normalize_sha256_digest(raw: str) -> Option<str> {
+    let trimmed = trim_ascii_ws(raw)
+    let b = std.bytes.of_str(trimmed)
+    let prefix = std.bytes.of_str("sha256:")
+    let hex_slice = if b.len() == 71u64 && starts_with_bytes_ci(b.view_of(), prefix.view_of()) {
+        b.view_of()[7u64..71u64]
+    } else if b.len() == 64u64 {
+        b.view_of()
+    } else {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..64u64 {
+        let ch = hex_slice[i]
+        if !is_hex_byte(ch) { return .None }
+        out.push_byte(to_lower_ascii(ch))
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+// --- GitHub Release API JSON parser ---
+
+priv struct AssetCandidate {
+    pub found: bool = false
+    pub is_win_zip: bool = false
+    pub name: str = ""
+    pub url: str = ""
+    pub size: u64 = 0u64
+    pub sha256: str = ""
+}
+
+pub fn parse_latest_release_json(json_text: str) -> Result<ReleaseInfo, str> {
+    let bytes = std.bytes.of_str(json_text)
+    if bytes.is_empty() {
+        return .Err("Empty release JSON response.")
+    }
+    let cur = std.json.Cursor.new(bytes.view_of())
+
+    let tag_name = ""
+    let name = ""
+    let html_url = ""
+    let published_at = ""
+    let draft = false
+    let prerelease = false
+    let sums_url = ""
+    let exe = AssetCandidate {}
+    let zip = AssetCandidate {}
+
+    let parse_ok = try {
+        if (cur.kind()?) != .Object {
+            return .Err("Release JSON must be an object.")
+        }
+        let mc = cur
+        while true {
+            let entry = mc.next_field()?
+            let .Some(f) = entry else { break }
+            let fk = f.key_str()?
+            let vc = f.value
+            let vk = vc.kind()?
+            if eq_key_ci(fk, "tag_name") && vk == .Str {
+                tag_name = vc.as_str()?
+            } else if eq_key_ci(fk, "name") && vk == .Str {
+                name = vc.as_str()?
+            } else if eq_key_ci(fk, "html_url") && vk == .Str {
+                html_url = vc.as_str()?
+            } else if eq_key_ci(fk, "published_at") && vk == .Str {
+                published_at = vc.as_str()?
+            } else if eq_key_ci(fk, "draft") && vk == .Bool {
+                draft = vc.as_bool()?
+            } else if eq_key_ci(fk, "prerelease") && vk == .Bool {
+                prerelease = vc.as_bool()?
+            } else if eq_key_ci(fk, "assets") && vk == .Array {
+                let arr = vc
+                while true {
+                    let elem = arr.next_elem()?
+                    let .Some(ec) = elem else { break }
+                    if (ec.kind()?) != .Object { continue }
+                    let a_name = ""
+                    let a_url = ""
+                    let a_size: u64 = 0u64
+                    let a_digest = ""
+                    let ac = ec
+                    while true {
+                        let a_entry = ac.next_field()?
+                        let .Some(af) = a_entry else { break }
+                        let afk = af.key_str()?
+                        let avc = af.value
+                        let avk = avc.kind()?
+                        if eq_key_ci(afk, "name") && avk == .Str {
+                            a_name = avc.as_str()?
+                        } else if eq_key_ci(afk, "browser_download_url") && avk == .Str {
+                            a_url = avc.as_str()?
+                        } else if eq_key_ci(afk, "size") && avk == .Number {
+                            a_size = avc.as_u64()?
+                        } else if eq_key_ci(afk, "digest") && avk == .Str {
+                            a_digest = avc.as_str()?
+                        }
+                    }
+                    if a_name.is_empty() || !is_allowed_update_url(a_url) {
+                        continue
+                    }
+                    let lower_name = std.text.ascii_lower_str(a_name)
+                    if lower_name == "sha256sums.txt" {
+                        sums_url = a_url
+                    } else if lower_name == "blaunch.exe" {
+                        let norm_sha = match normalize_sha256_digest(a_digest) {
+                            .Some(h) => h
+                            .None => ""
+                        }
+                        exe = AssetCandidate {
+                            found: true
+                            is_win_zip: false
+                            name: a_name
+                            url: a_url
+                            size: a_size
+                            sha256: norm_sha
+                        }
+                    } else if lower_name.ends_with(".zip") && contains_str(lower_name, "blaunch") {
+                        let is_win = contains_str(lower_name, "win")
+                        if !zip.found || (is_win && !zip.is_win_zip) {
+                            let norm_sha = match normalize_sha256_digest(a_digest) {
+                                .Some(h) => h
+                                .None => ""
+                            }
+                            zip = AssetCandidate {
+                                found: true
+                                is_win_zip: is_win
+                                name: a_name
+                                url: a_url
+                                size: a_size
+                                sha256: norm_sha
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+
+    if !parse_ok {
+        return .Err("Invalid GitHub release JSON.")
+    }
+
+    let trimmed_tag = trim_ascii_ws(tag_name)
+    if trimmed_tag.is_empty() {
+        return .Err("Release JSON is missing tag_name.")
+    }
+    if parse_semver(trimmed_tag) is .None {
+        return .Err("Release tag_name is not a valid SemVer string.")
+    }
+    if draft {
+        return .Err("Latest release is a draft.")
+    }
+    if prerelease {
+        return .Err("Latest release is a prerelease.")
+    }
+
+    let is_zip = false
+    let chosen = if exe.found {
+        exe
+    } else if zip.found {
+        is_zip = true
+        zip
+    } else {
+        return .Err("No allowed Windows release asset found.")
+    }
+
+    if chosen.size > UPDATE_MAX_BYTES {
+        return .Err("Release asset exceeds maximum allowed size.")
+    }
+
+    let safe_html_url = if !html_url.is_empty() && is_allowed_update_url(html_url) {
+        html_url
+    } else {
+        FALLBACK_RELEASE_URL.clone()
+    }
+
+    .Ok(ReleaseInfo {
+        tag_name: trimmed_tag.clone()
+        version: strip_leading_v(trimmed_tag)
+        name: name
+        html_url: safe_html_url
+        published_at: published_at
+        draft: draft
+        prerelease: prerelease
+        asset_name: chosen.name
+        asset_url: chosen.url
+        asset_size: chosen.size
+        asset_sha256: chosen.sha256
+        asset_is_zip: is_zip
+        sums_url: sums_url
+    })
+}
+
+// --- Update configuration INI ---
+
+priv fn parse_bool_str(v: str, fallback: bool) -> bool {
+    if std.text.eq_ignore_ascii_case(v, "true") ||
+       v == "1" ||
+       std.text.eq_ignore_ascii_case(v, "yes") ||
+       std.text.eq_ignore_ascii_case(v, "on") {
+        true
+    } else if std.text.eq_ignore_ascii_case(v, "false") ||
+              v == "0" ||
+              std.text.eq_ignore_ascii_case(v, "no") ||
+              std.text.eq_ignore_ascii_case(v, "off") {
+        false
+    } else {
+        fallback
+    }
+}
+
+pub fn parse_update_ini(text: str) -> UpdateConfig {
+    let cfg = UpdateConfig {}
+    let lines = split_lines(text)
+    for i in 0..lines.len() {
+        let line = trim_inline_ws(lines[i])
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") || line.starts_with("[") {
+            continue
+        }
+        let sep = line.find("=") catch {
+            NotFound { .. } => continue
+        }
+        let k = trim_inline_ws(line[0..sep].clone())
+        let v = trim_inline_ws(line[(sep + 1u64)..line.len()].clone())
+        if eq_key_ci(k, "auto_check") {
+            cfg.auto_check = parse_bool_str(v, cfg.auto_check)
+        } else if eq_key_ci(k, "last_check_ts") {
+            if parse_i64_dec(v) is .Some(ts) {
+                cfg.last_check_ts = ts
+            }
+        } else if eq_key_ci(k, "etag") {
+            cfg.etag = strip_crlf(v)
+        }
+    }
+    cfg
+}
+
+pub fn format_update_ini(cfg: UpdateConfig) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("# BLaunch update checker state. Unknown keys are ignored.\r\n")
+    b.push_str(if cfg.auto_check { "auto_check=true\r\n" } else { "auto_check=false\r\n" })
+    b.push_str("last_check_ts=")
+    b.push_i64(cfg.last_check_ts)
+    b.push_str("\r\n")
+    b.push_str("etag=")
+    b.push_str(strip_crlf(cfg.etag))
+    b.push_str("\r\n")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn should_auto_check(cfg: UpdateConfig, now_unix_sec: i64) -> bool {
+    if !cfg.auto_check { return false }
+    if cfg.last_check_ts <= 0 { return true }
+    if now_unix_sec < cfg.last_check_ts { return true }
+    (now_unix_sec - cfg.last_check_ts) >= UPDATE_CHECK_INTERVAL_SEC
+}
+
+pub fn load_update_config(path: str) -> UpdateConfig needs { std.sys.Fs } {
+    if path.is_empty() { return UpdateConfig {} }
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => return UpdateConfig {}
+    }
+    if !exists { return UpdateConfig {} }
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return UpdateConfig {}
+    }
+    if raw.len() > UPDATE_CONFIG_MAX_BYTES { return UpdateConfig {} }
+    let decoded = std.text.from_utf8_slice(raw.view_of()) catch {
+        std.Malformed { .. } => return UpdateConfig {}
+    }
+    parse_update_ini(decoded)
+}
+
+pub fn save_update_config(path: str, cfg: UpdateConfig) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let content = format_update_ini(cfg)
+    let bytes = std.bytes.of_str(content)
+    std.sys.Fs.write_atomic(path, bytes.view_of()) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}

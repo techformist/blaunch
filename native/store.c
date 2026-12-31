@@ -146,7 +146,7 @@ Settings default_settings(void) {
         .compact_empty_query = false,
         .search_engine = SEARCH_ENGINE_GOOGLE,
         .snippet_global_expand = true,
-        .snippet_trigger_mode = SNIP_TRIG_IMMEDIATE,
+        .snippet_trigger_mode = SNIP_TRIG_TAB,
         .snippet_palette_insert = true,
         .snippet_excluded_apps = L"",
         .game_mode = false
@@ -208,11 +208,41 @@ bool platform_set_autostart(bool enabled, wchar_t *err, size_t err_cap) {
 }
 #endif
 
+static bool try_portable_data_dir(wchar_t *out, size_t out_cap) {
+    if (!out || out_cap == 0) return false;
+    wchar_t exe[1024];
+    DWORD n = GetModuleFileNameW(NULL, exe, ARRAYSIZE(exe));
+    if (n == 0 || n >= ARRAYSIZE(exe)) return false;
+    exe[n] = L'\0';
+    wchar_t *slash = wcsrchr(exe, L'\\');
+    wchar_t *fslash = wcsrchr(exe, L'/');
+    if (fslash && (!slash || fslash > slash)) slash = fslash;
+    if (!slash) return false;
+    *slash = L'\0';
+
+    int len = swprintf(out, out_cap, L"%ls\\data", exe);
+    if (len < 0 || (size_t)len >= out_cap) return false;
+
+    DWORD attrs = GetFileAttributesW(out);
+    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY))
+        return false;
+
+    wchar_t probe[1024];
+    int pn = swprintf(probe, ARRAYSIZE(probe), L"%ls\\BLaunch.wtest.%lu",
+                      out, (unsigned long)GetCurrentProcessId());
+    if (pn < 0 || (size_t)pn >= ARRAYSIZE(probe)) return false;
+    HANDLE hf = CreateFileW(probe, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(hf);
+    return true;
+}
+
 bool setup_config(void) {
     wchar_t directory[960];
     DWORD size = GetEnvironmentVariableW(L"BLAUNCH_CONFIG_DIR", directory, ARRAYSIZE(directory));
     if (size >= ARRAYSIZE(directory)) return false;
-    if (!size) {
+    if (!size && !try_portable_data_dir(directory, ARRAYSIZE(directory))) {
         PWSTR local = NULL;
         if (FAILED(SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, NULL, &local))) return false;
         int length = swprintf(directory, ARRAYSIZE(directory), L"%ls\\BLaunch", local);

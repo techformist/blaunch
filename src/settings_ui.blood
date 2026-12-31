@@ -44,6 +44,10 @@ pub enum SettingsReq {
     OpenManager { pub tab: u64 }
     CopyText { pub text: str }
     OpenUrl { pub url: str }
+    SetAutoCheckUpdates { pub on: bool }
+    CheckForUpdates
+    DownloadUpdate
+    ApplyUpdate
     Close
     ResetDefaults
 }
@@ -111,6 +115,10 @@ pub enum SettingsMsg {
     CopyCliText { pub text: str }
     CopyAboutText { pub text: str }
     OpenUrl { pub url: str }
+    SetAutoCheckUpdates { pub on: bool }
+    CheckForUpdates
+    DownloadUpdate
+    ApplyUpdate
     ToggleErrorDetails
     OpenConfigDir
     RequestResetDefaults
@@ -144,7 +152,7 @@ pub struct SettingsUiState {
     pub single_click_launch: bool = true
     pub compact_empty_query: bool = false
     pub snippet_global_expand: bool = true
-    pub snippet_trigger_mode: u64 = 0u64
+    pub snippet_trigger_mode: u64 = 1u64
     pub snippet_palette_insert: bool = true
     pub snippet_excluded_apps: str = ""
     pub saved_ticks: i32 = 0
@@ -173,6 +181,14 @@ pub struct SettingsUiState {
     pub cli_status: str = ""
     pub help_filter: str = ""
     pub about_status: str = ""
+    pub app_version: str = "0.1.2"
+    pub auto_check_updates: bool = true
+    pub update_state: i32 = 0 // 0=Idle, 1=UpToDate, 2=Checking, 3=Available, 4=Downloading, 5=ReadyToRestart, 6=Error
+    pub update_latest_version: str = ""
+    pub update_release_url: str = ""
+    pub update_status: str = ""
+    pub update_can_apply: bool = true
+    pub update_asset_is_zip: bool = false
     pub req_focus_help: bool = false
     pub pending_req: SettingsReq = .None
 }
@@ -188,7 +204,7 @@ pub fn SettingsUiState.with_demo_plugins() -> SettingsUiState {
         name: "Calculator"
         description: "Evaluate math expressions inline using = or globally without a prefix."
         author: "BLaunch Team"
-        version: "0.1.1"
+        version: "0.1.2"
         keyword: "="
         status: "Built-in"
         enabled: true
@@ -199,7 +215,7 @@ pub fn SettingsUiState.with_demo_plugins() -> SettingsUiState {
         name: "Web Search"
         description: "Search your default engine directly from the palette."
         author: "BLaunch Team"
-        version: "0.1.1"
+        version: "0.1.2"
         keyword: "w"
         status: "Built-in"
         enabled: true
@@ -210,7 +226,7 @@ pub fn SettingsUiState.with_demo_plugins() -> SettingsUiState {
         name: "System Commands"
         description: "Lock, sleep, restart, empty recycle bin, and quick Windows actions."
         author: "BLaunch Team"
-        version: "0.1.1"
+        version: "0.1.2"
         keyword: "sys"
         status: "Built-in"
         enabled: true
@@ -221,7 +237,7 @@ pub fn SettingsUiState.with_demo_plugins() -> SettingsUiState {
         name: "Window Switcher"
         description: "Find and bring any open top-level desktop window to the foreground."
         author: "BLaunch Team"
-        version: "0.1.1"
+        version: "0.1.2"
         keyword: "win"
         status: "Built-in"
         enabled: true
@@ -232,7 +248,7 @@ pub fn SettingsUiState.with_demo_plugins() -> SettingsUiState {
         name: "Text & Clipboard"
         description: "Transform text case, encode/decode, and inspect clipboard contents."
         author: "BLaunch Team"
-        version: "0.1.1"
+        version: "0.1.2"
         keyword: "clip"
         status: "Built-in"
         enabled: true
@@ -243,7 +259,7 @@ pub fn SettingsUiState.with_demo_plugins() -> SettingsUiState {
         name: "BLaunch Actions"
         description: "Open Settings, Library, reload config, rescan apps, or quit BLaunch."
         author: "BLaunch Team"
-        version: "0.1.1"
+        version: "0.1.2"
         keyword: "bl"
         status: "Built-in"
         enabled: true
@@ -2224,7 +2240,7 @@ priv fn draw_about_tab(s: SettingsUiState, t: blaunch.ui_theme.PaletteTokens, mu
             v.row("abt_name_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
                 let ns = v.style(ui.Style { font: blaunch.ui_theme.font_title(), color: .Some(t.text) })
                 v.text("abt_name", "BLaunch", ns)
-                tag_pill(mut v, "abt_ver", "v0.1.1", t.accent_soft, t.accent_text, t.accent.with_alpha(0.35))
+                tag_pill(mut v, "abt_ver", "v${s.app_version}", t.accent_soft, t.accent_text, t.accent.with_alpha(0.35))
                 tag_pill(mut v, "abt_bld", "Blood 0.0.27", t.surface_elevated, t.text_muted, t.border_subtle)
             }
             let tag_st = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_secondary) })
@@ -2254,10 +2270,61 @@ priv fn draw_about_tab(s: SettingsUiState, t: blaunch.ui_theme.PaletteTokens, mu
         }
         about_meta_row(mut v, "abt_copy", "Copyright", "Copyright (c) 2026 techformist.com", t)
         about_meta_row(mut v, "abt_lic", "License", "MIT License", t)
-        about_meta_row(mut v, "abt_ui", "Runtime", "Blood (0.0.25) · pkg/ui (Direct3D 12 + DirectWrite)", t)
+        about_meta_row(mut v, "abt_ui", "Runtime", "Blood 0.0.27 · pkg/ui (Direct3D 12 + DirectWrite)", t)
         if !s.about_status.is_empty() {
             let ok_st = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.success) })
             v.text("abt_status", s.about_status, ok_st)
+        }
+    }
+
+    settings_card(mut v, "abt_updates", "Updates", "Check GitHub Releases for newer versions of BLaunch.", t) { mut v =>
+        switch_row(mut v, "sw_auto_upd", s.auto_check_updates, ToggleCopy {
+            label: "Check for updates automatically (daily)"
+            desc: "Check GitHub Releases once a day in the background without downloading automatically"
+        }, SettingsMsg.SetAutoCheckUpdates { on: !s.auto_check_updates }, t)
+        blaunch.ui_theme.hairline(mut v, "abt_upd_div", t)
+        v.row("abt_upd_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+            let status_color = if s.update_state == 1 || s.update_state == 5 {
+                t.success
+            } else if s.update_state == 6 {
+                t.danger
+            } else {
+                t.text_secondary
+            }
+            let status_text = if !s.update_status.is_empty() {
+                s.update_status.clone()
+            } else {
+                "Installed: v${s.app_version}"
+            }
+            let status_st = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(status_color) })
+            v.col("upd_status_col", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("upd_status", status_text, status_st)
+            }
+            v.row("upd_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                if s.update_state == 2 {
+                    disabled_pill(mut v, "upd_checking", "Checking...", t)
+                } else if s.update_state == 3 {
+                    if s.update_can_apply {
+                        blaunch.ui_theme.primary_button(mut v, "upd_dl", "Download & Install v${s.update_latest_version}", t, .DownloadUpdate)
+                    } else {
+                        let rel_url = if s.update_release_url.is_empty() {
+                            "https://github.com/techformist/blaunch/releases"
+                        } else {
+                            s.update_release_url.clone()
+                        }
+                        blaunch.ui_theme.primary_button(mut v, "upd_open", "Open Release Page", t, SettingsMsg.OpenUrl { url: rel_url })
+                    }
+                    if s.update_can_apply && !s.update_release_url.is_empty() {
+                        blaunch.ui_theme.subtle_button(mut v, "upd_notes", "Release Notes", t, SettingsMsg.OpenUrl { url: s.update_release_url.clone() })
+                    }
+                } else if s.update_state == 4 {
+                    disabled_pill(mut v, "upd_downloading", "Downloading & verifying...", t)
+                } else if s.update_state == 5 {
+                    blaunch.ui_theme.primary_button(mut v, "upd_apply", "Restart to Apply v${s.update_latest_version}", t, .ApplyUpdate)
+                } else {
+                    blaunch.ui_theme.subtle_button(mut v, "upd_check", "Check for Updates", t, .CheckForUpdates)
+                }
+            }
         }
     }
 
@@ -2441,7 +2508,7 @@ pub fn draw_settings_ui(s: SettingsUiState, mut v: ui.View<SettingsMsg>) {
                     let bt = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
                     let bs = v.style(ui.Style { font: blaunch.ui_theme.font_sub(), color: .Some(t.text_muted) })
                     v.text("sb_t", "Settings", bt)
-                    v.text("sb_s", "BLaunch 0.1.1", bs)
+                    v.text("sb_s", "BLaunch ${s.app_version}", bs)
                 }
                 v.col("ss_nav", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
                     blaunch.ui_theme.nav_item(mut v, "n_gen", "General", s.active_tab == 0u64, t, SettingsMsg.SetTab { tab: 0u64 })
@@ -2525,7 +2592,7 @@ pub fn on_settings_msg(mut s: SettingsUiState, move msg: SettingsMsg, mut cmds: 
         .ToggleSingleClickLaunch => s.single_click_launch = !s.single_click_launch
         .ToggleCompactEmptyQuery => s.compact_empty_query = !s.compact_empty_query
         .ToggleSnippetGlobalExpand => s.snippet_global_expand = !s.snippet_global_expand
-        .SetSnippetTriggerMode { idx } => s.snippet_trigger_mode = if idx > 4u64 { 0u64 } else { idx }
+        .SetSnippetTriggerMode { idx } => s.snippet_trigger_mode = if idx > 4u64 { 1u64 } else { idx }
         .ToggleSnippetPaletteInsert => s.snippet_palette_insert = !s.snippet_palette_insert
         .SnippetExcludedAppsChanged { val } => s.snippet_excluded_apps = val
         .ClearHistory => {
@@ -2694,6 +2761,23 @@ pub fn on_settings_msg(mut s: SettingsUiState, move msg: SettingsMsg, mut cmds: 
         .OpenUrl { url } => {
             s.pending_req = SettingsReq.OpenUrl { url: url }
         }
+        .SetAutoCheckUpdates { on } => {
+            s.auto_check_updates = on
+            s.pending_req = SettingsReq.SetAutoCheckUpdates { on: on }
+        }
+        .CheckForUpdates => {
+            s.update_state = 2
+            s.update_status = "Checking GitHub Releases..."
+            s.pending_req = SettingsReq.CheckForUpdates
+        }
+        .DownloadUpdate => {
+            s.update_state = 4
+            s.update_status = "Downloading & verifying update..."
+            s.pending_req = SettingsReq.DownloadUpdate
+        }
+        .ApplyUpdate => {
+            s.pending_req = SettingsReq.ApplyUpdate
+        }
         .ToggleErrorDetails => {
             s.error_details_open = !s.error_details_open
         }
@@ -2733,7 +2817,7 @@ pub fn on_settings_msg(mut s: SettingsUiState, move msg: SettingsMsg, mut cmds: 
             s.single_click_launch = true
             s.compact_empty_query = false
             s.snippet_global_expand = true
-            s.snippet_trigger_mode = 0u64
+            s.snippet_trigger_mode = 1u64
             s.snippet_palette_insert = true
             s.snippet_excluded_apps = ""
             s.saved_ticks = 0

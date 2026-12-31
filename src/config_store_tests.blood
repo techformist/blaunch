@@ -2,6 +2,7 @@ namespace blaunch
 
 test "settings.ini format/parse round-trips all fields, clamps, and ignores unknown keys" {
     let s = default_settings_data()
+    assert s.ints[SI_SNIPPET_TRIGGER_MODE] == 1
     s.theme_key = "nord"
     s.ints[SI_THEME] = 3
     s.ints[SI_MAX_RESULTS] = 10

@@ -1,6 +1,6 @@
 # UX Customizations & Themes
 
-BLaunch (`0.1.1`) renders its **Floating Palette**, **Settings**, and
+BLaunch (`0.1.2`) renders its **Floating Palette**, **Settings**, and
 **Library (Manager)** using Blood's GPU-accelerated `pkg/ui` toolkit (Direct3D 12
 + DirectWrite) in `src/palette_ui.blood`, `src/settings_ui.blood`,
 `src/manager_ui.blood`, and `src/ui_theme.blood`.
@@ -65,10 +65,8 @@ Open **Settings** with `Ctrl+,`, the palette gear button, the tray menu, or
   debounce to async community plugin queries only; pending requests are
   cancelled on clear/empty/whitespace queries, `?`, Snippets mode, explicit
   built-in-only queries, or newer keystrokes.
-- **Zero-query hint & mode-specific empty states**: When the query is empty in
-  Apps mode, the footer shows `? Tools · = Calculator · ; Snippets`. Empty
-  states tailor copy to Apps vs Snippets mode (Snippets mode includes an **Open
-  Library** button).
+- **Mode-specific empty states**: Empty states tailor copy to Apps vs Snippets
+  mode (Snippets mode includes an **Open Library** button).
 - **Usage boost**: When `usage_boost=true`, launched items are recorded in
   `usage.tsv` and receive a Blood-computed recency/frequency bonus
   (`blaunch_calc_usage_boost`) on top of `blaunch_rank`.
@@ -115,8 +113,11 @@ or **Settings → General → Game Mode** without exiting BLaunch.
 
 ## `settings.ini` reference
 
-Stored at `%LOCALAPPDATA%\BLaunch\settings.ini` (or
-`%BLAUNCH_CONFIG_DIR%\settings.ini`). UTF-8, `key=value` format, written
+Stored at `<config-dir>\settings.ini` — by default
+`%LOCALAPPDATA%\BLaunch\settings.ini`, or `<exe_dir>\data\settings.ini` in
+opt-in portable mode (when a writable `data\` folder exists next to
+`BLaunch.exe`), or `%BLAUNCH_CONFIG_DIR%\settings.ini` when overridden. UTF-8,
+`key=value` format, written
 atomically via Blood (`std.sys.Fs.write_atomic`). Blank lines and `#`, `;`, `[`
 lines are ignored; unknown keys are preserved/ignored safely.
 
@@ -146,7 +147,7 @@ All **25** keys saved by BLaunch:
 | `compact_empty_query` | bool | bool | `false` | Keeps the palette compact when the query is empty. |
 | `search_engine` | enum | `google`, `duckduckgo` (`ddg`), `bing`, `github` | `google` | Default engine used by `blaunch.web`. |
 | `snippet_global_expand` | bool | bool | `true` | Enables global `WH_KEYBOARD_LL` snippet trigger expansion. |
-| `snippet_trigger_mode` | enum | `immediate`, `tab`, `space`, `enter`, `space_tab` | `immediate` | Confirmation key required to expand a typed snippet trigger globally. |
+| `snippet_trigger_mode` | enum | `immediate`, `tab`, `space`, `enter`, `space_tab` | `tab` | Confirmation key required to expand a typed snippet trigger globally. |
 | `snippet_palette_insert` | bool | bool | `true` | Inserts snippet directly into the previously focused input from the palette. |
 | `snippet_excluded_apps` | string | comma/semicolon exe list | `""` | Apps excluded from global snippet expansion (e.g. password managers or games). |
 
@@ -179,7 +180,8 @@ only the community edition is MIT — the paid Dracula Pro palette is separate).
 ### Custom JSON themes (`src/themes.blood`)
 
 The theme registry supports the `10` built-in themes plus up to `22` custom
-`.json` theme files dropped into `%LOCALAPPDATA%\BLaunch\themes\`
+`.json` theme files dropped into `<config-dir>\themes\` (default
+`%LOCALAPPDATA%\BLaunch\themes\`, or `<exe_dir>\data\themes\` in portable mode)
 (`MAX_THEMES = 32`). Custom theme JSON files are parsed in Blood via
 `std.json.Cursor` (`blaunch_parse_theme_json`).
 

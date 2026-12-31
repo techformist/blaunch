@@ -1,6 +1,6 @@
 # BLaunch
 
-**BLaunch** (`0.1.1`) is a fast, keyboard-first **Windows tray launcher and
+**BLaunch** (`0.1.2`) is a fast, keyboard-first **Windows tray launcher and
 text expander** built on [Blood](docs/architecture.md) (`0.0.27`).
 
 Press a hotkey from anywhere to launch installed apps and Microsoft Store apps,
@@ -30,8 +30,7 @@ palette.
   boost for frequent items, query history (`Alt+Up` / `Alt+Down`),
   `Alt+1`–`Alt+9` quick launch, `Tab` / `Shift+Tab` result navigation,
   `Ctrl+K` / `Ctrl+O` inline action panel (including **Run as Administrator**,
-  context-accurate copy labels, and **Toggle Preview**), zero-query footer
-  hints (`? Tools · = Calculator · ; Snippets`), mode-specific empty states,
+  context-accurate copy labels, and **Toggle Preview**), mode-specific empty states,
   distinct calculator error styling, and `F1` Help & FAQ.
 
 ### 12 built-in plugins (ready out of the box)
@@ -170,9 +169,15 @@ BLaunch.exe --help                           # Print CLI help summary
 
 ### Configuration files
 
-Settings and data live in `%LOCALAPPDATA%\BLaunch`. Set `BLAUNCH_CONFIG_DIR` to
-an absolute path before launching BLaunch to use a different directory. Edits
-are written atomically as UTF-8, and blank lines or `#` comments are ignored.
+Settings and data are stored in one folder resolved in this order:
+
+1. **`BLAUNCH_CONFIG_DIR`** — If set to an absolute path before launch.
+2. **Portable mode (`<exe_dir>\data\`)** — If an existing, writable `data\`
+   folder sits next to `BLaunch.exe` (create an empty `data\` folder to opt in;
+   useful for portable drives or keeping a dev build separate from prod).
+3. **`%LOCALAPPDATA%\BLaunch`** — Default fallback.
+
+Edits are written atomically as UTF-8, and blank lines or `#` comments are ignored.
 
 - `commands.tsv` — Saved custom commands (`name<Tab>target` or `name<Tab>target<Tab>args`)
 - `snippets.tsv` — Text expander snippets (`;trigger<Tab>text`)

@@ -71,16 +71,16 @@ test "settings ui hotkey drafts, presets, and validation" {
     on_settings_msg(mut s, .ApplyHotkey { slot: 0 }, mut dummy)
     assert !s.hotkey_error.is_empty()
 
-    // Text Expander global controls update cleanly and clamp trigger mode.
+    // Text Expander global controls update cleanly and clamp trigger mode (default is Tab = 1).
     assert s.snippet_global_expand
-    assert s.snippet_trigger_mode == 0u64
+    assert s.snippet_trigger_mode == 1u64
     assert s.snippet_palette_insert
     on_settings_msg(mut s, .ToggleSnippetGlobalExpand, mut dummy)
     assert !s.snippet_global_expand
     on_settings_msg(mut s, .SetSnippetTriggerMode { idx: 2u64 }, mut dummy)
     assert s.snippet_trigger_mode == 2u64
     on_settings_msg(mut s, .SetSnippetTriggerMode { idx: 99u64 }, mut dummy)
-    assert s.snippet_trigger_mode == 0u64
+    assert s.snippet_trigger_mode == 1u64
     on_settings_msg(mut s, .ToggleSnippetPaletteInsert, mut dummy)
     assert !s.snippet_palette_insert
 }
@@ -366,4 +366,75 @@ test "settings ui help search, about copy, and F1 opens help with search focus" 
     on_settings_msg(mut s, .CopyAboutText { text: "MIT License" }, mut dummy)
     assert !s.about_status.is_empty()
     assert s.pending_req is SettingsReq.CopyText { .. }
+}
+
+test "settings ui updates card transitions, pending_req, and renders all states" {
+    let s = SettingsUiState.new()
+    let w = ui.Scene.open<SettingsMsg>(64, 660.0, 640.0)
+    let sh = ui.FakeShell {}
+    let dummy = ui.Cmds.new<SettingsMsg>()
+
+    assert s.app_version == "0.1.2"
+    assert s.auto_check_updates
+    assert s.update_state == 0
+
+    // Switch to About tab (7) and render default Idle state.
+    on_settings_msg(mut s, .SetTab { tab: 7u64 }, mut dummy)
+    assert s.active_tab == 7u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
+
+    // Toggle automatic daily update checks.
+    on_settings_msg(mut s, .SetAutoCheckUpdates { on: false }, mut dummy)
+    assert !s.auto_check_updates
+    assert s.pending_req is SettingsReq.SetAutoCheckUpdates { on: false }
+    on_settings_msg(mut s, .SetAutoCheckUpdates { on: true }, mut dummy)
+    assert s.auto_check_updates
+    assert s.pending_req is SettingsReq.SetAutoCheckUpdates { on: true }
+
+    // CheckForUpdates -> Checking (2)
+    on_settings_msg(mut s, .CheckForUpdates, mut dummy)
+    assert s.update_state == 2
+    assert s.update_status == "Checking GitHub Releases..."
+    assert s.pending_req is SettingsReq.CheckForUpdates
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
+
+    // UpToDate (1)
+    s.update_state = 1
+    s.update_status = "You're up to date (v0.1.2)."
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
+
+    // Available (3) with in-app apply + release notes link
+    s.update_state = 3
+    s.update_latest_version = "0.2.0"
+    s.update_release_url = "https://github.com/techformist/blaunch/releases/tag/v0.2.0"
+    s.update_status = "Update available: v0.2.0"
+    s.update_can_apply = true
+    s.update_asset_is_zip = true
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
+
+    // Available (3) without in-app apply (Open Release Page fallback)
+    s.update_can_apply = false
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
+    s.update_release_url = ""
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
+    s.update_can_apply = true
+
+    // DownloadUpdate -> Downloading (4)
+    on_settings_msg(mut s, .DownloadUpdate, mut dummy)
+    assert s.update_state == 4
+    assert s.update_status == "Downloading & verifying update..."
+    assert s.pending_req is SettingsReq.DownloadUpdate
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
+
+    // ReadyToRestart (5) -> ApplyUpdate
+    s.update_state = 5
+    s.update_status = "Ready to restart and apply v0.2.0."
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
+    on_settings_msg(mut s, .ApplyUpdate, mut dummy)
+    assert s.pending_req is SettingsReq.ApplyUpdate
+
+    // Error (6)
+    s.update_state = 6
+    s.update_status = "Could not reach GitHub Releases."
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings_pane)
 }

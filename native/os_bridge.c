@@ -5,6 +5,12 @@
 //   - Single-instance mutex (Local\BLaunch.Palette)
 //   - Bridging store.c / plugins.c / editor.c helpers to UTF-8 Blood buffers
 #include "blaunch.h"
+#include <winhttp.h>
+#include <bcrypt.h>
+
+#ifndef BCRYPT_SUCCESS
+#define BCRYPT_SUCCESS(Status) (((NTSTATUS)(Status)) >= 0)
+#endif
 
 #define TRAY_CLASS L"BLaunch.TrayHost"
 #define WM_TRAY_SYNC           (WM_APP + 40)
@@ -13,6 +19,7 @@
 #define WM_TRAY_EXPAND_SNIPPET (WM_APP + 43)
 #define WM_TRAY_INSERT_SNIPPET (WM_APP + 44)
 #define TRAY_INSERT_TIMER      10
+#define TRAY_CLIP_RESTORE_TIMER 11
 #define EXP_BUF_CAP            96
 
 #define EV_NONE           0
@@ -28,6 +35,24 @@
 #define EV_CLI_COMMAND    10
 #define EV_PLUGIN_OP_DONE 11
 #define EV_ICON_READY     12
+#define EV_UPDATE_DONE    13
+
+#define UPD_OP_CHECK            1
+#define UPD_OP_DOWNLOAD         2
+#define UPD_STATUS_ERR          0
+#define UPD_STATUS_OK           1
+#define UPD_STATUS_NOT_MODIFIED 2
+
+#define UPD_MAX_BODY_BYTES (512u * 1024u)
+#define UPD_MAX_FILE_BYTES (64u * 1024u * 1024u)
+#define UPD_MIN_EXE_BYTES  65536u
+#define UPD_MIN_ZIP_BYTES  22u
+#define UPD_MAX_REDIRECTS  5
+#define UPD_USER_AGENT     L"BLaunch/0.1.2"
+#define UPD_ETAG_CAP       256
+#define UPD_URL_CAP        2048
+#define UPD_PATH_CAP       1024
+#define UPD_SHA_HEX_LEN    64
 
 #define APP_ICON_PX        48
 #define APP_ICON_BYTES     (APP_ICON_PX * APP_ICON_PX * 4)
@@ -181,6 +206,10 @@ static DWORD s_prev_thread = 0;
 static PendingExpReq s_pending_exp = {0};
 static PendingExpReq s_pending_ins = {0};
 static bool s_pending_ins_active = false;
+static bool s_clip_restore_active = false;
+static bool s_clip_restore_has_text = false;
+static DWORD s_clip_restore_seq = 0;
+static wchar_t *s_clip_restore_text = NULL;
 
 static CRITICAL_SECTION s_ev_lock;
 static bool s_ev_lock_init = false;
@@ -236,6 +265,30 @@ static uint64_t s_icon_tick = 0;
 
 static DWORD WINAPI os_icon_worker_main(LPVOID unused);
 static void os_icon_shutdown(void);
+
+// Win32 shim: WinHTTP Schannel HTTPS + CNG SHA-256 auto-update state.
+typedef struct {
+    int op;
+    wchar_t url[UPD_URL_CAP];
+    wchar_t etag[UPD_ETAG_CAP];
+    wchar_t dest_path[UPD_PATH_CAP];
+    wchar_t expected_sha256[80];
+} UpdateTask;
+
+static CRITICAL_SECTION s_upd_lock;
+static bool s_upd_lock_init = false;
+static volatile LONG s_upd_busy = 0;
+static volatile LONG s_upd_stop = 0;
+static HANDLE s_upd_thread = NULL;
+
+static bool s_upd_res_ready = false;
+static int32_t s_upd_res_op = 0;
+static int32_t s_upd_res_ok = UPD_STATUS_ERR;
+static int32_t s_upd_res_http = 0;
+static uint8_t *s_upd_res_body = NULL;
+static size_t s_upd_res_body_len = 0;
+static char s_upd_res_etag[UPD_ETAG_CAP];
+static size_t s_upd_res_etag_len = 0;
 
 static BridgeHit s_hits[MAX_TOTAL_HITS];
 static int s_hit_count = 0;
@@ -396,6 +449,12 @@ static size_t collect_cli_args_u8(char *out, size_t cap) {
     for (int i = 1; i < argc; ++i) {
         if (!argv[i] || !argv[i][0]) continue;
         if (_wcsicmp(argv[i], L"--headless-render") == 0) continue;
+        if (_wcsicmp(argv[i], L"--cleanup-old") == 0) continue;
+        if (_wcsnicmp(argv[i], L"--wait-pid=", 11) == 0) continue;
+        if (_wcsicmp(argv[i], L"--wait-pid") == 0) {
+            if (i + 1 < argc) ++i;
+            continue;
+        }
         append_quoted_arg_w(joined, ARRAYSIZE(joined), &pos, argv[i]);
     }
     LocalFree(argv);
@@ -646,6 +705,343 @@ static void expand_snippet_with_cursor(const wchar_t *tmpl, wchar_t *out, size_t
     }
 }
 
+// Win32 shim: detect Windows 11 Notepad / RichEditD2DPT controls that coalesce VK_PACKET batches.
+static bool is_vk_packet_coalescing_target(HWND target_wnd, HWND target_focus) {
+    wchar_t cls[128];
+    if (target_focus && IsWindow(target_focus)) {
+        cls[0] = L'\0';
+        if (GetClassNameW(target_focus, cls, ARRAYSIZE(cls)) > 0 &&
+            _wcsicmp(cls, L"RichEditD2DPT") == 0) {
+            return true;
+        }
+    }
+    if (target_wnd && IsWindow(target_wnd)) {
+        cls[0] = L'\0';
+        if (GetClassNameW(target_wnd, cls, ARRAYSIZE(cls)) > 0 &&
+            _wcsicmp(cls, L"Notepad") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool is_text_or_meta_clip_fmt(UINT fmt) {
+    if (fmt == CF_UNICODETEXT || fmt == CF_TEXT || fmt == CF_OEMTEXT || fmt == CF_LOCALE) {
+        return true;
+    }
+    wchar_t name[128] = {0};
+    if (GetClipboardFormatNameW(fmt, name, ARRAYSIZE(name)) > 0) {
+        if (_wcsicmp(name, L"ExcludeClipboardContentFromMonitorProcessing") == 0 ||
+            _wcsicmp(name, L"CanIncludeInClipboardHistory") == 0 ||
+            _wcsicmp(name, L"CanUploadToCloudClipboard") == 0 ||
+            _wcsicmp(name, L"Clipboard Viewer Ignore") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void set_clipboard_dword_flag(const wchar_t *fmt_name, DWORD value) {
+    UINT fmt = RegisterClipboardFormatW(fmt_name);
+    if (!fmt) return;
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+    if (!mem) return;
+    void *dst = GlobalLock(mem);
+    if (dst) {
+        memcpy(dst, &value, sizeof(DWORD));
+        GlobalUnlock(mem);
+        if (SetClipboardData(fmt, mem)) {
+            mem = NULL; /* owned by Windows */
+        }
+    }
+    if (mem) GlobalFree(mem);
+}
+
+static wchar_t *normalize_crlf_dup(const wchar_t *src) {
+    if (!src) return _wcsdup(L"");
+    size_t len = wcslen(src);
+    size_t extra = 0;
+    for (size_t i = 0; i < len; ++i) {
+        if (src[i] == L'\n' && (i == 0 || src[i - 1] != L'\r')) ++extra;
+    }
+    wchar_t *out = (wchar_t *)malloc((len + extra + 1) * sizeof(wchar_t));
+    if (!out) return NULL;
+    size_t o = 0;
+    for (size_t i = 0; i < len; ++i) {
+        if (src[i] == L'\n' && (i == 0 || src[i - 1] != L'\r')) {
+            out[o++] = L'\r';
+        }
+        out[o++] = src[i];
+    }
+    out[o] = L'\0';
+    return out;
+}
+
+static bool stage_silent_paste_clipboard(const wchar_t *text) {
+    HWND owner = s_tray_hwnd ? s_tray_hwnd : g_window;
+    if (!OpenClipboard(owner)) return false;
+
+    /* Only borrow clipboard when empty or plain text (+ history metadata) so images/files stay untouched. */
+    UINT fmt = 0;
+    bool safe = true;
+    while ((fmt = EnumClipboardFormats(fmt)) != 0) {
+        if (!is_text_or_meta_clip_fmt(fmt)) {
+            safe = false;
+            break;
+        }
+    }
+    if (!safe) {
+        CloseClipboard();
+        return false;
+    }
+
+    if (!s_clip_restore_active) {
+        free(s_clip_restore_text);
+        s_clip_restore_text = NULL;
+        s_clip_restore_has_text = false;
+        if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+            HANDLE h = GetClipboardData(CF_UNICODETEXT);
+            if (h) {
+                const wchar_t *src = (const wchar_t *)GlobalLock(h);
+                if (src) {
+                    s_clip_restore_text = _wcsdup(src);
+                    GlobalUnlock(h);
+                    if (!s_clip_restore_text) {
+                        CloseClipboard();
+                        return false;
+                    }
+                    s_clip_restore_has_text = true;
+                }
+            }
+        }
+    }
+
+    wchar_t *crlf = normalize_crlf_dup(text ? text : L"");
+    if (!crlf) {
+        CloseClipboard();
+        return false;
+    }
+    size_t bytes = (wcslen(crlf) + 1) * sizeof(wchar_t);
+    bool ok = false;
+    if (EmptyClipboard()) {
+        HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (mem) {
+            void *dst = GlobalLock(mem);
+            if (dst) {
+                memcpy(dst, crlf, bytes);
+                GlobalUnlock(mem);
+                if (SetClipboardData(CF_UNICODETEXT, mem)) {
+                    ok = true;
+                    mem = NULL; /* owned by Windows */
+                }
+            }
+            if (mem) GlobalFree(mem);
+        }
+        if (ok) {
+            set_clipboard_dword_flag(L"CanIncludeInClipboardHistory", 0);
+            set_clipboard_dword_flag(L"CanUploadToCloudClipboard", 0);
+            set_clipboard_dword_flag(L"ExcludeClipboardContentFromMonitorProcessing", 0);
+        }
+    }
+    free(crlf);
+    if (ok) {
+        s_clip_restore_seq = GetClipboardSequenceNumber();
+        s_clip_restore_active = true;
+    }
+    CloseClipboard();
+    if (!ok && !s_clip_restore_active) {
+        free(s_clip_restore_text);
+        s_clip_restore_text = NULL;
+        s_clip_restore_has_text = false;
+    }
+    return ok;
+}
+
+static void restore_staged_clipboard(void) {
+    if (!s_clip_restore_active) return;
+    DWORD seq = s_clip_restore_seq;
+    bool had_text = s_clip_restore_has_text;
+    wchar_t *saved = s_clip_restore_text;
+    s_clip_restore_active = false;
+    s_clip_restore_has_text = false;
+    s_clip_restore_text = NULL;
+    s_clip_restore_seq = 0;
+
+    /* Leave the clipboard alone if the user copied something else meanwhile. */
+    if (GetClipboardSequenceNumber() == seq) {
+        HWND owner = s_tray_hwnd ? s_tray_hwnd : g_window;
+        if (OpenClipboard(owner)) {
+            if (EmptyClipboard() && had_text && saved) {
+                size_t bytes = (wcslen(saved) + 1) * sizeof(wchar_t);
+                HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+                if (mem) {
+                    void *dst = GlobalLock(mem);
+                    if (dst) {
+                        memcpy(dst, saved, bytes);
+                        GlobalUnlock(mem);
+                        if (!SetClipboardData(CF_UNICODETEXT, mem)) {
+                            GlobalFree(mem);
+                        }
+                    } else {
+                        GlobalFree(mem);
+                    }
+                }
+            }
+            CloseClipboard();
+        }
+    }
+    free(saved);
+}
+
+typedef struct {
+    HWND target_wnd;
+    HWND target_focus;
+    DWORD target_thread;
+    int backspaces;
+    int32_t cursor_back;
+    UINT trailing_vk;
+    bool check_focus;
+    bool use_paste;
+    wchar_t *text;
+} AsyncInsertTask;
+
+static bool insert_focus_valid(const AsyncInsertTask *t) {
+    if (!t->check_focus) return true;
+    if (!IsWindow(t->target_wnd) || GetForegroundWindow() != t->target_wnd) return false;
+    if (t->target_focus && (!IsWindow(t->target_focus) || focused_child_os(t->target_thread) != t->target_focus)) {
+        return false;
+    }
+    return true;
+}
+
+static void send_single_vk_event(WORD vk, DWORD flags) {
+    INPUT ev = { .type = INPUT_KEYBOARD, .ki = {vk, (WORD)MapVirtualKeyW(vk, 0), flags, 0, 0} };
+    SendInput(1, &ev, sizeof(ev));
+}
+
+static void wait_timer_us(HANDLE timer, int64_t us) {
+    if (timer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(us * 10);
+        if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
+            WaitForSingleObject(timer, 50);
+            return;
+        }
+    }
+    Sleep((DWORD)((us + 999) / 1000));
+}
+
+static DWORD WINAPI async_insert_worker(LPVOID param) {
+    AsyncInsertTask *t = (AsyncInsertTask *)param;
+    if (!t) return 0;
+    if (!insert_focus_valid(t)) {
+        free(t->text);
+        free(t);
+        return 0;
+    }
+    if (t->use_paste) {
+        for (int b = 0; b < t->backspaces; ++b) {
+            if (!insert_focus_valid(t)) break;
+            send_single_vk_event(VK_BACK, 0);
+            send_single_vk_event(VK_BACK, KEYEVENTF_KEYUP);
+        }
+        Sleep(10);
+        if (insert_focus_valid(t)) {
+            /* Spaced key events with real scancodes prevent Win11 Notepad from dropping Ctrl. */
+            send_single_vk_event(VK_CONTROL, 0);
+            Sleep(10);
+            send_single_vk_event('V', 0);
+            Sleep(10);
+            send_single_vk_event('V', KEYEVENTF_KEYUP);
+            Sleep(10);
+            send_single_vk_event(VK_CONTROL, KEYEVENTF_KEYUP);
+            if (t->cursor_back > 0 || t->trailing_vk) {
+                Sleep(15);
+                for (int32_t c = 0; c < t->cursor_back && insert_focus_valid(t); ++c) {
+                    send_single_vk_event(VK_LEFT, 0);
+                    send_single_vk_event(VK_LEFT, KEYEVENTF_KEYUP);
+                }
+                if (t->trailing_vk && insert_focus_valid(t)) {
+                    send_single_vk_event((WORD)t->trailing_vk, 0);
+                    send_single_vk_event((WORD)t->trailing_vk, KEYEVENTF_KEYUP);
+                }
+            }
+        }
+    } else {
+        /* Fallback when clipboard holds non-text data: pace individual KEYEVENTF_UNICODE events
+           at 6ms (>=4ms required by RichEditD2DPT) off the WH_KEYBOARD_LL thread. */
+        HANDLE timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */,
+                                              TIMER_MODIFY_STATE | SYNCHRONIZE);
+        for (int b = 0; b < t->backspaces && insert_focus_valid(t); ++b) {
+            send_single_vk_event(VK_BACK, 0);
+            wait_timer_us(timer, 6000);
+            send_single_vk_event(VK_BACK, KEYEVENTF_KEYUP);
+            wait_timer_us(timer, 6000);
+        }
+        const wchar_t *text = t->text ? t->text : L"";
+        size_t len = wcslen(text);
+        for (size_t i = 0; i < len && insert_focus_valid(t); ++i) {
+            if (text[i] == L'\n' && i > 0 && text[i - 1] == L'\r') continue;
+            if (text[i] == L'\r' || text[i] == L'\n') {
+                send_single_vk_event(VK_RETURN, 0);
+                wait_timer_us(timer, 6000);
+                send_single_vk_event(VK_RETURN, KEYEVENTF_KEYUP);
+                wait_timer_us(timer, 6000);
+            } else {
+                INPUT ev = { .type = INPUT_KEYBOARD, .ki = {0, text[i], KEYEVENTF_UNICODE, 0, 0} };
+                SendInput(1, &ev, sizeof(ev));
+                wait_timer_us(timer, 6000);
+                ev.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+                SendInput(1, &ev, sizeof(ev));
+                wait_timer_us(timer, 6000);
+            }
+        }
+        for (int32_t c = 0; c < t->cursor_back && insert_focus_valid(t); ++c) {
+            send_single_vk_event(VK_LEFT, 0);
+            wait_timer_us(timer, 6000);
+            send_single_vk_event(VK_LEFT, KEYEVENTF_KEYUP);
+            wait_timer_us(timer, 6000);
+        }
+        if (t->trailing_vk && insert_focus_valid(t)) {
+            send_single_vk_event((WORD)t->trailing_vk, 0);
+            wait_timer_us(timer, 6000);
+            send_single_vk_event((WORD)t->trailing_vk, KEYEVENTF_KEYUP);
+        }
+        if (timer) CloseHandle(timer);
+    }
+    free(t->text);
+    free(t);
+    return 0;
+}
+
+static bool spawn_async_insert(HWND target_wnd, HWND target_focus, DWORD target_thread,
+                               int backspaces, const wchar_t *text,
+                               int32_t cursor_back, UINT trailing_vk,
+                               bool check_focus, bool use_paste) {
+    AsyncInsertTask *t = (AsyncInsertTask *)calloc(1, sizeof(*t));
+    if (!t) return false;
+    t->target_wnd = target_wnd;
+    t->target_focus = target_focus;
+    t->target_thread = target_thread;
+    t->backspaces = backspaces > 0 ? backspaces : 0;
+    t->cursor_back = cursor_back > 0 ? cursor_back : 0;
+    t->trailing_vk = trailing_vk;
+    t->check_focus = check_focus;
+    t->use_paste = use_paste;
+    if (!use_paste) {
+        t->text = _wcsdup(text ? text : L"");
+        if (!t->text) { free(t); return false; }
+    }
+    HANDLE th = CreateThread(NULL, 0, async_insert_worker, t, 0, NULL);
+    if (!th) {
+        free(t->text);
+        free(t);
+        return false;
+    }
+    CloseHandle(th);
+    return true;
+}
+
 // Win32 shim: synthetic Unicode keystroke insertion via SendInput (no Blood std/pkg API).
 static bool send_unicode_insertion(HWND target_wnd, HWND target_focus, DWORD target_thread,
                                    int backspaces, const wchar_t *text,
@@ -658,6 +1054,21 @@ static bool send_unicode_insertion(HWND target_wnd, HWND target_focus, DWORD tar
         }
     }
     size_t raw_len = text ? wcslen(text) : 0;
+    if (raw_len > 0 && is_vk_packet_coalescing_target(target_wnd, target_focus)) {
+        if (stage_silent_paste_clipboard(text)) {
+            if (spawn_async_insert(target_wnd, target_focus, target_thread,
+                                   backspaces, text, cursor_back, trailing_vk,
+                                   check_focus, true)) {
+                if (s_tray_hwnd) SetTimer(s_tray_hwnd, TRAY_CLIP_RESTORE_TIMER, 350, NULL);
+                return true;
+            }
+            if (s_tray_hwnd) KillTimer(s_tray_hwnd, TRAY_CLIP_RESTORE_TIMER);
+            restore_staged_clipboard();
+        }
+        return spawn_async_insert(target_wnd, target_focus, target_thread,
+                                  backspaces, text, cursor_back, trailing_vk,
+                                  check_focus, false);
+    }
     size_t char_events = 0;
     for (size_t i = 0; i < raw_len; ++i) {
         if (text[i] == L'\n' && i > 0 && text[i - 1] == L'\r') continue;
@@ -1134,6 +1545,9 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         case WM_TIMER:
             if (wp == TRAY_INSERT_TIMER) {
                 run_pending_palette_insert_tick(hwnd);
+            } else if (wp == TRAY_CLIP_RESTORE_TIMER) {
+                KillTimer(hwnd, TRAY_CLIP_RESTORE_TIMER);
+                restore_staged_clipboard();
             }
             return 0;
         case TRAY: {
@@ -1165,6 +1579,8 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             return 0;
         case WM_TRAY_STOP:
             KillTimer(hwnd, TRAY_INSERT_TIMER);
+            KillTimer(hwnd, TRAY_CLIP_RESTORE_TIMER);
+            restore_staged_clipboard();
             if (s_exp_hook) {
                 UnhookWindowsHookEx(s_exp_hook);
                 s_exp_hook = NULL;
@@ -1739,9 +2155,60 @@ static void rebuild_bridge_hits(bool allow_async) {
     }
 }
 
+static void wait_for_parent_pid_arg(void) {
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return;
+    DWORD target_pid = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (!argv[i]) continue;
+        const wchar_t *val = NULL;
+        if (_wcsnicmp(argv[i], L"--wait-pid=", 11) == 0) {
+            val = argv[i] + 11;
+        } else if (_wcsicmp(argv[i], L"--wait-pid") == 0 && i + 1 < argc) {
+            val = argv[++i];
+        }
+        if (val && val[0]) {
+            wchar_t *end = NULL;
+            unsigned long parsed = wcstoul(val, &end, 10);
+            if (end && *end == L'\0' && parsed > 0 && parsed <= 0xFFFFFFFFul) {
+                target_pid = (DWORD)parsed;
+            }
+        }
+    }
+    LocalFree(argv);
+    if (target_pid != 0 && target_pid != GetCurrentProcessId()) {
+        HANDLE hp = OpenProcess(SYNCHRONIZE, FALSE, target_pid);
+        if (hp) {
+            WaitForSingleObject(hp, 5000);
+            CloseHandle(hp);
+        }
+    }
+}
+
+static void cleanup_old_exe_best_effort(void) {
+    wchar_t exe_path[UPD_PATH_CAP] = {0};
+    DWORD n = GetModuleFileNameW(NULL, exe_path, ARRAYSIZE(exe_path) - 5);
+    if (n == 0 || n >= ARRAYSIZE(exe_path) - 5) return;
+    exe_path[n] = L'\0';
+    wchar_t old_path[UPD_PATH_CAP];
+    _snwprintf(old_path, ARRAYSIZE(old_path) - 1, L"%ls.old", exe_path);
+    old_path[ARRAYSIZE(old_path) - 1] = L'\0';
+    DWORD attrs = GetFileAttributesW(old_path);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return;
+    for (int i = 0; i < 10; ++i) {
+        if (DeleteFileW(old_path)) break;
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) break;
+        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) break;
+        Sleep(100);
+    }
+}
+
 /* --- Exported OS Bridge API (matching src/os_bridge.blood) --- */
 int32_t blaunch_os_init(void) {
     if (s_inited) return 1;
+    wait_for_parent_pid_arg();
     build_pipe_name(s_pipe_name, ARRAYSIZE(s_pipe_name));
     char cli_u8[CMD_MAX_BYTES + 1];
     size_t cli_len = collect_cli_args_u8(cli_u8, sizeof(cli_u8));
@@ -1758,6 +2225,7 @@ int32_t blaunch_os_init(void) {
         s_mutex = NULL;
         return 0;
     }
+    cleanup_old_exe_best_effort();
     // Default Blood pkg/ui Windows text to grayscale R8 instead of ClearType 3x1 RGB.
     // ClearType allocates a 2048x2048 RGBA8 companion atlas (16 MiB CPU + 32 MiB GPU/upload = 48 MiB)
     // per open window. Respect an explicit BLOOD_UI_CLEARTYPE override from the environment.
@@ -1773,6 +2241,9 @@ int32_t blaunch_os_init(void) {
     s_ev_lock_init = true;
     InitializeCriticalSection(&s_snip_lock);
     s_snip_lock_init = true;
+    InitializeCriticalSection(&s_upd_lock);
+    s_upd_lock_init = true;
+    InterlockedExchange(&s_upd_stop, 0);
 
     setup_config();
     reload_themes();
@@ -1836,6 +2307,13 @@ void blaunch_os_shutdown(void) {
         CloseHandle(s_plugin_op_thread);
         s_plugin_op_thread = NULL;
     }
+    InterlockedExchange(&s_upd_stop, 1);
+    bool upd_joined = true;
+    if (s_upd_thread) {
+        upd_joined = (WaitForSingleObject(s_upd_thread, 500) == WAIT_OBJECT_0);
+        CloseHandle(s_upd_thread);
+        s_upd_thread = NULL;
+    }
     os_icon_shutdown();
     if (s_tray_hwnd) {
         PostMessageW(s_tray_hwnd, WM_TRAY_STOP, 0, 0);
@@ -1864,6 +2342,14 @@ void blaunch_os_shutdown(void) {
     if (s_snip_lock_init) {
         DeleteCriticalSection(&s_snip_lock);
         s_snip_lock_init = false;
+    }
+    if (s_upd_lock_init && upd_joined) {
+        free(s_upd_res_body);
+        s_upd_res_body = NULL;
+        s_upd_res_body_len = 0;
+        s_upd_res_ready = false;
+        DeleteCriticalSection(&s_upd_lock);
+        s_upd_lock_init = false;
     }
     if (s_mutex) {
         CloseHandle(s_mutex);
@@ -1940,6 +2426,8 @@ int32_t blaunch_os_poll_event(int32_t *out_arg, size_t out_arg_len) {
         finish_scan(true);
     } else if (kind == EV_ICON_READY) {
         InterlockedExchange(&s_icon_ready_pending, 0);
+    } else if (kind == EV_UPDATE_DONE) {
+        /* Result payload is consumed by the caller via blaunch_os_update_take_result. */
     }
     if (out_arg && out_arg_len > 0) out_arg[0] = arg;
     return kind;
@@ -3654,4 +4142,1109 @@ int32_t blaunch_os_override_field(int32_t idx, int32_t field, uint8_t *out, size
 void blaunch_os_override_clear(void) {
     s_override_count = 0;
     (void)overrides_save();
+}
+
+/* --- Auto-update OS shims (WinHTTP Schannel HTTPS + CNG SHA-256 + exe swap) --- */
+static bool has_ctl_chars_w(const wchar_t *s) {
+    if (!s) return false;
+    for (size_t i = 0; s[i]; ++i) {
+        if (s[i] < 0x20 || s[i] == 0x7F) return true;
+    }
+    return false;
+}
+
+static bool is_allowed_update_host_w(const wchar_t *host) {
+    if (!host || !host[0]) return false;
+    return _wcsicmp(host, L"api.github.com") == 0 ||
+           _wcsicmp(host, L"github.com") == 0 ||
+           _wcsicmp(host, L"objects.githubusercontent.com") == 0 ||
+           _wcsicmp(host, L"release-assets.githubusercontent.com") == 0;
+}
+
+static bool is_valid_sha256_hex_w(const wchar_t *s) {
+    if (!s) return false;
+    size_t n = 0;
+    for (; s[n]; ++n) {
+        wchar_t c = s[n];
+        bool ok = (c >= L'0' && c <= L'9') ||
+                  (c >= L'a' && c <= L'f') ||
+                  (c >= L'A' && c <= L'F');
+        if (!ok) return false;
+    }
+    return n == UPD_SHA_HEX_LEN;
+}
+
+static bool sha256_hex_equal_w(const wchar_t *a, const wchar_t *b) {
+    if (!is_valid_sha256_hex_w(a) || !is_valid_sha256_hex_w(b)) return false;
+    unsigned int diff = 0;
+    for (size_t i = 0; i < UPD_SHA_HEX_LEN; ++i) {
+        wchar_t ca = a[i];
+        wchar_t cb = b[i];
+        if (ca >= L'A' && ca <= L'F') ca = (wchar_t)(ca + (L'a' - L'A'));
+        if (cb >= L'A' && cb <= L'F') cb = (wchar_t)(cb + (L'a' - L'A'));
+        diff |= (unsigned int)(ca ^ cb);
+    }
+    return diff == 0;
+}
+
+static bool parse_and_validate_update_url_w(const wchar_t *url,
+                                            wchar_t *out_host, size_t host_cap,
+                                            wchar_t *out_path, size_t path_cap,
+                                            wchar_t *out_err, size_t err_cap) {
+    if (out_host && host_cap > 0) out_host[0] = L'\0';
+    if (out_path && path_cap > 0) out_path[0] = L'\0';
+    if (out_err && err_cap > 0) out_err[0] = L'\0';
+    if (!url || !url[0] || !out_host || host_cap < 2 || !out_path || path_cap < 2) {
+        if (out_err && err_cap > 0) {
+            wcsncpy(out_err, L"Update URL is empty.", err_cap - 1);
+            out_err[err_cap - 1] = L'\0';
+        }
+        return false;
+    }
+    if (has_ctl_chars_w(url)) {
+        if (out_err && err_cap > 0) {
+            wcsncpy(out_err, L"Update URL contains invalid control characters.", err_cap - 1);
+            out_err[err_cap - 1] = L'\0';
+        }
+        return false;
+    }
+    URL_COMPONENTS uc;
+    ZeroMemory(&uc, sizeof(uc));
+    uc.dwStructSize = sizeof(uc);
+    uc.dwHostNameLength = (DWORD)-1;
+    uc.dwUserNameLength = (DWORD)-1;
+    uc.dwPasswordLength = (DWORD)-1;
+    uc.dwUrlPathLength = (DWORD)-1;
+    uc.dwExtraInfoLength = (DWORD)-1;
+    if (!WinHttpCrackUrl(url, (DWORD)wcslen(url), 0, &uc)) {
+        if (out_err && err_cap > 0) {
+            wcsncpy(out_err, L"Update URL could not be parsed.", err_cap - 1);
+            out_err[err_cap - 1] = L'\0';
+        }
+        return false;
+    }
+    if (uc.nScheme != INTERNET_SCHEME_HTTPS || uc.nPort != INTERNET_DEFAULT_HTTPS_PORT) {
+        if (out_err && err_cap > 0) {
+            wcsncpy(out_err, L"Update URL must use HTTPS on port 443.", err_cap - 1);
+            out_err[err_cap - 1] = L'\0';
+        }
+        return false;
+    }
+    if (uc.dwUserNameLength != 0 || uc.dwPasswordLength != 0) {
+        if (out_err && err_cap > 0) {
+            wcsncpy(out_err, L"Update URL must not contain credentials.", err_cap - 1);
+            out_err[err_cap - 1] = L'\0';
+        }
+        return false;
+    }
+    if (uc.dwHostNameLength == 0 || uc.dwHostNameLength >= host_cap) {
+        if (out_err && err_cap > 0) {
+            wcsncpy(out_err, L"Update URL host is invalid.", err_cap - 1);
+            out_err[err_cap - 1] = L'\0';
+        }
+        return false;
+    }
+    wmemcpy(out_host, uc.lpszHostName, uc.dwHostNameLength);
+    out_host[uc.dwHostNameLength] = L'\0';
+    if (!is_allowed_update_host_w(out_host)) {
+        if (out_err && err_cap > 0) {
+            _snwprintf(out_err, err_cap - 1, L"Blocked update host: %ls", out_host);
+            out_err[err_cap - 1] = L'\0';
+        }
+        return false;
+    }
+    if (uc.dwUrlPathLength == 0 && uc.dwExtraInfoLength == 0) {
+        out_path[0] = L'/';
+        out_path[1] = L'\0';
+    } else {
+        size_t total = (size_t)uc.dwUrlPathLength + (size_t)uc.dwExtraInfoLength;
+        if (total >= path_cap) {
+            if (out_err && err_cap > 0) {
+                wcsncpy(out_err, L"Update URL path is too long.", err_cap - 1);
+                out_err[err_cap - 1] = L'\0';
+            }
+            return false;
+        }
+        size_t off = 0;
+        if (uc.dwUrlPathLength > 0) {
+            wmemcpy(out_path, uc.lpszUrlPath, uc.dwUrlPathLength);
+            off += uc.dwUrlPathLength;
+        } else {
+            out_path[off++] = L'/';
+        }
+        if (uc.dwExtraInfoLength > 0) {
+            if (off + uc.dwExtraInfoLength >= path_cap) {
+                if (out_err && err_cap > 0) {
+                    wcsncpy(out_err, L"Update URL path is too long.", err_cap - 1);
+                    out_err[err_cap - 1] = L'\0';
+                }
+                return false;
+            }
+            wmemcpy(out_path + off, uc.lpszExtraInfo, uc.dwExtraInfoLength);
+            off += uc.dwExtraInfoLength;
+        }
+        out_path[off] = L'\0';
+    }
+    return true;
+}
+
+static bool sha256_file_hex_w(const wchar_t *path, wchar_t out_hex[UPD_SHA_HEX_LEN + 1],
+                              bool check_stop, wchar_t *err, size_t err_cap) {
+    static const wchar_t kHex[] = L"0123456789abcdef";
+    out_hex[0] = L'\0';
+    if (err && err_cap > 0) err[0] = L'\0';
+
+    HANDLE hf = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                            OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (hf == INVALID_HANDLE_VALUE) {
+        if (err && err_cap > 0) {
+            _snwprintf(err, err_cap - 1, L"Could not open file for SHA-256 check (error %lu).",
+                       (unsigned long)GetLastError());
+            err[err_cap - 1] = L'\0';
+        }
+        return false;
+    }
+
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_HASH_HANDLE hash = NULL;
+    uint8_t *hash_obj = NULL;
+    uint8_t *buf = NULL;
+    bool ok = false;
+
+    NTSTATUS st = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0);
+    if (!BCRYPT_SUCCESS(st)) goto done;
+
+    DWORD obj_len = 0, cb_data = 0, hash_len = 0;
+    st = BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&obj_len, sizeof(obj_len), &cb_data, 0);
+    if (!BCRYPT_SUCCESS(st) || obj_len == 0) goto done;
+
+    st = BCryptGetProperty(alg, BCRYPT_HASH_LENGTH, (PUCHAR)&hash_len, sizeof(hash_len), &cb_data, 0);
+    if (!BCRYPT_SUCCESS(st) || hash_len != 32) goto done;
+
+    hash_obj = (uint8_t *)malloc(obj_len);
+    buf = (uint8_t *)malloc(65536u);
+    if (!hash_obj || !buf) goto done;
+
+    st = BCryptCreateHash(alg, &hash, hash_obj, obj_len, NULL, 0, 0);
+    if (!BCRYPT_SUCCESS(st)) goto done;
+
+    for (;;) {
+        if (check_stop && InterlockedCompareExchange(&s_upd_stop, 0, 0) != 0) goto done;
+        DWORD got = 0;
+        if (!ReadFile(hf, buf, 65536u, &got, NULL)) goto done;
+        if (got == 0) break;
+        st = BCryptHashData(hash, buf, got, 0);
+        if (!BCRYPT_SUCCESS(st)) goto done;
+    }
+
+    uint8_t digest[32];
+    st = BCryptFinishHash(hash, digest, sizeof(digest), 0);
+    if (!BCRYPT_SUCCESS(st)) goto done;
+
+    for (size_t i = 0; i < 32; ++i) {
+        out_hex[i * 2] = kHex[(digest[i] >> 4) & 0xFu];
+        out_hex[i * 2 + 1] = kHex[digest[i] & 0xFu];
+    }
+    out_hex[UPD_SHA_HEX_LEN] = L'\0';
+    ok = true;
+
+done:
+    if (!ok && err && err_cap > 0 && !err[0]) {
+        wcsncpy(err, L"Failed to compute SHA-256 digest.", err_cap - 1);
+        err[err_cap - 1] = L'\0';
+    }
+    if (hash) BCryptDestroyHash(hash);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    free(hash_obj);
+    free(buf);
+    CloseHandle(hf);
+    return ok;
+}
+
+static bool ends_with_zip_w(const wchar_t *path) {
+    if (!path) return false;
+    size_t n = wcslen(path);
+    return n >= 4 && _wcsicmp(path + n - 4, L".zip") == 0;
+}
+
+static bool verify_file_header_and_size_w(const wchar_t *path, bool is_zip,
+                                          wchar_t *err, size_t err_cap) {
+    if (err && err_cap > 0) err[0] = L'\0';
+    HANDLE hf = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) {
+        if (err && err_cap > 0) {
+            _snwprintf(err, err_cap - 1, L"Could not open update file (error %lu).",
+                       (unsigned long)GetLastError());
+            err[err_cap - 1] = L'\0';
+        }
+        return false;
+    }
+    LARGE_INTEGER sz = {0};
+    bool ok = false;
+    if (!GetFileSizeEx(hf, &sz) || sz.QuadPart < 0) {
+        if (err && err_cap > 0) {
+            wcsncpy(err, L"Could not determine update file size.", err_cap - 1);
+            err[err_cap - 1] = L'\0';
+        }
+        goto done;
+    }
+    uint64_t size = (uint64_t)sz.QuadPart;
+    if (is_zip) {
+        if (size < UPD_MIN_ZIP_BYTES || size > UPD_MAX_FILE_BYTES) {
+            if (err && err_cap > 0) {
+                wcsncpy(err, L"Downloaded zip size is out of bounds.", err_cap - 1);
+                err[err_cap - 1] = L'\0';
+            }
+            goto done;
+        }
+        uint8_t hdr[4] = {0};
+        DWORD got = 0;
+        if (!ReadFile(hf, hdr, 4, &got, NULL) || got != 4 ||
+            !(hdr[0] == 'P' && hdr[1] == 'K' &&
+              ((hdr[2] == 0x03 && hdr[3] == 0x04) || (hdr[2] == 0x05 && hdr[3] == 0x06)))) {
+            if (err && err_cap > 0) {
+                wcsncpy(err, L"Downloaded file is not a valid zip archive.", err_cap - 1);
+                err[err_cap - 1] = L'\0';
+            }
+            goto done;
+        }
+    } else {
+        if (size < UPD_MIN_EXE_BYTES || size > UPD_MAX_FILE_BYTES) {
+            if (err && err_cap > 0) {
+                wcsncpy(err, L"Update executable size is out of bounds.", err_cap - 1);
+                err[err_cap - 1] = L'\0';
+            }
+            goto done;
+        }
+        uint8_t hdr[2] = {0};
+        DWORD got = 0;
+        if (!ReadFile(hf, hdr, 2, &got, NULL) || got != 2 || hdr[0] != 'M' || hdr[1] != 'Z') {
+            if (err && err_cap > 0) {
+                wcsncpy(err, L"Update file is not a valid Windows executable.", err_cap - 1);
+                err[err_cap - 1] = L'\0';
+            }
+            goto done;
+        }
+    }
+    ok = true;
+done:
+    CloseHandle(hf);
+    return ok;
+}
+
+static bool ensure_parent_dirs_w(const wchar_t *file_path) {
+    if (!file_path || !file_path[0]) return false;
+    wchar_t dir[UPD_PATH_CAP];
+    wcsncpy(dir, file_path, ARRAYSIZE(dir) - 1);
+    dir[ARRAYSIZE(dir) - 1] = L'\0';
+    wchar_t *slash = wcsrchr(dir, L'\\');
+    wchar_t *fslash = wcsrchr(dir, L'/');
+    if (fslash && (!slash || fslash > slash)) slash = fslash;
+    if (!slash) return true;
+    *slash = L'\0';
+    if (!dir[0]) return true;
+    int rc = SHCreateDirectoryExW(NULL, dir, NULL);
+    return rc == ERROR_SUCCESS || rc == ERROR_ALREADY_EXISTS || rc == ERROR_FILE_EXISTS;
+}
+
+static void store_update_result(int32_t op, int32_t ok, int32_t http_status,
+                                uint8_t *owned_body, size_t body_len,
+                                const char *etag_u8, size_t etag_len) {
+    if (InterlockedCompareExchange(&s_upd_stop, 0, 0) != 0) {
+        free(owned_body);
+        InterlockedExchange(&s_upd_busy, 0);
+        return;
+    }
+    if (s_upd_lock_init) {
+        EnterCriticalSection(&s_upd_lock);
+        free(s_upd_res_body);
+        s_upd_res_body = owned_body;
+        s_upd_res_body_len = owned_body ? body_len : 0;
+        s_upd_res_op = op;
+        s_upd_res_ok = ok;
+        s_upd_res_http = http_status;
+        if (etag_u8 && etag_len > 0) {
+            size_t copy_n = etag_len < ARRAYSIZE(s_upd_res_etag) - 1 ? etag_len : ARRAYSIZE(s_upd_res_etag) - 1;
+            memcpy(s_upd_res_etag, etag_u8, copy_n);
+            s_upd_res_etag[copy_n] = '\0';
+            s_upd_res_etag_len = copy_n;
+        } else {
+            s_upd_res_etag[0] = '\0';
+            s_upd_res_etag_len = 0;
+        }
+        s_upd_res_ready = true;
+        LeaveCriticalSection(&s_upd_lock);
+    } else {
+        free(owned_body);
+    }
+    InterlockedExchange(&s_upd_busy, 0);
+    push_event(EV_UPDATE_DONE, op);
+}
+
+static void store_update_err_w(int32_t op, int32_t http_status, const wchar_t *msg_w) {
+    size_t cap = 512;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    size_t len = 0;
+    if (buf) {
+        int32_t n = wide_to_u8(msg_w ? msg_w : L"Update failed.", buf, cap);
+        len = n > 0 ? (size_t)n : 0;
+    }
+    store_update_result(op, UPD_STATUS_ERR, http_status, buf, len, NULL, 0);
+}
+
+static bool resolve_redirect_url_w(const wchar_t *current_host, const wchar_t *location,
+                                   wchar_t *out_url, size_t out_cap) {
+    if (!location || !location[0] || has_ctl_chars_w(location)) return false;
+    if (_wcsnicmp(location, L"https://", 8) == 0 || _wcsnicmp(location, L"http://", 7) == 0) {
+        if (wcslen(location) >= out_cap) return false;
+        wcscpy(out_url, location);
+        return true;
+    }
+    if (location[0] == L'/' && location[1] == L'/') {
+        int n = _snwprintf(out_url, out_cap - 1, L"https:%ls", location);
+        out_url[out_cap - 1] = L'\0';
+        return n > 0 && (size_t)n < out_cap;
+    }
+    if (location[0] == L'/' && current_host && current_host[0]) {
+        int n = _snwprintf(out_url, out_cap - 1, L"https://%ls%ls", current_host, location);
+        out_url[out_cap - 1] = L'\0';
+        return n > 0 && (size_t)n < out_cap;
+    }
+    return false;
+}
+
+static bool query_etag_u8(HINTERNET hReq, char out_etag[UPD_ETAG_CAP], size_t *out_len) {
+    out_etag[0] = '\0';
+    *out_len = 0;
+    wchar_t wbuf[UPD_ETAG_CAP];
+    DWORD cb = sizeof(wbuf);
+    if (!WinHttpQueryHeaders(hReq, WINHTTP_QUERY_ETAG, WINHTTP_HEADER_NAME_BY_INDEX,
+                             wbuf, &cb, WINHTTP_NO_HEADER_INDEX)) {
+        return false;
+    }
+    wbuf[ARRAYSIZE(wbuf) - 1] = L'\0';
+    size_t wl = wcslen(wbuf);
+    while (wl > 0 && (wbuf[wl - 1] == L'\r' || wbuf[wl - 1] == L'\n' ||
+                      wbuf[wl - 1] == L' ' || wbuf[wl - 1] == L'\t')) {
+        wbuf[--wl] = L'\0';
+    }
+    if (wl == 0) return false;
+    int32_t n = wide_to_u8(wbuf, (uint8_t *)out_etag, UPD_ETAG_CAP - 1);
+    if (n <= 0) return false;
+    out_etag[n] = '\0';
+    *out_len = (size_t)n;
+    return true;
+}
+
+static HINTERNET open_validated_request(HINTERNET hSession, const wchar_t *initial_url,
+                                        bool is_check, const wchar_t *etag,
+                                        HINTERNET *out_conn, int32_t *out_http_status,
+                                        wchar_t *err, size_t err_cap) {
+    *out_conn = NULL;
+    *out_http_status = 0;
+    wchar_t cur_url[UPD_URL_CAP];
+    wcsncpy(cur_url, initial_url, ARRAYSIZE(cur_url) - 1);
+    cur_url[ARRAYSIZE(cur_url) - 1] = L'\0';
+
+    for (int hop = 0; hop <= UPD_MAX_REDIRECTS; ++hop) {
+        if (InterlockedCompareExchange(&s_upd_stop, 0, 0) != 0) {
+            wcsncpy(err, L"Update canceled.", err_cap - 1);
+            err[err_cap - 1] = L'\0';
+            return NULL;
+        }
+        wchar_t host[256], path[UPD_URL_CAP];
+        if (!parse_and_validate_update_url_w(cur_url, host, ARRAYSIZE(host),
+                                             path, ARRAYSIZE(path), err, err_cap)) {
+            return NULL;
+        }
+        HINTERNET hConn = WinHttpConnect(hSession, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+        if (!hConn) {
+            _snwprintf(err, err_cap - 1, L"Connection failed (WinHTTP error %lu).",
+                       (unsigned long)GetLastError());
+            err[err_cap - 1] = L'\0';
+            return NULL;
+        }
+        HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path, NULL,
+                                            WINHTTP_NO_REFERER,
+                                            WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                            WINHTTP_FLAG_SECURE);
+        if (!hReq) {
+            _snwprintf(err, err_cap - 1, L"Request setup failed (WinHTTP error %lu).",
+                       (unsigned long)GetLastError());
+            err[err_cap - 1] = L'\0';
+            WinHttpCloseHandle(hConn);
+            return NULL;
+        }
+        // Disable automatic redirects so every hop is re-validated against HTTPS + host allowlist.
+        // Never set SECURITY_FLAG_IGNORE_*; full Schannel certificate verification is required.
+        DWORD disable_flags = WINHTTP_DISABLE_REDIRECTS;
+        WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disable_flags, sizeof(disable_flags));
+
+        if (is_check && _wcsicmp(host, L"api.github.com") == 0) {
+            WinHttpAddRequestHeaders(hReq,
+                                     L"Accept: application/vnd.github+json\r\n"
+                                     L"X-GitHub-Api-Version: 2022-11-28\r\n",
+                                     (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD);
+            if (etag && etag[0] && !has_ctl_chars_w(etag)) {
+                wchar_t inm[UPD_ETAG_CAP + 32];
+                _snwprintf(inm, ARRAYSIZE(inm) - 1, L"If-None-Match: %ls\r\n", etag);
+                inm[ARRAYSIZE(inm) - 1] = L'\0';
+                WinHttpAddRequestHeaders(hReq, inm, (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD);
+            }
+        }
+
+        if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+            !WinHttpReceiveResponse(hReq, NULL)) {
+            _snwprintf(err, err_cap - 1, L"Update request failed (WinHTTP error %lu).",
+                       (unsigned long)GetLastError());
+            err[err_cap - 1] = L'\0';
+            WinHttpCloseHandle(hReq);
+            WinHttpCloseHandle(hConn);
+            return NULL;
+        }
+
+        DWORD status = 0, status_sz = sizeof(status);
+        if (!WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_sz,
+                                 WINHTTP_NO_HEADER_INDEX)) {
+            _snwprintf(err, err_cap - 1, L"Could not read HTTP status (WinHTTP error %lu).",
+                       (unsigned long)GetLastError());
+            err[err_cap - 1] = L'\0';
+            WinHttpCloseHandle(hReq);
+            WinHttpCloseHandle(hConn);
+            return NULL;
+        }
+        *out_http_status = (int32_t)status;
+
+        if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+            if (hop >= UPD_MAX_REDIRECTS) {
+                WinHttpCloseHandle(hReq);
+                WinHttpCloseHandle(hConn);
+                wcsncpy(err, L"Too many redirects during update request.", err_cap - 1);
+                err[err_cap - 1] = L'\0';
+                return NULL;
+            }
+            wchar_t loc[UPD_URL_CAP];
+            DWORD loc_cb = sizeof(loc);
+            bool got_loc = WinHttpQueryHeaders(hReq, WINHTTP_QUERY_LOCATION,
+                                               WINHTTP_HEADER_NAME_BY_INDEX,
+                                               loc, &loc_cb, WINHTTP_NO_HEADER_INDEX) != FALSE;
+            WinHttpCloseHandle(hReq);
+            WinHttpCloseHandle(hConn);
+            if (!got_loc) {
+                wcsncpy(err, L"Redirect response missing Location header.", err_cap - 1);
+                err[err_cap - 1] = L'\0';
+                return NULL;
+            }
+            loc[ARRAYSIZE(loc) - 1] = L'\0';
+            wchar_t next_url[UPD_URL_CAP];
+            if (!resolve_redirect_url_w(host, loc, next_url, ARRAYSIZE(next_url))) {
+                wcsncpy(err, L"Invalid redirect URL during update request.", err_cap - 1);
+                err[err_cap - 1] = L'\0';
+                return NULL;
+            }
+            wcscpy(cur_url, next_url);
+            continue;
+        }
+
+        *out_conn = hConn;
+        return hReq;
+    }
+
+    wcsncpy(err, L"Too many redirects during update request.", err_cap - 1);
+    err[err_cap - 1] = L'\0';
+    return NULL;
+}
+
+static void run_update_check_task(const UpdateTask *task) {
+    wchar_t err[256] = {0};
+    HINTERNET hSession = WinHttpOpen(UPD_USER_AGENT,
+                                     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                     WINHTTP_NO_PROXY_NAME,
+                                     WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) {
+        _snwprintf(err, ARRAYSIZE(err) - 1, L"WinHTTP init failed (error %lu).",
+                   (unsigned long)GetLastError());
+        err[ARRAYSIZE(err) - 1] = L'\0';
+        store_update_err_w(UPD_OP_CHECK, 0, err);
+        return;
+    }
+    WinHttpSetTimeouts(hSession, 5000, 5000, 10000, 15000);
+
+    HINTERNET hConn = NULL;
+    int32_t status = 0;
+    HINTERNET hReq = open_validated_request(hSession, task->url, true, task->etag,
+                                            &hConn, &status, err, ARRAYSIZE(err));
+    if (!hReq) {
+        WinHttpCloseHandle(hSession);
+        store_update_err_w(UPD_OP_CHECK, status, err);
+        return;
+    }
+
+    char etag_u8[UPD_ETAG_CAP];
+    size_t etag_len = 0;
+    (void)query_etag_u8(hReq, etag_u8, &etag_len);
+
+    if (status == 304) {
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConn);
+        WinHttpCloseHandle(hSession);
+        store_update_result(UPD_OP_CHECK, UPD_STATUS_NOT_MODIFIED, 304, NULL, 0, etag_u8, etag_len);
+        return;
+    }
+    if (status != 200) {
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConn);
+        WinHttpCloseHandle(hSession);
+        _snwprintf(err, ARRAYSIZE(err) - 1, L"GitHub update check returned HTTP %d.", (int)status);
+        err[ARRAYSIZE(err) - 1] = L'\0';
+        store_update_err_w(UPD_OP_CHECK, status, err);
+        return;
+    }
+
+    size_t cap = 16384u;
+    size_t len = 0;
+    uint8_t *body = (uint8_t *)malloc(cap);
+    if (!body) {
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConn);
+        WinHttpCloseHandle(hSession);
+        store_update_err_w(UPD_OP_CHECK, status, L"Out of memory reading update metadata.");
+        return;
+    }
+
+    bool ok = true;
+    for (;;) {
+        if (InterlockedCompareExchange(&s_upd_stop, 0, 0) != 0) {
+            ok = false;
+            wcsncpy(err, L"Update check canceled.", ARRAYSIZE(err) - 1);
+            err[ARRAYSIZE(err) - 1] = L'\0';
+            break;
+        }
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(hReq, &avail)) {
+            ok = false;
+            _snwprintf(err, ARRAYSIZE(err) - 1, L"Failed reading update metadata (error %lu).",
+                       (unsigned long)GetLastError());
+            err[ARRAYSIZE(err) - 1] = L'\0';
+            break;
+        }
+        if (avail == 0) break;
+        if (avail > 65536u) avail = 65536u;
+        if (len + (size_t)avail > UPD_MAX_BODY_BYTES) {
+            ok = false;
+            wcsncpy(err, L"Update metadata exceeded 512 KiB limit.", ARRAYSIZE(err) - 1);
+            err[ARRAYSIZE(err) - 1] = L'\0';
+            break;
+        }
+        if (len + (size_t)avail > cap) {
+            size_t next_cap = cap * 2u;
+            if (next_cap > UPD_MAX_BODY_BYTES) next_cap = UPD_MAX_BODY_BYTES;
+            if (next_cap < len + (size_t)avail) next_cap = len + (size_t)avail;
+            uint8_t *grown = (uint8_t *)realloc(body, next_cap);
+            if (!grown) {
+                ok = false;
+                wcsncpy(err, L"Out of memory reading update metadata.", ARRAYSIZE(err) - 1);
+                err[ARRAYSIZE(err) - 1] = L'\0';
+                break;
+            }
+            body = grown;
+            cap = next_cap;
+        }
+        DWORD got = 0;
+        if (!WinHttpReadData(hReq, body + len, avail, &got)) {
+            ok = false;
+            _snwprintf(err, ARRAYSIZE(err) - 1, L"Failed reading update metadata (error %lu).",
+                       (unsigned long)GetLastError());
+            err[ARRAYSIZE(err) - 1] = L'\0';
+            break;
+        }
+        if (got == 0) break;
+        len += (size_t)got;
+    }
+
+    WinHttpCloseHandle(hReq);
+    WinHttpCloseHandle(hConn);
+    WinHttpCloseHandle(hSession);
+
+    if (!ok) {
+        free(body);
+        store_update_err_w(UPD_OP_CHECK, status, err);
+        return;
+    }
+    store_update_result(UPD_OP_CHECK, UPD_STATUS_OK, 200, body, len, etag_u8, etag_len);
+}
+
+static void run_update_download_task(const UpdateTask *task) {
+    wchar_t err[256] = {0};
+    if (!is_valid_sha256_hex_w(task->expected_sha256)) {
+        store_update_err_w(UPD_OP_DOWNLOAD, 0, L"Refusing unverified download: invalid SHA-256.");
+        return;
+    }
+    if (wcslen(task->dest_path) + 5 >= UPD_PATH_CAP) {
+        store_update_err_w(UPD_OP_DOWNLOAD, 0, L"Update destination path is too long.");
+        return;
+    }
+    if (!ensure_parent_dirs_w(task->dest_path)) {
+        store_update_err_w(UPD_OP_DOWNLOAD, 0, L"Could not create update download directory.");
+        return;
+    }
+
+    wchar_t part_path[UPD_PATH_CAP];
+    _snwprintf(part_path, ARRAYSIZE(part_path) - 1, L"%ls.part", task->dest_path);
+    part_path[ARRAYSIZE(part_path) - 1] = L'\0';
+
+    HINTERNET hSession = WinHttpOpen(UPD_USER_AGENT,
+                                     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                     WINHTTP_NO_PROXY_NAME,
+                                     WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) {
+        _snwprintf(err, ARRAYSIZE(err) - 1, L"WinHTTP init failed (error %lu).",
+                   (unsigned long)GetLastError());
+        err[ARRAYSIZE(err) - 1] = L'\0';
+        store_update_err_w(UPD_OP_DOWNLOAD, 0, err);
+        return;
+    }
+    WinHttpSetTimeouts(hSession, 5000, 10000, 15000, 60000);
+
+    HINTERNET hConn = NULL;
+    int32_t status = 0;
+    HINTERNET hReq = open_validated_request(hSession, task->url, false, NULL,
+                                            &hConn, &status, err, ARRAYSIZE(err));
+    if (!hReq) {
+        WinHttpCloseHandle(hSession);
+        store_update_err_w(UPD_OP_DOWNLOAD, status, err);
+        return;
+    }
+    if (status != 200) {
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConn);
+        WinHttpCloseHandle(hSession);
+        _snwprintf(err, ARRAYSIZE(err) - 1, L"Update download returned HTTP %d.", (int)status);
+        err[ARRAYSIZE(err) - 1] = L'\0';
+        store_update_err_w(UPD_OP_DOWNLOAD, status, err);
+        return;
+    }
+
+    wchar_t cl_buf[64];
+    DWORD cl_cb = sizeof(cl_buf);
+    if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
+                            cl_buf, &cl_cb, WINHTTP_NO_HEADER_INDEX)) {
+        wchar_t *end = NULL;
+        unsigned long long content_len = wcstoull(cl_buf, &end, 10);
+        if (end && *end == L'\0' && content_len > UPD_MAX_FILE_BYTES) {
+            WinHttpCloseHandle(hReq);
+            WinHttpCloseHandle(hConn);
+            WinHttpCloseHandle(hSession);
+            store_update_err_w(UPD_OP_DOWNLOAD, status, L"Update file exceeds 64 MiB limit.");
+            return;
+        }
+    }
+
+    uint8_t *chunk = (uint8_t *)malloc(65536u);
+    if (!chunk) {
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConn);
+        WinHttpCloseHandle(hSession);
+        store_update_err_w(UPD_OP_DOWNLOAD, status, L"Out of memory downloading update.");
+        return;
+    }
+
+    HANDLE hf = CreateFileW(part_path, GENERIC_WRITE, 0, NULL,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) {
+        free(chunk);
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConn);
+        WinHttpCloseHandle(hSession);
+        _snwprintf(err, ARRAYSIZE(err) - 1, L"Could not create temp update file (error %lu).",
+                   (unsigned long)GetLastError());
+        err[ARRAYSIZE(err) - 1] = L'\0';
+        store_update_err_w(UPD_OP_DOWNLOAD, status, err);
+        return;
+    }
+
+    uint64_t total = 0;
+    bool ok = true;
+    for (;;) {
+        if (InterlockedCompareExchange(&s_upd_stop, 0, 0) != 0) {
+            ok = false;
+            wcsncpy(err, L"Update download canceled.", ARRAYSIZE(err) - 1);
+            err[ARRAYSIZE(err) - 1] = L'\0';
+            break;
+        }
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(hReq, &avail)) {
+            ok = false;
+            _snwprintf(err, ARRAYSIZE(err) - 1, L"Download failed (WinHTTP error %lu).",
+                       (unsigned long)GetLastError());
+            err[ARRAYSIZE(err) - 1] = L'\0';
+            break;
+        }
+        if (avail == 0) break;
+        if (avail > 65536u) avail = 65536u;
+        DWORD got = 0;
+        if (!WinHttpReadData(hReq, chunk, avail, &got)) {
+            ok = false;
+            _snwprintf(err, ARRAYSIZE(err) - 1, L"Download read failed (WinHTTP error %lu).",
+                       (unsigned long)GetLastError());
+            err[ARRAYSIZE(err) - 1] = L'\0';
+            break;
+        }
+        if (got == 0) break;
+        if (total + (uint64_t)got > UPD_MAX_FILE_BYTES) {
+            ok = false;
+            wcsncpy(err, L"Update file exceeds 64 MiB limit.", ARRAYSIZE(err) - 1);
+            err[ARRAYSIZE(err) - 1] = L'\0';
+            break;
+        }
+        DWORD written = 0;
+        if (!WriteFile(hf, chunk, got, &written, NULL) || written != got) {
+            ok = false;
+            _snwprintf(err, ARRAYSIZE(err) - 1, L"Failed writing update file (error %lu).",
+                       (unsigned long)GetLastError());
+            err[ARRAYSIZE(err) - 1] = L'\0';
+            break;
+        }
+        total += (uint64_t)got;
+    }
+
+    if (ok) FlushFileBuffers(hf);
+    CloseHandle(hf);
+    free(chunk);
+    WinHttpCloseHandle(hReq);
+    WinHttpCloseHandle(hConn);
+    WinHttpCloseHandle(hSession);
+
+    if (!ok) {
+        DeleteFileW(part_path);
+        store_update_err_w(UPD_OP_DOWNLOAD, status, err);
+        return;
+    }
+
+    wchar_t actual_sha[UPD_SHA_HEX_LEN + 1];
+    if (!sha256_file_hex_w(part_path, actual_sha, true, err, ARRAYSIZE(err))) {
+        DeleteFileW(part_path);
+        store_update_err_w(UPD_OP_DOWNLOAD, status, err);
+        return;
+    }
+    if (!sha256_hex_equal_w(actual_sha, task->expected_sha256)) {
+        DeleteFileW(part_path);
+        store_update_err_w(UPD_OP_DOWNLOAD, status, L"SHA-256 verification failed for downloaded update.");
+        return;
+    }
+    if (!verify_file_header_and_size_w(part_path, ends_with_zip_w(task->dest_path), err, ARRAYSIZE(err))) {
+        DeleteFileW(part_path);
+        store_update_err_w(UPD_OP_DOWNLOAD, status, err);
+        return;
+    }
+    if (!MoveFileExW(part_path, task->dest_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(part_path);
+        _snwprintf(err, ARRAYSIZE(err) - 1, L"Could not finalize update file (error %lu).",
+                   (unsigned long)GetLastError());
+        err[ARRAYSIZE(err) - 1] = L'\0';
+        store_update_err_w(UPD_OP_DOWNLOAD, status, err);
+        return;
+    }
+    store_update_result(UPD_OP_DOWNLOAD, UPD_STATUS_OK, 200, NULL, 0, NULL, 0);
+}
+
+static DWORD WINAPI update_worker_main(LPVOID lp) {
+    UpdateTask *task = (UpdateTask *)lp;
+    if (task->op == UPD_OP_CHECK) {
+        run_update_check_task(task);
+    } else if (task->op == UPD_OP_DOWNLOAD) {
+        run_update_download_task(task);
+    } else {
+        store_update_err_w(task->op, 0, L"Unknown update operation.");
+    }
+    free(task);
+    return 0;
+}
+
+static int32_t start_update_task(UpdateTask *task) {
+    if (!task) {
+        InterlockedExchange(&s_upd_busy, 0);
+        return 0;
+    }
+    if (s_upd_thread) {
+        CloseHandle(s_upd_thread);
+        s_upd_thread = NULL;
+    }
+    s_upd_thread = CreateThread(NULL, 0, update_worker_main, task, 0, NULL);
+    if (!s_upd_thread) {
+        free(task);
+        InterlockedExchange(&s_upd_busy, 0);
+        set_last_msg_w(L"Failed to start update worker thread.");
+        return 0;
+    }
+    return 1;
+}
+
+int32_t blaunch_os_update_check_start(const uint8_t *url_u8, size_t url_len,
+                                      const uint8_t *etag_u8, size_t etag_len) {
+    if (!s_upd_lock_init || !url_u8 || url_len == 0) return 0;
+    if (InterlockedCompareExchange(&s_upd_busy, 1, 0) != 0) return 0;
+
+    UpdateTask *task = (UpdateTask *)calloc(1, sizeof(*task));
+    if (!task) {
+        InterlockedExchange(&s_upd_busy, 0);
+        return 0;
+    }
+    task->op = UPD_OP_CHECK;
+    u8_to_wide(url_u8, url_len, task->url, ARRAYSIZE(task->url));
+    if (etag_u8 && etag_len > 0) {
+        u8_to_wide(etag_u8, etag_len, task->etag, ARRAYSIZE(task->etag));
+        if (has_ctl_chars_w(task->etag)) task->etag[0] = L'\0';
+    }
+    wchar_t host[256], path[UPD_URL_CAP], err[256];
+    if (!parse_and_validate_update_url_w(task->url, host, ARRAYSIZE(host),
+                                         path, ARRAYSIZE(path), err, ARRAYSIZE(err))) {
+        free(task);
+        InterlockedExchange(&s_upd_busy, 0);
+        set_last_msg_w(err);
+        return 0;
+    }
+    return start_update_task(task);
+}
+
+int32_t blaunch_os_update_download_start(const uint8_t *url_u8, size_t url_len,
+                                         const uint8_t *dest_u8, size_t dest_len,
+                                         const uint8_t *sha_u8, size_t sha_len) {
+    if (!s_upd_lock_init || !url_u8 || url_len == 0 ||
+        !dest_u8 || dest_len == 0 || !sha_u8 || sha_len == 0) {
+        return 0;
+    }
+    if (InterlockedCompareExchange(&s_upd_busy, 1, 0) != 0) return 0;
+
+    UpdateTask *task = (UpdateTask *)calloc(1, sizeof(*task));
+    if (!task) {
+        InterlockedExchange(&s_upd_busy, 0);
+        return 0;
+    }
+    task->op = UPD_OP_DOWNLOAD;
+    u8_to_wide(url_u8, url_len, task->url, ARRAYSIZE(task->url));
+    u8_to_wide(dest_u8, dest_len, task->dest_path, ARRAYSIZE(task->dest_path));
+    u8_to_wide(sha_u8, sha_len, task->expected_sha256, ARRAYSIZE(task->expected_sha256));
+
+    wchar_t host[256], path[UPD_URL_CAP], err[256];
+    if (!is_valid_sha256_hex_w(task->expected_sha256)) {
+        free(task);
+        InterlockedExchange(&s_upd_busy, 0);
+        set_last_msg_w(L"Refusing unverified download: invalid SHA-256.");
+        return 0;
+    }
+    if (!task->dest_path[0] || wcslen(task->dest_path) + 5 >= UPD_PATH_CAP) {
+        free(task);
+        InterlockedExchange(&s_upd_busy, 0);
+        set_last_msg_w(L"Update destination path is invalid.");
+        return 0;
+    }
+    if (!parse_and_validate_update_url_w(task->url, host, ARRAYSIZE(host),
+                                         path, ARRAYSIZE(path), err, ARRAYSIZE(err))) {
+        free(task);
+        InterlockedExchange(&s_upd_busy, 0);
+        set_last_msg_w(err);
+        return 0;
+    }
+    return start_update_task(task);
+}
+
+int32_t blaunch_os_update_take_result(int32_t *out_meta, size_t meta_len,
+                                      uint8_t *out_body, size_t body_len,
+                                      uint8_t *out_etag, size_t etag_len) {
+    if (!s_upd_lock_init) return 0;
+    EnterCriticalSection(&s_upd_lock);
+    if (!s_upd_res_ready) {
+        LeaveCriticalSection(&s_upd_lock);
+        return 0;
+    }
+    size_t body_copied = 0;
+    if (out_body && body_len > 0 && s_upd_res_body && s_upd_res_body_len > 0) {
+        body_copied = s_upd_res_body_len < body_len ? s_upd_res_body_len : body_len;
+        memcpy(out_body, s_upd_res_body, body_copied);
+    }
+    size_t etag_copied = 0;
+    if (out_etag && etag_len > 0 && s_upd_res_etag_len > 0) {
+        etag_copied = s_upd_res_etag_len < etag_len ? s_upd_res_etag_len : etag_len;
+        memcpy(out_etag, s_upd_res_etag, etag_copied);
+    }
+    if (out_meta && meta_len >= 5) {
+        out_meta[0] = s_upd_res_op;
+        out_meta[1] = s_upd_res_ok;
+        out_meta[2] = s_upd_res_http;
+        out_meta[3] = (int32_t)body_copied;
+        out_meta[4] = (int32_t)etag_copied;
+    }
+    free(s_upd_res_body);
+    s_upd_res_body = NULL;
+    s_upd_res_body_len = 0;
+    s_upd_res_etag[0] = '\0';
+    s_upd_res_etag_len = 0;
+    s_upd_res_ready = false;
+    LeaveCriticalSection(&s_upd_lock);
+    return 1;
+}
+
+int32_t blaunch_os_update_apply_exe(const uint8_t *staged_u8, size_t staged_len,
+                                    const uint8_t *sha_u8, size_t sha_len,
+                                    uint8_t *out_err, size_t err_len) {
+    wchar_t staged_w[UPD_PATH_CAP];
+    wchar_t expected_sha[80] = {0};
+    wchar_t err[256] = {0};
+    u8_to_wide(staged_u8, staged_len, staged_w, ARRAYSIZE(staged_w));
+    if (!staged_w[0]) {
+        const wchar_t *msg = L"Staged update executable path is empty.";
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_err, err_len);
+        return 0;
+    }
+    if (sha_u8 && sha_len > 0) {
+        u8_to_wide(sha_u8, sha_len, expected_sha, ARRAYSIZE(expected_sha));
+        if (!is_valid_sha256_hex_w(expected_sha)) {
+            const wchar_t *msg = L"Invalid expected SHA-256 digest.";
+            set_last_msg_w(msg);
+            wide_to_u8(msg, out_err, err_len);
+            return 0;
+        }
+        wchar_t actual_sha[UPD_SHA_HEX_LEN + 1];
+        if (!sha256_file_hex_w(staged_w, actual_sha, false, err, ARRAYSIZE(err))) {
+            set_last_msg_w(err);
+            wide_to_u8(err, out_err, err_len);
+            return 0;
+        }
+        if (!sha256_hex_equal_w(actual_sha, expected_sha)) {
+            const wchar_t *msg = L"Staged update failed SHA-256 verification.";
+            set_last_msg_w(msg);
+            wide_to_u8(msg, out_err, err_len);
+            return 0;
+        }
+    }
+    if (!verify_file_header_and_size_w(staged_w, false, err, ARRAYSIZE(err))) {
+        set_last_msg_w(err);
+        wide_to_u8(err, out_err, err_len);
+        return 0;
+    }
+
+    wchar_t exe_path[UPD_PATH_CAP] = {0};
+    DWORD n = GetModuleFileNameW(NULL, exe_path, ARRAYSIZE(exe_path) - 5);
+    if (n == 0 || n >= ARRAYSIZE(exe_path) - 5) {
+        const wchar_t *msg = L"Could not resolve current executable path.";
+        set_last_msg_w(msg);
+        wide_to_u8(msg, out_err, err_len);
+        return 0;
+    }
+    exe_path[n] = L'\0';
+
+    wchar_t new_path[UPD_PATH_CAP];
+    wchar_t old_path[UPD_PATH_CAP];
+    _snwprintf(new_path, ARRAYSIZE(new_path) - 1, L"%ls.new", exe_path);
+    new_path[ARRAYSIZE(new_path) - 1] = L'\0';
+    _snwprintf(old_path, ARRAYSIZE(old_path) - 1, L"%ls.old", exe_path);
+    old_path[ARRAYSIZE(old_path) - 1] = L'\0';
+
+    if (!CopyFileW(staged_w, new_path, FALSE)) {
+        _snwprintf(err, ARRAYSIZE(err) - 1, L"Could not stage new executable (error %lu).",
+                   (unsigned long)GetLastError());
+        err[ARRAYSIZE(err) - 1] = L'\0';
+        set_last_msg_w(err);
+        wide_to_u8(err, out_err, err_len);
+        return 0;
+    }
+    HANDLE hnew = CreateFileW(new_path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hnew != INVALID_HANDLE_VALUE) {
+        FlushFileBuffers(hnew);
+        CloseHandle(hnew);
+    }
+    if (expected_sha[0]) {
+        wchar_t new_sha[UPD_SHA_HEX_LEN + 1];
+        if (!sha256_file_hex_w(new_path, new_sha, false, err, ARRAYSIZE(err)) ||
+            !sha256_hex_equal_w(new_sha, expected_sha)) {
+            DeleteFileW(new_path);
+            const wchar_t *msg = err[0] ? err : L"Staged copy failed SHA-256 verification.";
+            set_last_msg_w(msg);
+            wide_to_u8(msg, out_err, err_len);
+            return 0;
+        }
+    }
+
+    DeleteFileW(old_path);
+    if (!MoveFileExW(exe_path, old_path, MOVEFILE_REPLACE_EXISTING)) {
+        DWORD move_err = GetLastError();
+        DeleteFileW(new_path);
+        _snwprintf(err, ARRAYSIZE(err) - 1, L"Could not replace current executable (error %lu).",
+                   (unsigned long)move_err);
+        err[ARRAYSIZE(err) - 1] = L'\0';
+        set_last_msg_w(err);
+        wide_to_u8(err, out_err, err_len);
+        return 0;
+    }
+    if (!MoveFileExW(new_path, exe_path, MOVEFILE_REPLACE_EXISTING)) {
+        DWORD move_err = GetLastError();
+        (void)MoveFileExW(old_path, exe_path, MOVEFILE_REPLACE_EXISTING);
+        DeleteFileW(new_path);
+        _snwprintf(err, ARRAYSIZE(err) - 1, L"Could not activate new executable; rolled back (error %lu).",
+                   (unsigned long)move_err);
+        err[ARRAYSIZE(err) - 1] = L'\0';
+        set_last_msg_w(err);
+        wide_to_u8(err, out_err, err_len);
+        return 0;
+    }
+
+    if (s_mutex) {
+        ReleaseMutex(s_mutex);
+        CloseHandle(s_mutex);
+        s_mutex = NULL;
+    }
+
+    wchar_t cmd[UPD_PATH_CAP + 96];
+    _snwprintf(cmd, ARRAYSIZE(cmd) - 1, L"\"%ls\" --wait-pid=%lu --cleanup-old",
+               exe_path, (unsigned long)GetCurrentProcessId());
+    cmd[ARRAYSIZE(cmd) - 1] = L'\0';
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    if (!CreateProcessW(exe_path, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        _snwprintf(err, ARRAYSIZE(err) - 1,
+                   L"Update installed, but failed to restart BLaunch (error %lu). Please restart BLaunch manually.",
+                   (unsigned long)GetLastError());
+        err[ARRAYSIZE(err) - 1] = L'\0';
+        set_last_msg_w(err);
+        wide_to_u8(err, out_err, err_len);
+        return 0;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 1;
+}
+
+int32_t blaunch_os_config_dir(uint8_t *out, size_t out_len) {
+    return wide_to_u8(g_config_dir, out, out_len);
+}
+
+int32_t blaunch_os_can_write_exe_dir(void) {
+    wchar_t path[UPD_PATH_CAP] = {0};
+    DWORD n = GetModuleFileNameW(NULL, path, ARRAYSIZE(path) - 1);
+    if (n == 0 || n >= ARRAYSIZE(path) - 1) return 0;
+    path[n] = L'\0';
+    wchar_t *slash = wcsrchr(path, L'\\');
+    wchar_t *fslash = wcsrchr(path, L'/');
+    if (fslash && (!slash || fslash > slash)) slash = fslash;
+    if (!slash) return 0;
+    *slash = L'\0';
+    wchar_t probe[UPD_PATH_CAP];
+    int pn = _snwprintf(probe, ARRAYSIZE(probe) - 1, L"%ls\\BLaunch.wtest.%lu",
+                        path, (unsigned long)GetCurrentProcessId());
+    if (pn <= 0 || (size_t)pn >= ARRAYSIZE(probe)) return 0;
+    probe[ARRAYSIZE(probe) - 1] = L'\0';
+    HANDLE hf = CreateFileW(probe, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    CloseHandle(hf);
+    return 1;
 }
